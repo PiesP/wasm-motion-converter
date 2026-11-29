@@ -99,6 +99,20 @@ afterEach(() => {
 });
 
 describe('main conversion pipeline encoder options', () => {
+  it('routes above-cap half-scale GIF dimensions to the bounded encoder', async () => {
+    mocks.demuxVideo.mockResolvedValueOnce({
+      ...demuxResult,
+      config: { ...demuxResult.config, codedWidth: 4096, codedHeight: 2504 },
+    });
+    await runConversionPipeline({ ...baseRequest, scale: 0.5, smartFrameSkip: 'off' }, vi.fn());
+    expect(mocks.encodeGif.mock.calls[0]?.[1]).toMatchObject({
+      width: 4096,
+      height: 2504,
+      scale: 0.5,
+    });
+    expect(demuxResult.dispose).toHaveBeenCalledOnce();
+  });
+
   it('waits abortably before demux and drops cached VP8 source on Canvas selection', async () => {
     const loader = Promise.withResolvers<void>();
     ownedVp8ModuleState.loaderIdle = loader.promise;

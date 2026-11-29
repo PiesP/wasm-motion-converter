@@ -23,7 +23,7 @@ import {
   clearLastConversionProfileReport,
   setLastConversionProfileReport,
 } from '@services/conversion-profile-store';
-import { resolveVideoDimensions } from '@services/frame-utils';
+import { resolveConversionDimensions } from '@services/frame-utils';
 import type { GifOutputPart } from '@services/gif-encoder-service';
 import { copyOwnedInputIndex } from '@services/owned-input-index-cache';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
@@ -134,7 +134,7 @@ export async function runGifPartsViaWorker(
   duration?: number,
   framerate?: number
 ): Promise<GifPartsSummary> {
-  if (options.format !== 'gif' || !resolveVideoDimensions(config)) {
+  if (options.format !== 'gif' || !resolveConversionDimensions(config, options)) {
     throw new Error('Invalid GIF parts conversion configuration');
   }
   const result = await dispatchWorker(
@@ -464,8 +464,8 @@ async function dispatchWorker(
     };
     worker.onmessageerror = () => fail(new Error('Conversion worker message could not be decoded'));
 
-    // Keep the selected-file master in this realm. A conversion gets one owned
-    // copy, transferred only after Worker construction and abort registration.
+    // Keep the selected Blob in this realm and copy only the index snapshot
+    // for transfer after Worker construction and abort registration.
     let indexSnapshot: OwnedInputIndexSnapshot | null;
     try {
       indexSnapshot =
@@ -525,7 +525,7 @@ export async function runPipelineWithFallback(
   // Reject untrusted display-aspect metadata before allocating a Worker or
   // transferring the input buffer. The worker pipeline repeats this check
   // after demux as defense in depth.
-  if (!resolveVideoDimensions(config)) {
+  if (!resolveConversionDimensions(config, options)) {
     throw new Error('Unable to determine video dimensions');
   }
 

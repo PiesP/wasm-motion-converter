@@ -15,7 +15,7 @@ import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-er
 import type { ConversionProfileReport } from '@services/conversion-profiler';
 import { demuxVideo } from '@services/demuxer-service';
 import { type EncoderFrameCounts, resolveCadencePolicy } from '@services/encoder-common';
-import { clearCanvasCache, resolveVideoDimensions } from '@services/frame-utils';
+import { clearCanvasCache, resolveConversionDimensions } from '@services/frame-utils';
 import { encodeGif, encodeGifParts, type GifOutputPart } from '@services/gif-encoder-service';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import {
@@ -333,7 +333,7 @@ export async function runWorkerPipeline(
     demuxSpan?.end();
 
     const cfg = demuxResult.config;
-    const dims = resolveVideoDimensions({ ...cfg, rotation: demuxResult.rotation });
+    const dims = resolveConversionDimensions({ ...cfg, rotation: demuxResult.rotation }, options);
     if (!dims) {
       throw new Error('Unable to determine video dimensions');
     }

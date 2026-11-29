@@ -66,6 +66,39 @@ afterEach(() => {
 });
 
 describe('GIF parts Worker sink', () => {
+  it('admits large configured geometry only on the bounded half-scale GIF path', async () => {
+    vi.stubGlobal('Worker', PartsWorker);
+    vi.stubGlobal('crypto', { randomUUID: () => 'job' });
+    const input = new File(['data'], 'private.mp4');
+    const large = { ...config, codedWidth: 4096, codedHeight: 2504 };
+    const save = vi.fn(async () => {});
+    const result = runGifPartsViaWorker(
+      input,
+      large,
+      { ...options, scale: 0.5, smartFrameSkip: 'off' },
+      vi.fn(),
+      save
+    );
+    const worker = PartsWorker.latest;
+    expect(worker.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        config: large,
+        outputMode: 'gif-parts',
+        options: expect.objectContaining({ scale: 0.5 }),
+      }),
+      []
+    );
+    worker.send(part());
+    await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalledTimes(2));
+    worker.send(complete);
+    await expect(result).resolves.toEqual({ partCount: 1, frameCount: 1 });
+
+    await expect(runGifPartsViaWorker(input, large, options, vi.fn(), save)).rejects.toThrow(
+      'Invalid GIF parts conversion configuration'
+    );
+    expect(PartsWorker.latest).toBe(worker);
+  });
+
   it('waits for the matching save before sending credit and returns only committed totals', async () => {
     const saving = Promise.withResolvers<void>();
     const save = vi.fn(() => saving.promise);

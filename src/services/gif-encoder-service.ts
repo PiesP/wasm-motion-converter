@@ -35,6 +35,7 @@ import { decodeFrames, type BorrowedGifFrame, type PresentationInterval } from '
 import type { DemuxResult } from './demuxer-service';
 import { createDynamicDecimationController } from './dynamic-decimation-controller';
 import type { BaseEncoderOptions } from './encoder-common';
+import { planHalfScaleGifSource } from './frame-utils';
 import { OwnedGifWriter } from './gif-owned-writer';
 import { createGifScalarQuantizer } from './gif-scalar-wasm';
 import { OutputLimitError, resolveOutputLimits } from './output-limits';
@@ -247,6 +248,9 @@ async function encodeGifOutput(
   const frameDecimation = opts.frameDecimation ?? 1;
   const outputLimits = resolveOutputLimits('gif', opts);
 
+  let sourcePlan = planHalfScaleGifSource({ ...demux.config, rotation: demux.rotation }, opts);
+  if (sourcePlan && (sourcePlan.width !== srcW || sourcePlan.height !== srcH)) sourcePlan = null;
+
   logger.info('encoders', '  │  ├─ GIF: codec support check', { codec: demux.config.codec });
 
   const startTime = performance.now();
@@ -277,12 +281,23 @@ async function encodeGifOutput(
         : maxOutputBytes;
   const initialStreamCapacity = Math.min(capacityLimit, initialCapacity);
   opts.assertAdditionalMemoryBytes?.(initialStreamCapacity);
+  if (sourcePlan) {
+    try {
+      opts.assertAdditionalMemoryBytes?.(initialStreamCapacity + sourcePlan.frameBytes);
+    } catch (error) {
+      if (sourcePlan.configuredAboveCap || !(error instanceof ConversionMemoryLimitError))
+        throw error;
+      // The normal decoder route remains available without the padding reserve.
+      sourcePlan = null;
+    }
+  }
   const pixelCount = w * h;
   const exactRgbaBytes = pixelCount * 4;
   let lastIndexedData: Uint8Array | number | null = null;
   let liveIndexedBytes = 0;
   let comparisonWorkingBytes = 0;
   let wasmCapacity = 0;
+  let paddedDecodeBytes = sourcePlan?.configuredAboveCap ? sourcePlan.frameBytes : 0;
 
   const assertGifWorkingMemory = (
     streamPeakBytes: number,
@@ -290,6 +305,7 @@ async function encodeGifOutput(
     wasmPeakBytes = wasmCapacity
   ): void => {
     const additionalBytes =
+      paddedDecodeBytes +
       streamPeakBytes +
       indexedBytes +
       wasmPeakBytes +
@@ -852,6 +868,7 @@ async function encodeGifOutput(
   };
 
   try {
+    const reservedSource = sourcePlan;
     // Decode frames with a streaming callback and retain at most two pending indices.
     const {
       totalInputFrames: totalDecoded,
@@ -872,6 +889,18 @@ async function encodeGifOutput(
         pressureCadenceRatio: opts.pressureCadenceRatio,
         hwAccel: 'prefer-hardware',
         smartFrameSkip: opts.smartFrameSkip,
+        ...(!reservedSource
+          ? {}
+          : {
+              paddedGifSource: {
+                bytes: reservedSource.sourceBytes,
+                configuredAboveCap: reservedSource.configuredAboveCap,
+                reserve() {
+                  paddedDecodeBytes = reservedSource.frameBytes;
+                  assertGifWorkingMemory(streamWorkingBytes());
+                },
+              },
+            }),
         pixelFormat: 'rgba',
         profileOperation: opts.profileOperation,
         profileCopyPath: opts.profileCopyPath,
@@ -887,6 +916,8 @@ async function encodeGifOutput(
       },
       signal
     );
+    // The resize canvas remains cached in this realm until pipeline cleanup.
+    if (paddedDecodeBytes > 0) paddedDecodeBytes = exactRgbaBytes;
     sourceTotalMs = decodedSourceTotalMs;
 
     totalInputFrames = totalDecoded;

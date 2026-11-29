@@ -25,6 +25,7 @@ import {
   DEFAULT_FPS,
   FPS_CLAMP_MAX,
   FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
+  GIF_MAX_CODED_RIGHT_PADDING,
   MAX_DECODE_INPUT_CHUNKS,
   MAX_FRAME_PIXEL_COUNT,
   MIN_OUTPUT_FPS,
@@ -51,6 +52,7 @@ import {
   estimateActiveFrameBytes,
   estimateDecodedSourceFrameBytes,
   estimateRuntimeDecodedSourceFrameBytes,
+  estimateSerialGifCanvasTargetBytes,
   type FrameMemoryHandoff,
   type FrameMemoryReservation,
   type WebpFrameMemoryBudget,
@@ -165,6 +167,14 @@ export interface DecodeOptions {
   processingFailureSignal?: AbortSignal | undefined;
   /** Allow one ordered CPU pixel copy to overlap a slow downstream delivery. */
   stagedCopyLookahead?: boolean | undefined;
+  /** GIF admitted a serial half-scale decode and two bounded native source owners. */
+  paddedGifSource?:
+    | {
+        bytes: number;
+        configuredAboveCap: boolean;
+        reserve: () => void;
+      }
+    | undefined;
   /** Shared WebP source/task/result reservation ledger for the parallel path. */
   frameMemoryBudget?: WebpFrameMemoryBudget | undefined;
   /** Testable lower ceiling; production callers cannot raise the hard packet-work limit. */
@@ -229,6 +239,7 @@ export async function decodeFrames(
     smartFrameSkip: effectiveSmartSkip = 'off',
     processingFailureSignal,
     stagedCopyLookahead = false,
+    paddedGifSource,
     frameMemoryBudget,
     maxInputChunks,
   } = opts;
@@ -285,8 +296,10 @@ export async function decodeFrames(
     (demux.config.displayAspectHeight ?? 0) > 0
       ? (demux.config.displayAspectHeight ?? configuredSourceHeight)
       : configuredSourceHeight;
-  const MAX_DECODE_QUEUE = 8;
-  const queuedSourceHeadroomCount = MAX_DECODE_QUEUE + 1;
+  const configuredAboveCap = paddedGifSource?.configuredAboveCap ?? false;
+  // Restrict outstanding decode requests as well as app-owned frames. Native
+  // decoder references may remain internal after a request leaves this queue.
+  const queuedSourceHeadroomCount = configuredAboveCap ? 1 : 9;
   const maxPendingConversions = frameMemoryBudget
     ? frameMemoryBudget.calculatePendingSourceCapacity(
         estimateDecodedSourceFrameBytes(
@@ -316,7 +329,10 @@ export async function decodeFrames(
     );
   }
   const targetWorkingBytes =
-    frameMemoryBudget?.targetTaskBytes ?? estimateActiveFrameBytes(width, height, pixelFormat);
+    frameMemoryBudget?.targetTaskBytes ??
+    (configuredAboveCap
+      ? estimateSerialGifCanvasTargetBytes(width, height)
+      : estimateActiveFrameBytes(width, height, pixelFormat));
   const configuredRuntimeSourceBytes = estimateRuntimeDecodedSourceFrameBytes(
     configuredSourceWidth,
     configuredSourceHeight,
@@ -338,11 +354,13 @@ export async function decodeFrames(
     motionMemoryBytes
   );
   let stagedLookaheadEnabled =
+    !configuredAboveCap &&
     stagedCopyLookahead &&
     (frameMemoryBudget
       ? frameMemoryBudget.allowsTargetLookahead
       : twoTargetSourceCapacity >= queuedSourceHeadroomCount);
   let retainedSourceFrameBytes = 0;
+  let paddedGifActive = configuredAboveCap;
   let activeStagedTargetSlots = 0;
   let stagedTargetGateClosed = false;
   const stagedTargetWaiters: Array<{
@@ -428,8 +446,11 @@ export async function decodeFrames(
     const pending = pendingPresentationFrame;
     pendingPresentationFrame = null;
     if (!pending) return;
-    pending.releaseReservation();
-    pending.frame.close();
+    try {
+      pending.frame.close();
+    } finally {
+      pending.releaseReservation();
+    }
   };
   // Noise floor estimation: collect frame diff stdDev from first N frames
   const noiseFloorSamples: number[] = [];
@@ -744,23 +765,57 @@ export async function decodeFrames(
     }
   };
 
+  const isSafeExtent = (frameWidth: number, frameHeight: number): boolean =>
+    Number.isSafeInteger(frameWidth) &&
+    Number.isSafeInteger(frameHeight) &&
+    frameWidth > 0 &&
+    frameHeight > 0 &&
+    frameWidth <= MAX_FRAME_PIXEL_COUNT / frameHeight;
   const hasSafeFrameDimensions = (frame: VideoFrame): boolean => {
-    const dimensions = [
-      [frame.codedWidth, frame.codedHeight],
-      [frame.displayWidth, frame.displayHeight],
-    ] as const;
-    return dimensions.every(
-      ([frameWidth, frameHeight]) =>
-        Number.isSafeInteger(frameWidth) &&
-        Number.isSafeInteger(frameHeight) &&
-        frameWidth > 0 &&
-        frameHeight > 0 &&
-        frameWidth <= MAX_FRAME_PIXEL_COUNT / frameHeight
+    if (!configuredAboveCap) {
+      if (!isSafeExtent(frame.displayWidth, frame.displayHeight)) return false;
+      if (isSafeExtent(frame.codedWidth, frame.codedHeight)) return true;
+    }
+    if (!paddedGifSource) return false;
+    const rect = frame.visibleRect;
+    if (
+      !Number.isSafeInteger(frame.codedWidth) ||
+      frame.codedWidth < configuredSourceWidth ||
+      frame.codedWidth > configuredSourceWidth + GIF_MAX_CODED_RIGHT_PADDING ||
+      frame.displayWidth !== configuredSourceWidth ||
+      frame.displayHeight !== configuredSourceHeight ||
+      !rect ||
+      rect.x !== 0 ||
+      rect.y !== 0 ||
+      rect.width !== configuredSourceWidth ||
+      rect.height !== configuredSourceHeight ||
+      ('rotation' in frame && frame.rotation !== 0) ||
+      ('flip' in frame && frame.flip)
+    ) {
+      return false;
+    }
+    if (!configuredAboveCap) {
+      return (
+        frame.codedWidth > configuredSourceWidth && frame.codedHeight === configuredSourceHeight
+      );
+    }
+    // Verify the actual coded size including native row padding, even when
+    // allocationSize reports only the copyable visible planes.
+    return (
+      Number.isSafeInteger(frame.codedHeight) &&
+      frame.codedHeight >= configuredSourceHeight &&
+      frame.codedWidth <= paddedGifSource.bytes / frame.codedHeight &&
+      estimateRuntimeDecodedSourceFrameBytes(
+        frame.codedWidth,
+        frame.codedHeight,
+        frame.displayWidth,
+        frame.displayHeight,
+        null
+      ) <= paddedGifSource.bytes
     );
   };
 
-  const retainPresentationFrame = (frame: VideoFrame, knownEndUs: number | null): void => {
-    let releaseReservation: () => void;
+  const getSourceReservationBytes = (frame: VideoFrame): number => {
     let runtimeAllocationBytes: number | null = null;
     if (frame.format != null && typeof frame.allocationSize === 'function') {
       try {
@@ -776,6 +831,17 @@ export async function decodeFrames(
       frame.displayHeight,
       runtimeAllocationBytes
     );
+    if (!paddedGifActive || !paddedGifSource) return sourceBytes;
+    if (sourceBytes > paddedGifSource.bytes) {
+      throw new Error('Decoded frame exceeds the padded GIF source byte reservation');
+    }
+    // Charge the full slot even when this frame's runtime layout is smaller.
+    return paddedGifSource.bytes;
+  };
+
+  const retainPresentationFrame = (frame: VideoFrame, knownEndUs: number | null): void => {
+    let releaseReservation: () => void;
+    const sourceBytes = getSourceReservationBytes(frame);
     if (frameMemoryBudget) {
       const reservation = frameMemoryBudget.tryReserveSource(sourceBytes);
       if (!reservation) {
@@ -922,21 +988,7 @@ export async function decodeFrames(
         let sourceReservationActive = false;
         let sourceMemoryReservation: FrameMemoryReservation | null = null;
         try {
-          let runtimeAllocationBytes: number | null = null;
-          if (frame.format != null && typeof frame.allocationSize === 'function') {
-            try {
-              runtimeAllocationBytes = frame.allocationSize();
-            } catch {
-              // Unknown runtime layout uses the conservative 8-Bpp fallback below.
-            }
-          }
-          sourceReservationBytes = estimateRuntimeDecodedSourceFrameBytes(
-            frame.codedWidth,
-            frame.codedHeight,
-            frame.displayWidth,
-            frame.displayHeight,
-            runtimeAllocationBytes
-          );
+          sourceReservationBytes = getSourceReservationBytes(frame);
         } catch (error) {
           recordDecoderError(error);
           frame.close();
@@ -1316,8 +1368,11 @@ export async function decodeFrames(
               releaseStagedTarget();
             }
             releaseProcessing();
-            releaseSourceReservation();
-            closeSourceFrame();
+            try {
+              closeSourceFrame();
+            } finally {
+              releaseSourceReservation();
+            }
           }
         })();
 
@@ -1370,6 +1425,26 @@ export async function decodeFrames(
       if (decodeError || hasProcessingFailure()) {
         frame.close();
         return;
+      }
+      if (
+        paddedGifSource &&
+        !paddedGifActive &&
+        !isSafeExtent(frame.codedWidth, frame.codedHeight)
+      ) {
+        try {
+          // Existing ordinary frames carry a different reservation and cannot
+          // overlap the first padded frame. The old route rejected this frame.
+          if (retainedSourceFrameBytes !== 0) {
+            throw new Error('Decoded frame dimensions exceed the per-frame memory limit');
+          }
+          paddedGifSource.reserve();
+          stagedLookaheadEnabled = false;
+          paddedGifActive = true;
+        } catch (error) {
+          recordDecoderError(error);
+          frame.close();
+          return;
+        }
       }
       if (!Number.isSafeInteger(frame.timestamp)) {
         recordDecoderError(new Error('Decoded frame has an invalid presentation timestamp'));
@@ -1463,7 +1538,8 @@ export async function decodeFrames(
     encodedChunkBudgetBytes !== undefined &&
     retainedEncodedChunkBytes + offeredBytes > encodedChunkBudgetBytes;
   const decodeCapacityBlocked = (offeredBytes: number): boolean =>
-    activeDecoder.decodeQueueSize > MAX_DECODE_QUEUE || encodedCreditBlocked(offeredBytes);
+    activeDecoder.decodeQueueSize >= queuedSourceHeadroomCount ||
+    encodedCreditBlocked(offeredBytes);
   const needsKeyBoundaryFlush = (offeredBytes: number): boolean => {
     if (encodedCreditBlocked(offeredBytes)) return true;
     const availableSourceBytes =
@@ -1615,7 +1691,7 @@ export async function decodeFrames(
       // frame conversion promises are in flight. This prevents unbounded
       // memory growth when decoded frames accumulate faster than they
       // can be processed (e.g., pixel copy + encoding).
-      if (pendingConversions.size >= maxPendingConversions) {
+      if (pendingConversions.size >= (paddedGifActive ? 2 : maxPendingConversions)) {
         await Promise.race([...pendingConversions]);
       }
 

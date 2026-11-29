@@ -10,7 +10,7 @@ import {
   estimateRuntimeDecodedSourceFrameBytes,
   WebpFrameMemoryBudget,
 } from '@services/frame-memory';
-import { clearCanvasCache } from '@services/frame-utils';
+import { clearCanvasCache, planHalfScaleGifSource } from '@services/frame-utils';
 import { OwnedVp8MemoryAdmissionError } from '@services/owned-vp8-core';
 import { createStreamingWebpEncoder } from '@services/parallel-webp-encoder';
 import type { EncodeTask, EncodeTaskResult, WebpWorkerPool } from '@services/worker-pool';
@@ -330,7 +330,9 @@ describe('decoder-service', () => {
     function createFlushBurstVideoDecoder(
       frameCount: number,
       sourceWidth = 3840,
-      sourceHeight = 2160
+      sourceHeight = 2160,
+      makeFrame = (index: number) =>
+        new FakeVideoFrame(index, index * 1_000, 16_667, sourceWidth, sourceHeight)
     ) {
       const stats = { maxOutstandingFrames: 0 };
       class FlushBurstVideoDecoder {
@@ -353,13 +355,7 @@ describe('decoder-service', () => {
         async flush(): Promise<void> {
           const emitted: FakeVideoFrame[] = [];
           for (let index = 0; index < frameCount; index++) {
-            const frame = new FakeVideoFrame(
-              index,
-              index * 1_000,
-              16_667,
-              sourceWidth,
-              sourceHeight
-            );
+            const frame = makeFrame(index);
             emitted.push(frame);
             this.output(frame as unknown as VideoFrame);
             stats.maxOutstandingFrames = Math.max(
@@ -3432,6 +3428,208 @@ describe('decoder-service', () => {
       for (const frame of FakeVideoFrame.instances) {
         expect(frame.close).toHaveBeenCalledOnce();
       }
+    });
+
+    describe('bounded right-padded GIF source', () => {
+      const configuredWidth = 4096;
+      const codedWidth = 4160;
+      const sourceHeight = 2457;
+      const sourceSlot = codedWidth * sourceHeight * 8;
+      const target = { width: 2048, height: 1228, pixelFormat: 'rgba' } as const;
+
+      function decodeBurst(
+        count: number,
+        {
+          extraWidth = 0,
+          extraHeight = 0,
+          aboveCap = false,
+          originX = 0,
+          flip = false,
+          admit = true,
+          reserve = vi.fn(),
+          signal,
+        }: {
+          extraWidth?: number;
+          extraHeight?: number;
+          aboveCap?: boolean;
+          originX?: number;
+          flip?: boolean;
+          admit?: boolean;
+          reserve?: () => void;
+          signal?: AbortSignal;
+        } = {}
+      ) {
+        const height = aboveCap ? 2504 : sourceHeight;
+        const dimensions = { ...target, height: Math.floor(height / 2) };
+        const plan = planHalfScaleGifSource(
+          { codedWidth: configuredWidth, codedHeight: height },
+          { scale: 0.5 }
+        );
+        const { Decoder } = createFlushBurstVideoDecoder(count, configuredWidth, height, (index) =>
+          Object.assign(
+            new FakeVideoFrame(
+              index,
+              index * 500_000,
+              500_000,
+              codedWidth + extraWidth,
+              height + extraHeight,
+              configuredWidth,
+              height
+            ),
+            {
+              flip,
+              visibleRect: { x: originX, y: 0, width: configuredWidth, height },
+            }
+          )
+        );
+        vi.stubGlobal('VideoDecoder', Decoder);
+        const canvas = stubScalingCanvas(dimensions.width, dimensions.height);
+        const delivered: number[] = [];
+        const decoding = decodeFrames(
+          {
+            ...queuedEventDemux(),
+            chunks: [],
+            config: {
+              codec: 'vp09.00.10.08',
+              codedWidth: configuredWidth,
+              codedHeight: height,
+            },
+            totalFrames: count,
+          },
+          {
+            ...dimensions,
+            ...(admit && plan
+              ? {
+                  paddedGifSource: {
+                    bytes: plan.sourceBytes,
+                    configuredAboveCap: plan.configuredAboveCap,
+                    reserve,
+                  },
+                }
+              : {}),
+            onFrameAvailable: (rgba, _duration, index) => {
+              delivered.push(index);
+              globalBufferPool.release(rgba);
+            },
+          },
+          signal
+        );
+        return { canvas, decoding, delivered, dimensions };
+      }
+
+      it('delivers two source owners serially and closes both', async () => {
+        const { canvas, decoding, delivered } = decodeBurst(2);
+        expect(2 * sourceSlot + estimateActiveFrameBytes(target.width, target.height, 'rgba')).toBe(
+          200_434_688
+        );
+        await expect(decoding).resolves.toMatchObject({ selectedFrames: 2 });
+        expect(canvas.copies()).toBe(2);
+        expect(delivered).toEqual([0, 1]);
+        for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      });
+
+      it('rejects a third source owner during a native flush burst', async () => {
+        const { canvas, decoding, delivered } = decodeBurst(3);
+        await expect(decoding).rejects.toThrow('Decoded frame output memory limit exceeded');
+        expect(canvas.copies()).toBe(0);
+        expect(delivered).toEqual([]);
+        expect(FakeVideoFrame.instances).toHaveLength(3);
+        for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      });
+
+      it('resizes an actual above-cap source with admissible native row padding in order', async () => {
+        const { canvas, decoding, delivered } = decodeBurst(2, { aboveCap: true, extraHeight: 24 });
+        await expect(decoding).resolves.toMatchObject({ selectedFrames: 2 });
+        expect(canvas.copies()).toBe(2);
+        expect(delivered).toEqual([0, 1]);
+        for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      });
+
+      it('closes all above-cap source frames after a third owner arrives in a burst', async () => {
+        const { canvas, decoding, delivered } = decodeBurst(3, { aboveCap: true });
+        await expect(decoding).rejects.toThrow('Decoded frame output memory limit exceeded');
+        expect(canvas.copies()).toBe(0);
+        expect(delivered).toEqual([]);
+        expect(FakeVideoFrame.instances).toHaveLength(3);
+        for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      });
+
+      it('rejects above-cap native padding that cannot fit the source slot', async () => {
+        const { decoding } = decodeBurst(1, { aboveCap: true, extraHeight: 59 });
+        await expect(decoding).rejects.toThrow(
+          'Decoded frame dimensions exceed the per-frame memory limit'
+        );
+        expect(FakeVideoFrame.instances[0]?.close).toHaveBeenCalledOnce();
+      });
+
+      it('keeps three unpadded frames on the ordinary reservation path', async () => {
+        const reserve = vi.fn();
+        const { canvas, decoding, delivered } = decodeBurst(3, { extraWidth: -64, reserve });
+        await expect(decoding).resolves.toMatchObject({ selectedFrames: 3 });
+        expect(reserve).not.toHaveBeenCalled();
+        expect(canvas.copies()).toBe(3);
+        expect(delivered).toEqual([0, 1, 2]);
+        for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      });
+
+      it.each([{ extraWidth: 1 }, { originX: 1 }, { flip: true }, { admit: false }])(
+        'refuses out-of-policy geometry %j',
+        async (options) => {
+          const { decoding, delivered } = decodeBurst(1, options);
+          await expect(decoding).rejects.toThrow(
+            'Decoded frame dimensions exceed the per-frame memory limit'
+          );
+          expect(delivered).toEqual([]);
+          expect(FakeVideoFrame.instances[0]?.close).toHaveBeenCalledOnce();
+        }
+      );
+
+      it.each([false, true])(
+        'rejects a reported layout larger than the source slot (above cap %s)',
+        async (aboveCap) => {
+          FakeVideoFrame.allocationBytesPerPixel = 9;
+          const { decoding } = decodeBurst(1, { aboveCap });
+          await expect(decoding).rejects.toThrow(
+            'Decoded frame exceeds the padded GIF source byte reservation'
+          );
+          expect(FakeVideoFrame.instances[0]?.close).toHaveBeenCalledOnce();
+        }
+      );
+
+      it.each([false, true])(
+        'holds a native frame until resize settles after Stop (above cap %s)',
+        async (aboveCap) => {
+          const stop = new AbortController();
+          const resize = Promise.withResolvers<ImageBitmap>();
+          const { decoding, delivered, dimensions } = decodeBurst(1, {
+            aboveCap,
+            signal: stop.signal,
+          });
+          const createBitmap = vi.fn(() => resize.promise);
+          vi.stubGlobal('createImageBitmap', createBitmap);
+          const settlement = expect(decoding).rejects.toMatchObject({ name: 'AbortError' });
+          const closeBitmap = vi.fn();
+
+          await vi.waitFor(() => expect(createBitmap).toHaveBeenCalledOnce());
+          try {
+            stop.abort();
+            await Promise.resolve();
+            expect(FakeVideoFrame.instances[0]?.close).not.toHaveBeenCalled();
+            expect(delivered).toEqual([]);
+          } finally {
+            resize.resolve({
+              width: dimensions.width,
+              height: dimensions.height,
+              close: closeBitmap,
+            });
+            await settlement;
+          }
+          expect(closeBitmap).toHaveBeenCalledOnce();
+          expect(FakeVideoFrame.instances[0]?.close).toHaveBeenCalledOnce();
+          expect(delivered).toEqual([]);
+          expect(globalBufferPool.totalActiveMemory).toBe(0);
+        }
+      );
     });
 
     it('uses high-bit-depth allocationSize for staged source-frame admission', async () => {
