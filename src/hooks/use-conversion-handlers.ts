@@ -33,6 +33,7 @@ export function useConversionHandlers(options: ConversionHandlersOptions): {
   handleCancelAnalysis: () => void;
   handleRetry: () => void;
   handleDismissError: () => void;
+  isBusyPreviewSuppressed: () => boolean;
 } {
   const runtime = new ConversionRuntimeController({
     setConversionStartTime: options.setConversionStartTime,
@@ -54,5 +55,6 @@ export function useConversionHandlers(options: ConversionHandlersOptions): {
     handleCancelAnalysis: () => handleCancelAnalysis(runtime),
     handleRetry: () => handleRetry(runtime, options.t),
     handleDismissError,
+    isBusyPreviewSuppressed: runtime.isBusyPreviewSuppressed,
   };
 }
