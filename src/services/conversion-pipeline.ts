@@ -55,7 +55,7 @@ import { calculateWebpWorkerCountForBudget, WebpFrameMemoryBudget } from './fram
 import {
   clearCanvasCache,
   MOTION_SIGNATURE_PEAK_BYTES,
-  resolveVideoDimensions,
+  resolveConversionDimensions,
 } from './frame-utils';
 import { encodeGif } from './gif-encoder-service';
 import { encodeWebpOffscreen } from './offscreen-webp-encoder';
@@ -250,7 +250,7 @@ async function _runPipelineInner(
     }
 
     const cfg = demuxResult.config as ContainerVideoDecoderConfig;
-    const dims = resolveVideoDimensions({ ...cfg, rotation: demuxResult.rotation });
+    const dims = resolveConversionDimensions({ ...cfg, rotation: demuxResult.rotation }, request);
     if (!dims) throw new Error('Unable to determine video dimensions');
     const { width: codedWidth, height: codedHeight } = dims;
 

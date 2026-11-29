@@ -6,7 +6,7 @@
  *
  * Zero-copy frame processing where possible:
  * - VideoFrame.copyTo() for standard 4-channel formats (RGBA/BGRA/RGBX/BGRX)
- * - createImageBitmap fallback only for unsupported formats
+ * - Canvas for scaling and unsupported layouts, using createImageBitmap for resize
  *
  * The owned VP8 encoder can request packed RGB or opaque RGBA from the
  * same native or canvas frame source.
@@ -14,13 +14,22 @@
  * BufferPool: Reuses Uint8Array allocations across frames to reduce GC.
  */
 
-import type { VideoRotation } from '@t/conversion-types';
-import { MAX_FRAME_PIXEL_COUNT } from '@utils/constants';
+import type { ConversionRequest, VideoRotation } from '@t/conversion-types';
+import {
+  FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
+  GIF_MAX_CODED_RIGHT_PADDING,
+  MAX_FRAME_PIXEL_COUNT,
+} from '@utils/constants';
 
 import type { BufferPool } from './buffer-pool';
 import { getPooledBufferSize, globalBufferPool } from './buffer-pool';
 import { ConversionMemoryLimitError } from './conversion-memory-limit-error';
-import type { CpuPixelFormat } from './frame-memory';
+import {
+  estimateActiveFrameBytes,
+  estimateRuntimeDecodedSourceFrameBytes,
+  estimateSerialGifCanvasTargetBytes,
+  type CpuPixelFormat,
+} from './frame-memory';
 import { OwnedVp8MemoryAdmissionError } from './owned-vp8-memory-admission-error';
 
 function isMemoryAdmissionError(error: unknown): boolean {
@@ -81,6 +90,79 @@ export function resolveVideoDimensions(
   return config.rotation === 90 || config.rotation === 270
     ? { width: height, height: width }
     : { width, height };
+}
+
+/** Compute the bounded serial GIF route for configured or native padded geometry. */
+export function planHalfScaleGifSource(
+  config: VideoConfigWithDimensions,
+  settings: Pick<ConversionRequest, 'scale' | 'smartFrameSkip'>
+) {
+  const {
+    codedWidth: width,
+    codedHeight: height,
+    displayAspectWidth,
+    displayAspectHeight,
+  } = config;
+  const hasDisplayAspect = displayAspectWidth !== undefined || displayAspectHeight !== undefined;
+  if (
+    settings.scale !== 0.5 ||
+    (settings.smartFrameSkip ?? 'off') !== 'off' ||
+    (config.rotation ?? 0) !== 0 ||
+    width === undefined ||
+    height === undefined ||
+    !Number.isSafeInteger(width) ||
+    !Number.isSafeInteger(height) ||
+    width < 1 ||
+    height < 1 ||
+    (hasDisplayAspect && (displayAspectWidth !== width || displayAspectHeight !== height))
+  ) {
+    return null;
+  }
+
+  const paddedWidth = width + GIF_MAX_CODED_RIGHT_PADDING;
+  if (
+    paddedWidth <= MAX_FRAME_PIXEL_COUNT / height ||
+    paddedWidth > FRAME_PIPELINE_MEMORY_BUDGET_BYTES / height
+  ) {
+    return null;
+  }
+  const configuredAboveCap = width > MAX_FRAME_PIXEL_COUNT / height;
+  const targetWidth = Math.max(1, Math.floor(width / 2));
+  const targetHeight = Math.max(1, Math.floor(height / 2));
+  const targetBytes = configuredAboveCap
+    ? estimateSerialGifCanvasTargetBytes(targetWidth, targetHeight)
+    : estimateActiveFrameBytes(targetWidth, targetHeight, 'rgba');
+  const paddedBytes = estimateRuntimeDecodedSourceFrameBytes(
+    paddedWidth,
+    height,
+    width,
+    height,
+    null
+  );
+  // Keep two source owners beside a single target resize. For an already
+  // above-limit input, reserve the remaining space so measured native row
+  // padding fits only when charged to the same two source slots.
+  const sourceCapacity = Math.floor((FRAME_PIPELINE_MEMORY_BUDGET_BYTES - targetBytes) / 2);
+  if (paddedBytes > sourceCapacity) return null;
+  const sourceBytes = configuredAboveCap ? sourceCapacity : paddedBytes;
+  return {
+    width,
+    height,
+    sourceBytes,
+    frameBytes: 2 * sourceBytes + targetBytes,
+    configuredAboveCap,
+  };
+}
+
+/** Keep ordinary dimension checks and allow the serial plan only for half-scale GIF. */
+export function resolveConversionDimensions(
+  config: VideoConfigWithDimensions,
+  options: Pick<ConversionRequest, 'format' | 'scale' | 'smartFrameSkip'>
+): { width: number; height: number } | null {
+  const ordinary = resolveVideoDimensions(config);
+  if (ordinary || options.format !== 'gif') return ordinary;
+  const plan = planHalfScaleGifSource(config, options);
+  return plan ? { width: plan.width, height: plan.height } : null;
 }
 
 // ─── Cached copyTo path ───────────────────────────────────────────
@@ -263,11 +345,11 @@ async function copyFrameCanvas(
       });
       try {
         ctx.drawImage(bitmap, 0, 0);
-        const imageData = ctx.getImageData(0, 0, width, height);
-        return convertImageData(imageData, width, height, pixelFormat);
       } finally {
         bitmap.close();
       }
+      const imageData = ctx.getImageData(0, 0, width, height);
+      return convertImageData(imageData, width, height, pixelFormat);
     } catch (error) {
       if (isMemoryAdmissionError(error)) throw error;
       // Fallback: canvas drawImage with source→dest rect scaling

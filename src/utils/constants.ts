@@ -21,8 +21,10 @@ export const BYTES_PER_KB = 1024;
 /** Bytes per megabyte (1024 KB) */
 export const BYTES_PER_MB = BYTES_PER_KB * BYTES_PER_KB;
 
-/** Maximum file size allowed for upload (500 MB) */
+/** Standard local input size limit (500 MiB). */
 export const MAX_FILE_SIZE = 500 * BYTES_PER_MB;
+/** Extended limit for MP4 validated through file-backed range reads. */
+export const MAX_RANGE_MP4_BYTES = 512 * BYTES_PER_MB;
 
 /** Maximum codec-private decoder configuration retained or sent to a Worker. */
 export const MAX_CODEC_DESCRIPTION_BYTES = 1 * BYTES_PER_MB;
@@ -65,7 +67,7 @@ export const WEBP_MAX_FRAMES = 9000;
 
 /** Maximum number of frames that may be emitted into one GIF output. */
 export const GIF_MAX_OUTPUT_FRAMES = 9_000;
-/** Maximum cumulative GIF bytes retained by the owned GIF writer. */
+/** Maximum GIF output storage, including overlapping write and finalization allocations. */
 export const GIF_MAX_OUTPUT_BYTES = 256 * BYTES_PER_MB;
 
 /** Aggregate frame-pipeline and WebP-finalization memory envelope. */
@@ -176,6 +178,9 @@ export const GIF_LZW_RATIO = 0.1;
 /** GIF encoder maximum initial buffer estimate (32 MB) */
 export const GIF_MAX_BUFFER_BYTES = 32 * BYTES_PER_MB;
 
+/** Maximum native right-edge padding eligible for a half-scale GIF. */
+export const GIF_MAX_CODED_RIGHT_PADDING = 64;
+
 // ============================================================================
 // TIMEOUT CONSTANTS (milliseconds)
 // ============================================================================
@@ -225,11 +230,12 @@ export const MEMORY_DEFAULT_AVAILABLE_MB = 1024;
 export const WORKER_MAX_MEMORY_MB = CONVERSION_MEMORY_BUDGET_BYTES / BYTES_PER_MB;
 
 /**
- * Maximum pixels in one decoded frame under the default worker memory budget.
+ * Ordinary coded and displayed pixel limit for one decoded frame.
  *
- * A live task retains a power-of-two RGB pool buffer plus a decoded surface,
- * RGBA staging, and Canvas storage. Twenty bytes per pixel conservatively
- * covers that rounded peak, and the frame-concurrency gate shares this budget.
+ * The ordinary guard models a decoded surface, Canvas storage, and format-specific
+ * pixel staging, including rounded allocations on pooled paths. The frame-concurrency
+ * gate shares this budget. Serial half-scale GIF checks source layout and peak
+ * resize/readback bytes separately.
  */
 export const MAX_FRAME_PIXEL_COUNT = Math.floor(FRAME_PIPELINE_MEMORY_BUDGET_BYTES / 20);
 
