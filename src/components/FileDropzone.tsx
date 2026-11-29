@@ -218,6 +218,18 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
   });
 
   createEffect(() => {
+    if (!isBusy() || !local.suppressBusyPreview) return;
+    // The old tile may already be detached. Reset its native player before the
+    // next selection preview is mounted with the same source URL.
+    const video = previewVideoElement;
+    if (!video) return;
+    stopSelectionPreview();
+    previewVideoElement = undefined;
+    video.removeAttribute('src');
+    video.load();
+  });
+
+  createEffect(() => {
     if (!focusAfterSelection() || !hasFile() || !isInteractive()) return;
     queueMicrotask(() => {
       if (disposed || !focusAfterSelection() || !hasFile() || !isInteractive()) return;

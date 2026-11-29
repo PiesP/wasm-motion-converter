@@ -74,6 +74,48 @@ describe('FileDropzone', () => {
     document.body.innerHTML = '';
   });
 
+  it('retires only the previous selection video when a busy conversion suppresses preview', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const [busy, setBusy] = createSignal(false);
+    const [suppress, setSuppress] = createSignal(false);
+    const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    const dispose = render(
+      () => (
+        <FileDropzone
+          onFileSelected={() => {}}
+          previewUrl="blob:selected"
+          busy={busy()}
+          suppressBusyPreview={suppress()}
+        />
+      ),
+      container
+    );
+    const preview = () => container.querySelector<HTMLVideoElement>('#selection-preview-video');
+
+    const ordinary = preview();
+    setBusy(true);
+    expect(ordinary?.getAttribute('src')).toBe('blob:selected');
+    expect(load).not.toHaveBeenCalled();
+    setBusy(false);
+
+    const retiring = preview();
+    expect(retiring).not.toBe(ordinary);
+    setSuppress(true);
+    expect(load).not.toHaveBeenCalled();
+    setBusy(true);
+    expect(retiring?.hasAttribute('src')).toBe(false);
+    expect(load.mock.instances).toEqual([retiring]);
+    expect(container.querySelector('video')).toBeNull();
+
+    setSuppress(false);
+    setBusy(false);
+    expect(preview()).not.toBe(retiring);
+    expect(preview()?.getAttribute('src')).toBe('blob:selected');
+    expect(load).toHaveBeenCalledOnce();
+    dispose();
+  });
+
   it('preserves busy file metadata and restores selection preview when the busy video is suppressed', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
