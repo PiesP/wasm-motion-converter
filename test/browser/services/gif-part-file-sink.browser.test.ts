@@ -162,3 +162,102 @@ it('keeps data from a file created between absence check and acquisition', async
     expect(await first.text()).toBe('another writer');
   });
 });
+
+it.each(['part', 'manifest'] as const)(
+  'removes an empty %s after a failed initial snapshot',
+  async (kind) => {
+    await withFolder(async (folder) => {
+      seedNames();
+      const sink = createGifPartFileSink(folder);
+      const { signal } = new AbortController();
+      if (kind === 'manifest') await sink.save(part, signal);
+
+      const filename = kind === 'manifest' ? 'parts_3333333333334333.json' : partFilename;
+      const failure = new DOMException('Initial snapshot failed', 'NotReadableError');
+      vi.spyOn(FileSystemFileHandle.prototype, 'getFile').mockRejectedValueOnce(failure);
+      const saving = kind === 'manifest' ? sink.finish(signal) : sink.save(part, signal);
+      await expect(saving).rejects.toBe(failure);
+
+      const result = await folder.getDirectoryHandle(sink.folderName);
+      await expect(result.getFileHandle(filename)).rejects.toMatchObject({ name: 'NotFoundError' });
+      await sink.removeEmptyFolder();
+      if (kind === 'part') {
+        await expect(folder.getDirectoryHandle(sink.folderName)).rejects.toMatchObject({
+          name: 'NotFoundError',
+        });
+      } else {
+        const first = await (await result.getFileHandle(partFilename)).getFile();
+        expect(await first.arrayBuffer()).toEqual(bytes);
+        await sink.finish(signal);
+        await expect(result.getFileHandle(manifestFilename)).resolves.toBeDefined();
+      }
+    });
+  }
+);
+
+it('preserves data discovered while checking a failed initial snapshot', async () => {
+  await withFolder(async (folder) => {
+    seedNames();
+    const sink = createGifPartFileSink(folder);
+    const failure = new DOMException('Initial snapshot failed', 'NotReadableError');
+    vi.spyOn(FileSystemFileHandle.prototype, 'getFile').mockImplementationOnce(async function (
+      this: FileSystemFileHandle
+    ) {
+      const writer = await this.createWritable();
+      await writer.write('another writer');
+      await writer.close();
+      throw failure;
+    });
+
+    await expect(sink.save(part, new AbortController().signal)).rejects.toMatchObject({
+      errors: [failure, expect.any(Error)],
+    });
+    expect(sink.count).toBe(0);
+    const result = await folder.getDirectoryHandle(sink.folderName);
+    const first = await (await result.getFileHandle(partFilename)).getFile();
+    expect(await first.text()).toBe('another writer');
+  });
+});
+
+it('leaves an entry in place when both snapshots fail', async () => {
+  await withFolder(async (folder) => {
+    seedNames();
+    const sink = createGifPartFileSink(folder);
+    const failure = new DOMException('Initial snapshot failed', 'NotReadableError');
+    const cleanupFailure = new DOMException('Still unreadable', 'NotReadableError');
+    vi.spyOn(FileSystemFileHandle.prototype, 'getFile')
+      .mockRejectedValueOnce(failure)
+      .mockRejectedValueOnce(cleanupFailure);
+
+    await expect(sink.save(part, new AbortController().signal)).rejects.toMatchObject({
+      errors: [failure, cleanupFailure],
+    });
+    expect(sink.count).toBe(0);
+    const result = await folder.getDirectoryHandle(sink.folderName);
+    await expect(result.getFileHandle(partFilename)).resolves.toBeDefined();
+  });
+});
+
+it('preserves data written after the first empty snapshot if opening the writer fails', async () => {
+  await withFolder(async (folder) => {
+    seedNames();
+    const sink = createGifPartFileSink(folder);
+    const failure = new DOMException('Writer open failed', 'NotAllowedError');
+    const open = FileSystemFileHandle.prototype.createWritable;
+    vi.spyOn(FileSystemFileHandle.prototype, 'createWritable').mockImplementationOnce(
+      async function (this: FileSystemFileHandle) {
+        const writer = await open.call(this);
+        await writer.write('another writer');
+        await writer.close();
+        throw failure;
+      }
+    );
+    await expect(sink.save(part, new AbortController().signal)).rejects.toMatchObject({
+      errors: [failure, expect.any(Error)],
+    });
+    const result = await folder.getDirectoryHandle(sink.folderName);
+    const first = await (await result.getFileHandle(partFilename)).getFile();
+    expect(await first.text()).toBe('another writer');
+    expect(sink.count).toBe(0);
+  });
+});

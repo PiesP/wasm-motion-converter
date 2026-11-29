@@ -45,6 +45,9 @@ async function removeOwnedEntry(
         ? await directory.getFileHandle(entry.name)
         : await directory.getDirectoryHandle(entry.name);
     if (!(await entry.isSameEntry(current))) throw new Error('The output entry changed');
+    if (current.kind === 'file' && (await current.getFile()).size !== 0) {
+      throw new Error('The output entry already contains data');
+    }
     await directory.removeEntry(entry.name);
   } catch (error) {
     if (!isMissing(error)) throw error;
@@ -62,10 +65,11 @@ async function writeNewFile(
   await requireMissing(directory.getFileHandle(name));
   signal.throwIfAborted();
   const file = await directory.getFileHandle(name, { create: true });
-  // Do not claim an entry containing data if another writer reached it first.
-  if ((await file.getFile()).size !== 0) throw new Error('The output entry already contains data');
+  let containsExistingData = false;
   let writer: FileSystemWritableFileStream | undefined;
   try {
+    containsExistingData = (await file.getFile()).size !== 0;
+    if (containsExistingData) throw new Error('The output entry already contains data');
     signal.throwIfAborted();
     writer = await file.createWritable();
     signal.throwIfAborted();
@@ -73,6 +77,7 @@ async function writeNewFile(
     signal.throwIfAborted();
     await writer.close();
   } catch (error) {
+    if (containsExistingData) throw error;
     // A native write failure can put the stream in an errored state already.
     await writer?.abort().catch(() => undefined);
     try {
