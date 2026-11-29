@@ -18,6 +18,7 @@ import { useLocale } from '@hooks/use-locale';
 import { useNetworkState } from '@hooks/use-network-state';
 import { debounce } from '@piesp/browser-core/async';
 import { getErrorMessage } from '@piesp/browser-core/error';
+import { planHalfScaleGifSource } from '@services/frame-utils';
 import { dismissConfirmation } from '@stores/confirmation-store';
 import {
   conversionSettings,
@@ -249,6 +250,17 @@ const App: Component = () => {
     () => appState() === 'analyzing' || appState() === 'converting' || appState() === 'cancelling'
   );
 
+  const suppressBusyPreview = createMemo(() => {
+    if (!isConversionActive()) return false;
+    const settings = conversionSettings();
+    const metadata = videoMetadata();
+    if (settings.format !== 'gif' || !metadata?.config) return false;
+    return (
+      planHalfScaleGifSource({ ...metadata.config, rotation: metadata.rotation }, settings)
+        ?.configuredAboveCap ?? false
+    );
+  });
+
   // Metadata summary for dropzone card: "1920×1080 · 0:12 · 30fps · 18.4 MB"
   const metadataSummary = createMemo(() => {
     const meta = videoMetadata();
@@ -416,6 +428,7 @@ const App: Component = () => {
                 }
                 onFileSelected={handleFileSelected}
                 previewUrl={videoPreviewUrl()}
+                suppressBusyPreview={suppressBusyPreview()}
                 progress={dropzoneStatus()?.progress}
                 busy={dropzoneStatus()?.busy}
                 showElapsedTime={dropzoneStatus()?.showElapsedTime}

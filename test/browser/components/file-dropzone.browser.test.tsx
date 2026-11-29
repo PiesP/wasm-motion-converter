@@ -74,6 +74,40 @@ describe('FileDropzone', () => {
     document.body.innerHTML = '';
   });
 
+  it('preserves busy file metadata and restores selection preview when the busy video is suppressed', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const [busy, setBusy] = createSignal(true);
+    const [suppress, setSuppress] = createSignal(false);
+    const dispose = render(
+      () => (
+        <FileDropzone
+          onFileSelected={() => {}}
+          previewUrl="blob:first"
+          busy={busy()}
+          suppressBusyPreview={suppress()}
+          fileName="dense.webm"
+          fileSize={100}
+          metadataSummary="4096×2504"
+        />
+      ),
+      container
+    );
+
+    expect(container.querySelector('video')).not.toBeNull();
+    setSuppress(true);
+    expect(container.querySelector('video')).toBeNull();
+    expect(container.querySelector('[data-testid="dropzone"]')?.getAttribute('aria-busy')).toBe(
+      'true'
+    );
+    expect(container.textContent).toContain('dense.webm');
+    expect(container.textContent).toContain('4096×2504');
+
+    setBusy(false);
+    expect(container.querySelector('#selection-preview-video')).not.toBeNull();
+    dispose();
+  });
+
   it('replaces the pending timeout when another file is selected', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
