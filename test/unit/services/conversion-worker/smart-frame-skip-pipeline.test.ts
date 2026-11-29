@@ -74,7 +74,7 @@ beforeEach(() => {
         gifRetainedImageDataWrites: 10,
         gifRetainedWasmCapacityBytes: 65_536,
       });
-      return new Uint8Array([1, 2, 3]);
+      return new Blob([Uint8Array.of(1, 2, 3)], { type: 'image/gif' });
     }
   );
   mocks.encodeWebp.mockReset().mockImplementation(
@@ -109,6 +109,25 @@ afterEach(() => {
 });
 
 describe('worker pipeline smart frame skip forwarding', () => {
+  it('routes above-cap half-scale GIF dimensions to the bounded encoder', async () => {
+    mocks.demuxVideo.mockResolvedValueOnce({
+      ...demuxResult,
+      config: { ...demuxResult.config, codedWidth: 4096, codedHeight: 2504 },
+    });
+    await runWorkerPipeline(
+      new Blob(['video']),
+      { ...baseOptions, scale: 0.5, smartFrameSkip: 'off' },
+      vi.fn(),
+      'above-cap-gif'
+    );
+    expect(mocks.encodeGif.mock.calls[0]?.[1]).toMatchObject({
+      width: 4096,
+      height: 2504,
+      scale: 0.5,
+    });
+    expect(demuxResult.dispose).toHaveBeenCalledOnce();
+  });
+
   it.each(['gif', 'webp'] as const)(
     'forwards playback counts to the %s encoder',
     async (format) => {
@@ -187,7 +206,8 @@ describe('worker pipeline smart frame skip forwarding', () => {
         maxOutputBytes: 1024,
         smartFrameSkip: 'adaptive',
       }),
-      undefined
+      undefined,
+      'blob'
     );
     expect(result.profile?.stages.map((stage) => stage.stage)).toEqual([
       'demuxing',
@@ -264,7 +284,8 @@ describe('worker pipeline smart frame skip forwarding', () => {
     expect(mocks.encodeGif).toHaveBeenCalledWith(
       expect.objectContaining({ rotation: 270 }),
       expect.objectContaining({ width: 48, height: 80 }),
-      undefined
+      undefined,
+      'blob'
     );
   });
 
@@ -344,11 +365,17 @@ describe('worker pipeline smart frame skip forwarding', () => {
   });
 
   it('transfers only output view bytes when the encoder returns spare capacity', async () => {
-    mocks.encodeGif.mockImplementationOnce(async () =>
+    mocks.encodeWebp.mockImplementationOnce(async () =>
       new Uint8Array([99, 1, 2, 3, 99]).subarray(1, 4)
     );
 
-    const result = await runWorkerPipeline(new ArrayBuffer(8), baseOptions, vi.fn(), 'view-output');
+    const result = await runWorkerPipeline(
+      new ArrayBuffer(8),
+      { ...baseOptions, format: 'webp' },
+      vi.fn(),
+      'view-output'
+    );
+    if (!(result.outputBuffer instanceof ArrayBuffer)) throw new TypeError('Expected WebP buffer');
     expect([...new Uint8Array(result.outputBuffer)]).toEqual([1, 2, 3]);
     expect(result.outputBuffer.byteLength).toBe(3);
     expect(result.profile?.operationTotals.outputCopy.samples).toBe(1);
@@ -379,7 +406,7 @@ describe('worker pipeline smart frame skip forwarding', () => {
         nowMs = 480;
         options.onFrameEncoded?.(2, 12);
         options.onEncodingComplete?.({ decodedFrames: 30, encodedFrames: 2, emittedFrames: 2 });
-        return new Uint8Array([1, 2, 3]);
+        return new Blob([Uint8Array.of(1, 2, 3)], { type: 'image/gif' });
       }
     );
     const postMessage = vi.fn();

@@ -25,6 +25,7 @@ import {
   DEFAULT_FPS,
   FPS_CLAMP_MAX,
   FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
+  GIF_MAX_CODED_RIGHT_PADDING,
   MAX_DECODE_INPUT_CHUNKS,
   MAX_FRAME_PIXEL_COUNT,
   MIN_OUTPUT_FPS,
@@ -51,6 +52,7 @@ import {
   estimateActiveFrameBytes,
   estimateDecodedSourceFrameBytes,
   estimateRuntimeDecodedSourceFrameBytes,
+  estimateSerialGifCanvasTargetBytes,
   type FrameMemoryHandoff,
   type FrameMemoryReservation,
   type WebpFrameMemoryBudget,
@@ -165,6 +167,14 @@ export interface DecodeOptions {
   processingFailureSignal?: AbortSignal | undefined;
   /** Allow one ordered CPU pixel copy to overlap a slow downstream delivery. */
   stagedCopyLookahead?: boolean | undefined;
+  /** GIF admitted a serial half-scale decode and two bounded native source owners. */
+  paddedGifSource?:
+    | {
+        bytes: number;
+        configuredAboveCap: boolean;
+        reserve: () => void;
+      }
+    | undefined;
   /** Shared WebP source/task/result reservation ledger for the parallel path. */
   frameMemoryBudget?: WebpFrameMemoryBudget | undefined;
   /** Testable lower ceiling; production callers cannot raise the hard packet-work limit. */
@@ -229,6 +239,7 @@ export async function decodeFrames(
     smartFrameSkip: effectiveSmartSkip = 'off',
     processingFailureSignal,
     stagedCopyLookahead = false,
+    paddedGifSource,
     frameMemoryBudget,
     maxInputChunks,
   } = opts;
@@ -285,8 +296,10 @@ export async function decodeFrames(
     (demux.config.displayAspectHeight ?? 0) > 0
       ? (demux.config.displayAspectHeight ?? configuredSourceHeight)
       : configuredSourceHeight;
-  const MAX_DECODE_QUEUE = 8;
-  const queuedSourceHeadroomCount = MAX_DECODE_QUEUE + 1;
+  const configuredAboveCap = paddedGifSource?.configuredAboveCap ?? false;
+  // Restrict outstanding decode requests as well as app-owned frames. Native
+  // decoder references may remain internal after a request leaves this queue.
+  const queuedSourceHeadroomCount = configuredAboveCap ? 1 : 9;
   const maxPendingConversions = frameMemoryBudget
     ? frameMemoryBudget.calculatePendingSourceCapacity(
         estimateDecodedSourceFrameBytes(
@@ -316,15 +329,18 @@ export async function decodeFrames(
     );
   }
   const targetWorkingBytes =
-    frameMemoryBudget?.targetTaskBytes ?? estimateActiveFrameBytes(width, height, pixelFormat);
-  const queuedSourceHeadroomBytes =
-    estimateRuntimeDecodedSourceFrameBytes(
-      configuredSourceWidth,
-      configuredSourceHeight,
-      configuredDisplayWidth,
-      configuredDisplayHeight,
-      null
-    ) * queuedSourceHeadroomCount;
+    frameMemoryBudget?.targetTaskBytes ??
+    (configuredAboveCap
+      ? estimateSerialGifCanvasTargetBytes(width, height)
+      : estimateActiveFrameBytes(width, height, pixelFormat));
+  const configuredRuntimeSourceBytes = estimateRuntimeDecodedSourceFrameBytes(
+    configuredSourceWidth,
+    configuredSourceHeight,
+    configuredDisplayWidth,
+    configuredDisplayHeight,
+    null
+  );
+  const queuedSourceHeadroomBytes = configuredRuntimeSourceBytes * queuedSourceHeadroomCount;
   const twoTargetSourceCapacity = calculateStagedFrameSourceCapacity(
     configuredSourceWidth,
     configuredSourceHeight,
@@ -338,11 +354,13 @@ export async function decodeFrames(
     motionMemoryBytes
   );
   let stagedLookaheadEnabled =
+    !configuredAboveCap &&
     stagedCopyLookahead &&
     (frameMemoryBudget
       ? frameMemoryBudget.allowsTargetLookahead
       : twoTargetSourceCapacity >= queuedSourceHeadroomCount);
   let retainedSourceFrameBytes = 0;
+  let paddedGifActive = configuredAboveCap;
   let activeStagedTargetSlots = 0;
   let stagedTargetGateClosed = false;
   const stagedTargetWaiters: Array<{
@@ -402,6 +420,9 @@ export async function decodeFrames(
   const encodedChunkReservations = new Map<number, EncodedChunkReservation[]>();
   const encodedChunkBudgetBytes = demux.encodedChunkBudgetBytes;
   let retainedEncodedChunkBytes = 0;
+  let outstandingEncodedChunks = 0;
+  let usedMidstreamFlush = false;
+  let maxSubmittedTimestampUs = Number.NEGATIVE_INFINITY;
   let inputFrameCount = 0;
   let inputChunkCount = 0;
   let keptFrameCount = 0;
@@ -425,8 +446,11 @@ export async function decodeFrames(
     const pending = pendingPresentationFrame;
     pendingPresentationFrame = null;
     if (!pending) return;
-    pending.releaseReservation();
-    pending.frame.close();
+    try {
+      pending.frame.close();
+    } finally {
+      pending.releaseReservation();
+    }
   };
   // Noise floor estimation: collect frame diff stdDev from first N frames
   const noiseFloorSamples: number[] = [];
@@ -632,6 +656,9 @@ export async function decodeFrames(
       }
     }
 
+    encodedChunkReservations.clear();
+    retainedEncodedChunkBytes = 0;
+    outstandingEncodedChunks = 0;
     return primaryFailure ?? cleanupFailure;
   };
 
@@ -650,6 +677,33 @@ export async function decodeFrames(
   let activeConfig: VideoDecoderConfig;
   try {
     activeConfig = await resolveDecoderConfig(demux.config, hwAccel);
+    if (
+      demux.verifyStandaloneVp9Keys &&
+      queuedSourceHeadroomBytes + targetWorkingBytes + motionMemoryBytes >
+        FRAME_PIPELINE_MEMORY_BUDGET_BYTES
+    ) {
+      // Ordinary decoding can deliver two frames in one burst even when all are keys.
+      const fitsTwoSourceFrames =
+        2 * configuredRuntimeSourceBytes + targetWorkingBytes + motionMemoryBytes <=
+        FRAME_PIPELINE_MEMORY_BUDGET_BYTES;
+      const standalone =
+        fitsTwoSourceFrames && (await demux.verifyStandaloneVp9Keys().catch(() => false));
+      signal?.throwIfAborted();
+      processingFailureSignal?.throwIfAborted();
+      if (!standalone) {
+        // Request earlier output when a native burst could exceed source-frame credit.
+        const lowLatencyConfig = { ...activeConfig, optimizeForLatency: true };
+        try {
+          if ((await VideoDecoder.isConfigSupported(lowLatencyConfig)).supported) {
+            activeConfig = lowLatencyConfig;
+          }
+        } catch {
+          // The ordinary configuration has already passed the support check.
+        }
+      }
+      signal?.throwIfAborted();
+      processingFailureSignal?.throwIfAborted();
+    }
   } catch (error) {
     recordDecoderError(error);
     const primaryFailure = getLatchedFailureError() ?? normalizeFailure(error);
@@ -682,6 +736,7 @@ export async function decodeFrames(
   const releaseEncodedChunk = (reservation: EncodedChunkReservation): void => {
     if (reservation.released) return;
     reservation.released = true;
+    outstandingEncodedChunks--;
     retainedEncodedChunkBytes = Math.max(0, retainedEncodedChunkBytes - reservation.bytes);
 
     const timestampReservations = encodedChunkReservations.get(reservation.timestamp);
@@ -704,26 +759,63 @@ export async function decodeFrames(
         if (candidate.bytes < reservation.bytes) reservation = candidate;
       }
     }
-    if (reservation) releaseEncodedChunk(reservation);
+    if (reservation) {
+      releaseEncodedChunk(reservation);
+      if (demux.setPacketReadGate) wakeDecodeCapacityWait?.();
+    }
   };
 
+  const isSafeExtent = (frameWidth: number, frameHeight: number): boolean =>
+    Number.isSafeInteger(frameWidth) &&
+    Number.isSafeInteger(frameHeight) &&
+    frameWidth > 0 &&
+    frameHeight > 0 &&
+    frameWidth <= MAX_FRAME_PIXEL_COUNT / frameHeight;
   const hasSafeFrameDimensions = (frame: VideoFrame): boolean => {
-    const dimensions = [
-      [frame.codedWidth, frame.codedHeight],
-      [frame.displayWidth, frame.displayHeight],
-    ] as const;
-    return dimensions.every(
-      ([frameWidth, frameHeight]) =>
-        Number.isSafeInteger(frameWidth) &&
-        Number.isSafeInteger(frameHeight) &&
-        frameWidth > 0 &&
-        frameHeight > 0 &&
-        frameWidth <= MAX_FRAME_PIXEL_COUNT / frameHeight
+    if (!configuredAboveCap) {
+      if (!isSafeExtent(frame.displayWidth, frame.displayHeight)) return false;
+      if (isSafeExtent(frame.codedWidth, frame.codedHeight)) return true;
+    }
+    if (!paddedGifSource) return false;
+    const rect = frame.visibleRect;
+    if (
+      !Number.isSafeInteger(frame.codedWidth) ||
+      frame.codedWidth < configuredSourceWidth ||
+      frame.codedWidth > configuredSourceWidth + GIF_MAX_CODED_RIGHT_PADDING ||
+      frame.displayWidth !== configuredSourceWidth ||
+      frame.displayHeight !== configuredSourceHeight ||
+      !rect ||
+      rect.x !== 0 ||
+      rect.y !== 0 ||
+      rect.width !== configuredSourceWidth ||
+      rect.height !== configuredSourceHeight ||
+      ('rotation' in frame && frame.rotation !== 0) ||
+      ('flip' in frame && frame.flip)
+    ) {
+      return false;
+    }
+    if (!configuredAboveCap) {
+      return (
+        frame.codedWidth > configuredSourceWidth && frame.codedHeight === configuredSourceHeight
+      );
+    }
+    // Verify the actual coded size including native row padding, even when
+    // allocationSize reports only the copyable visible planes.
+    return (
+      Number.isSafeInteger(frame.codedHeight) &&
+      frame.codedHeight >= configuredSourceHeight &&
+      frame.codedWidth <= paddedGifSource.bytes / frame.codedHeight &&
+      estimateRuntimeDecodedSourceFrameBytes(
+        frame.codedWidth,
+        frame.codedHeight,
+        frame.displayWidth,
+        frame.displayHeight,
+        null
+      ) <= paddedGifSource.bytes
     );
   };
 
-  const retainPresentationFrame = (frame: VideoFrame, knownEndUs: number | null): void => {
-    let releaseReservation: () => void;
+  const getSourceReservationBytes = (frame: VideoFrame): number => {
     let runtimeAllocationBytes: number | null = null;
     if (frame.format != null && typeof frame.allocationSize === 'function') {
       try {
@@ -739,6 +831,17 @@ export async function decodeFrames(
       frame.displayHeight,
       runtimeAllocationBytes
     );
+    if (!paddedGifActive || !paddedGifSource) return sourceBytes;
+    if (sourceBytes > paddedGifSource.bytes) {
+      throw new Error('Decoded frame exceeds the padded GIF source byte reservation');
+    }
+    // Charge the full slot even when this frame's runtime layout is smaller.
+    return paddedGifSource.bytes;
+  };
+
+  const retainPresentationFrame = (frame: VideoFrame, knownEndUs: number | null): void => {
+    let releaseReservation: () => void;
+    const sourceBytes = getSourceReservationBytes(frame);
     if (frameMemoryBudget) {
       const reservation = frameMemoryBudget.tryReserveSource(sourceBytes);
       if (!reservation) {
@@ -789,6 +892,7 @@ export async function decodeFrames(
       encodedChunkReservations.set(chunk.timestamp, [reservation]);
     }
     retainedEncodedChunkBytes += bytes;
+    outstandingEncodedChunks++;
     return reservation;
   };
 
@@ -884,21 +988,7 @@ export async function decodeFrames(
         let sourceReservationActive = false;
         let sourceMemoryReservation: FrameMemoryReservation | null = null;
         try {
-          let runtimeAllocationBytes: number | null = null;
-          if (frame.format != null && typeof frame.allocationSize === 'function') {
-            try {
-              runtimeAllocationBytes = frame.allocationSize();
-            } catch {
-              // Unknown runtime layout uses the conservative 8-Bpp fallback below.
-            }
-          }
-          sourceReservationBytes = estimateRuntimeDecodedSourceFrameBytes(
-            frame.codedWidth,
-            frame.codedHeight,
-            frame.displayWidth,
-            frame.displayHeight,
-            runtimeAllocationBytes
-          );
+          sourceReservationBytes = getSourceReservationBytes(frame);
         } catch (error) {
           recordDecoderError(error);
           frame.close();
@@ -1278,8 +1368,11 @@ export async function decodeFrames(
               releaseStagedTarget();
             }
             releaseProcessing();
-            releaseSourceReservation();
-            closeSourceFrame();
+            try {
+              closeSourceFrame();
+            } finally {
+              releaseSourceReservation();
+            }
           }
         })();
 
@@ -1332,6 +1425,26 @@ export async function decodeFrames(
       if (decodeError || hasProcessingFailure()) {
         frame.close();
         return;
+      }
+      if (
+        paddedGifSource &&
+        !paddedGifActive &&
+        !isSafeExtent(frame.codedWidth, frame.codedHeight)
+      ) {
+        try {
+          // Existing ordinary frames carry a different reservation and cannot
+          // overlap the first padded frame. The old route rejected this frame.
+          if (retainedSourceFrameBytes !== 0) {
+            throw new Error('Decoded frame dimensions exceed the per-frame memory limit');
+          }
+          paddedGifSource.reserve();
+          stagedLookaheadEnabled = false;
+          paddedGifActive = true;
+        } catch (error) {
+          recordDecoderError(error);
+          frame.close();
+          return;
+        }
       }
       if (!Number.isSafeInteger(frame.timestamp)) {
         recordDecoderError(new Error('Decoded frame has an invalid presentation timestamp'));
@@ -1418,7 +1531,31 @@ export async function decodeFrames(
   const supportsDequeueEvent =
     typeof activeDecoder.addEventListener === 'function' &&
     typeof activeDecoder.removeEventListener === 'function';
-  const waitForDecodeCapacity = async (): Promise<void> => {
+  const stoppedDecoding = (): boolean =>
+    Boolean(signal?.aborted || decodeError || trimEndReached || hasProcessingFailure());
+  const encodedCreditBlocked = (offeredBytes: number): boolean =>
+    offeredBytes > 0 &&
+    encodedChunkBudgetBytes !== undefined &&
+    retainedEncodedChunkBytes + offeredBytes > encodedChunkBudgetBytes;
+  const decodeCapacityBlocked = (offeredBytes: number): boolean =>
+    activeDecoder.decodeQueueSize >= queuedSourceHeadroomCount ||
+    encodedCreditBlocked(offeredBytes);
+  const needsKeyBoundaryFlush = (offeredBytes: number): boolean => {
+    if (encodedCreditBlocked(offeredBytes)) return true;
+    const availableSourceBytes =
+      FRAME_PIPELINE_MEMORY_BUDGET_BYTES -
+      targetWorkingBytes -
+      motionMemoryBytes -
+      retainedSourceFrameBytes;
+    // Native dequeue counts control messages, including ones that have
+    // already left the queue without returning their matching source frame.
+    const burstCapacity = Math.max(
+      1,
+      Math.floor(availableSourceBytes / configuredRuntimeSourceBytes)
+    );
+    return outstandingEncodedChunks >= burstCapacity;
+  };
+  const waitForCapacityChange = async (offeredBytes: number): Promise<void> => {
     if (!supportsDequeueEvent) {
       // Older implementations without EventTarget support need a bounded retry.
       await new Promise<void>((resolve) => setTimeout(resolve, 16));
@@ -1440,13 +1577,7 @@ export async function decodeFrames(
       };
       const checkCapacity = (): void => {
         if (!ready) return;
-        if (
-          activeDecoder.decodeQueueSize <= MAX_DECODE_QUEUE ||
-          signal?.aborted ||
-          decodeError ||
-          trimEndReached ||
-          hasProcessingFailure()
-        ) {
+        if (!decodeCapacityBlocked(offeredBytes) || stoppedDecoding()) {
           finish();
         }
       };
@@ -1462,6 +1593,57 @@ export async function decodeFrames(
       checkCapacity();
     });
   };
+  const waitForDecodeCapacity = async (offeredBytes: number): Promise<boolean> => {
+    const deadline = Date.now() + STALL_DETECTION_TIMEOUT_MS;
+    while (decodeCapacityBlocked(offeredBytes) && !stoppedDecoding()) {
+      if (!supportsDequeueEvent && Date.now() >= deadline) {
+        recordDecoderError(new Error('Video decoder queue stalled while waiting for capacity'));
+        break;
+      }
+      await waitForCapacityChange(offeredBytes);
+    }
+    return !stoppedDecoding();
+  };
+
+  const drainBoundaryConversions = async (): Promise<void> => {
+    while (pendingConversions.size > 0 && !stoppedDecoding()) {
+      await Promise.allSettled([...pendingConversions]);
+    }
+  };
+
+  const flushAtKeyBoundary = async (offeredBytes: number): Promise<boolean> => {
+    await drainBoundaryConversions();
+    if (stoppedDecoding()) return false;
+    // Only persistent source reservations, such as a pending presentation
+    // frame, remain charged after conversion work drains.
+    if (!needsKeyBoundaryFlush(offeredBytes) || decodeCapacityBlocked(0))
+      return waitForDecodeCapacity(offeredBytes);
+
+    usedMidstreamFlush = true;
+    const interrupted = Promise.withResolvers<void>();
+    // Trim can be reached by an output from this flush. Let it finish before
+    // the end-of-stream path runs, but stop promptly on cancellation or failure.
+    wakeDecodeCapacityWait = () => {
+      if (firstPipelineFailure) interrupted.resolve();
+    };
+    const timeoutId = setTimeout(() => {
+      recordDecoderError(new Error('Video decoder stalled while flushing for packet capacity'));
+    }, STALL_DETECTION_TIMEOUT_MS);
+    try {
+      await Promise.race([activeDecoder.flush(), interrupted.promise]);
+    } catch (error) {
+      recordDecoderError(error);
+    } finally {
+      clearTimeout(timeoutId);
+      wakeDecodeCapacityWait = null;
+    }
+
+    if (stoppedDecoding()) return false;
+    await drainBoundaryConversions();
+    // A completed flush does not refund any encoded reservation. Only outputs
+    // with matching timestamps can make the offered packet admissible.
+    return waitForDecodeCapacity(offeredBytes);
+  };
 
   let streamedSourceDurationUs = 0;
   chunkStream = (async function* iterateChunks(): AsyncGenerator<EncodedVideoChunk> {
@@ -1472,12 +1654,30 @@ export async function decodeFrames(
   let decodeResult: DecodeResult | null = null;
 
   try {
-    // Pull and feed chunks with backpressure — prevent both the demux host and the
-    // VideoDecoder queue from growing unbounded. Backpressure is checked before
-    // requesting the next chunk, so the producer cannot run ahead.
-    // VideoDecoder internally queues decoded frames; if we feed chunks faster than
-    // they can be decoded, memory grows and GC pressure increases.
-    // We pause when queue size exceeds a threshold and resume when it drains.
+    // Only matching outputs return byte credit. The demuxer asks for credit
+    // before reading packet data and reaches EOF without another request.
+    demux.setPacketReadGate?.((offeredBytes, keyCandidate) => {
+      if (stoppedDecoding()) return false;
+      if (
+        keyCandidate &&
+        !decodeCapacityBlocked(0) &&
+        needsKeyBoundaryFlush(offeredBytes) &&
+        keyCandidate.timestampUs > maxSubmittedTimestampUs
+      ) {
+        return keyCandidate.verify().then(
+          (verified) =>
+            verified ? flushAtKeyBoundary(offeredBytes) : waitForDecodeCapacity(offeredBytes),
+          (error: unknown) => {
+            if (firstPipelineFailure) return false;
+            throw error;
+          }
+        );
+      }
+      // A soft frame-burst bound cannot block a dependent packet.
+      return decodeCapacityBlocked(offeredBytes) ? waitForDecodeCapacity(offeredBytes) : true;
+    });
+    // Check native queue count and downstream frame work before asking the
+    // demuxer for the next chunk.
     while (true) {
       if (signal?.aborted) {
         recordCancellation();
@@ -1485,27 +1685,13 @@ export async function decodeFrames(
       }
       if (decodeError || hasProcessingFailure() || trimEndReached) break;
 
-      // Backpressure: wait for native dequeue notifications when available.
-      const capacityWaitDeadline = Date.now() + STALL_DETECTION_TIMEOUT_MS;
-      while (
-        activeDecoder.decodeQueueSize > MAX_DECODE_QUEUE &&
-        !signal?.aborted &&
-        !decodeError &&
-        !trimEndReached &&
-        !hasProcessingFailure()
-      ) {
-        if (!supportsDequeueEvent && Date.now() >= capacityWaitDeadline) {
-          recordDecoderError(new Error('Video decoder queue stalled while waiting for capacity'));
-          break;
-        }
-        await waitForDecodeCapacity();
-      }
+      if (decodeCapacityBlocked(0)) await waitForDecodeCapacity(0);
 
       // Backpressure on output processing: wait if too many
       // frame conversion promises are in flight. This prevents unbounded
       // memory growth when decoded frames accumulate faster than they
       // can be processed (e.g., pixel copy + encoding).
-      if (pendingConversions.size >= maxPendingConversions) {
+      if (pendingConversions.size >= (paddedGifActive ? 2 : maxPendingConversions)) {
         await Promise.race([...pendingConversions]);
       }
 
@@ -1529,12 +1715,15 @@ export async function decodeFrames(
       const reservation = reserveEncodedChunk(nextChunk.value);
       try {
         activeDecoder.decode(nextChunk.value);
+        maxSubmittedTimestampUs = Math.max(maxSubmittedTimestampUs, nextChunk.value.timestamp);
       } catch (error) {
         releaseEncodedChunk(reservation);
         recordDecoderError(error);
         break;
       }
     }
+
+    if (usedMidstreamFlush) await drainBoundaryConversions();
 
     // Finish already-emitted lookahead work before entering the decoder flush.
     // Frames emitted by flush capture the serial target limit below.
