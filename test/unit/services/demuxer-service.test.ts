@@ -138,6 +138,28 @@ describe('demuxVideo owned packet route', () => {
     expect(result.totalFrames).toBe(2);
   });
 
+  it('requires the owned track to match a selected above-cap GIF geometry before payload reads', async () => {
+    const oversized = {
+      duration: metadata.duration,
+      framerate: metadata.framerate,
+      config: { codec: 'avc1.4d400a', codedWidth: 4096, codedHeight: 2504 },
+    };
+    const halfGif = { ...request(), scale: 0.5 };
+    const owned = { ...track, width: 4096, height: 2504, displayWidth: 4096, displayHeight: 2504 };
+
+    mocks.analyze.mockResolvedValueOnce({ ...owned, width: 4095 });
+    await expect(demuxVideo(halfGif, oversized)).rejects.toThrow(
+      'differs from the owned demux track'
+    );
+    expect(mocks.release).toHaveBeenCalledOnce();
+
+    mocks.analyze.mockResolvedValueOnce(owned);
+    const matching = await demuxVideo(halfGif, oversized);
+    expect(matching.config).toBe(oversized.config);
+    expect(mocks.readPacket).not.toHaveBeenCalled();
+    matching.dispose?.();
+  });
+
   it('starts at the verified key before trim and retains future B-frame references', async () => {
     const prepared = vi.fn();
     const result = await demuxVideo(request(1.2, 1.3), metadata, prepared);

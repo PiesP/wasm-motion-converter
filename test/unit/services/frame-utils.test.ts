@@ -8,11 +8,13 @@ import {
   computeMotionSignature,
   convertRGBAToRGB,
   copyFrameToPixels,
+  planHalfScaleGifSource,
+  resolveConversionDimensions,
   resolveVideoDimensions,
 } from '@services/frame-utils';
 import { OwnedVp8MemoryAdmissionError } from '@services/owned-vp8-core';
 import { OwnedVp8MemoryAdmissionError as LeafAdmissionError } from '@services/owned-vp8-memory-admission-error';
-import { MAX_FRAME_PIXEL_COUNT } from '@utils/constants';
+import { FRAME_PIPELINE_MEMORY_BUDGET_BYTES, MAX_FRAME_PIXEL_COUNT } from '@utils/constants';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 afterEach(() => {
@@ -200,6 +202,52 @@ describe('resolveVideoDimensions', () => {
     ['raw display', { displayWidth: Number.MAX_SAFE_INTEGER, displayHeight: 2 }],
   ])('rejects unsafe %s dimensions at the shared allocation boundary', (_name, config) => {
     expect(resolveVideoDimensions(config)).toBeNull();
+  });
+});
+
+describe('half-scale GIF geometry', () => {
+  const config = { codedWidth: 4096, codedHeight: 2458 };
+  const gif = { format: 'gif', scale: 0.5, smartFrameSkip: 'off' } as const;
+
+  it('reserves two source frames and one target without changing the ordinary limit', () => {
+    expect(resolveVideoDimensions(config)).toBeNull();
+    expect(resolveConversionDimensions(config, gif)).toEqual({ width: 4096, height: 2458 });
+    expect(planHalfScaleGifSource(config, gif)).toMatchObject({
+      configuredAboveCap: true,
+      sourceBytes: 85_561_344,
+      frameBytes: FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
+    });
+    expect(planHalfScaleGifSource({ ...config, codedHeight: 2457 }, gif)).toMatchObject({
+      configuredAboveCap: false,
+      frameBytes: 200_434_688,
+    });
+  });
+
+  it('admits the 2504 fixture and keeps the 192 MiB byte boundary', () => {
+    const larger = { ...config, codedHeight: 2504 };
+    expect(resolveVideoDimensions(larger)).toBeNull();
+    expect(resolveConversionDimensions(larger, gif)).toEqual({ width: 4096, height: 2504 });
+    expect(planHalfScaleGifSource(larger, gif)).toMatchObject({
+      configuredAboveCap: true,
+      sourceBytes: 85_278_720,
+      frameBytes: FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
+    });
+    expect(resolveConversionDimensions({ ...larger, codedHeight: 2552 }, gif)).toEqual({
+      width: 4096,
+      height: 2552,
+    });
+    expect(resolveConversionDimensions({ ...larger, codedHeight: 2554 }, gif)).toBeNull();
+  });
+
+  it('keeps the frame byte budget and other product routes unchanged', () => {
+    expect(resolveConversionDimensions(config, { ...gif, scale: 1 })).toBeNull();
+    expect(resolveConversionDimensions(config, { ...gif, format: 'webp' })).toBeNull();
+    expect(resolveConversionDimensions(config, { ...gif, smartFrameSkip: 'adaptive' })).toBeNull();
+    expect(resolveConversionDimensions({ ...config, rotation: 90 }, gif)).toBeNull();
+    expect(resolveConversionDimensions({ ...config, displayAspectWidth: 4096 }, gif)).toBeNull();
+    expect(
+      resolveConversionDimensions({ ...config, codedWidth: Number.MAX_SAFE_INTEGER }, gif)
+    ).toBeNull();
   });
 });
 
@@ -450,10 +498,14 @@ describe('opaque RGBA frame copying', () => {
       throw new Error('native copy must not run');
     });
     const imageData = new Uint8ClampedArray([10, 20, 30, 0, 40, 50, 60, 4]);
+    const ownershipEvents: string[] = [];
     const context2d = {
       clearRect: vi.fn(),
-      drawImage: vi.fn(),
-      getImageData: vi.fn(() => ({ data: imageData })),
+      drawImage: vi.fn(() => ownershipEvents.push('draw')),
+      getImageData: vi.fn(() => {
+        ownershipEvents.push('readback');
+        return { data: imageData };
+      }),
     };
     vi.stubGlobal(
       'OffscreenCanvas',
@@ -465,7 +517,7 @@ describe('opaque RGBA frame copying', () => {
     );
     vi.stubGlobal(
       'createImageBitmap',
-      vi.fn(async () => ({ close: vi.fn() }))
+      vi.fn(async () => ({ close: () => ownershipEvents.push('close') }))
     );
     const frame = {
       allocationSize: () => 8,
@@ -481,11 +533,12 @@ describe('opaque RGBA frame copying', () => {
     const cached = await copyFrameToPixels(frame, 2, 1, context, 'rgba');
 
     expect(scaled.byteLength).toBe(8);
+    expect(scaled.buffer).toBe(imageData.buffer);
     expect([...scaled]).toEqual([10, 20, 30, 255, 40, 50, 60, 255]);
     expect([...cached]).toEqual([...scaled]);
     expect(context.copyPath).toBe('canvas');
     expect(nativeCopy).not.toHaveBeenCalled();
-    expect(context2d.getImageData).toHaveBeenCalledTimes(2);
+    expect(ownershipEvents).toEqual(['draw', 'close', 'readback', 'draw', 'close', 'readback']);
   });
 
   it('copies identity-sized Canvas frames directly without creating a bitmap', async () => {

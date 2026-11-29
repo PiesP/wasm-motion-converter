@@ -487,6 +487,20 @@ export function estimateActiveFrameBytes(
   return estimateFrameTaskBytes(width, height, pixelFormat) + estimateCanvasBytes(width, height);
 }
 
+/** Peak of the serial half-scale GIF resize and readback phases. */
+export function estimateSerialGifCanvasTargetBytes(width: number, height: number): number {
+  const canvasBytes = estimateCanvasBytes(width, height);
+  // The resized bitmap has an opaque native layout. Charge 8 B/px until
+  // close(), then one exact 4 B/px ImageData allocation for RGBA readback.
+  const resizeBytes = canvasBytes + width * height * UNCERTAIN_DECODED_BYTES_PER_PIXEL;
+  const readbackBytes = canvasBytes + width * height * RGBA_BYTES_PER_PIXEL;
+  const peakBytes = Math.max(resizeBytes, readbackBytes);
+  if (!Number.isSafeInteger(peakBytes)) {
+    throw new RangeError('GIF Canvas target allocation exceeds the safe integer range');
+  }
+  return peakBytes;
+}
+
 /** Pixel ownership plus format-specific transient decoder/worker storage. */
 export function estimateFrameTaskBytes(
   width: number,

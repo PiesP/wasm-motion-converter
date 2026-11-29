@@ -52,6 +52,7 @@ import {
   estimateActiveFrameBytes,
   estimateDecodedSourceFrameBytes,
   estimateRuntimeDecodedSourceFrameBytes,
+  estimateSerialGifCanvasTargetBytes,
   type FrameMemoryHandoff,
   type FrameMemoryReservation,
   type WebpFrameMemoryBudget,
@@ -167,7 +168,13 @@ export interface DecodeOptions {
   /** Allow one ordered CPU pixel copy to overlap a slow downstream delivery. */
   stagedCopyLookahead?: boolean | undefined;
   /** GIF admitted a serial half-scale decode and two bounded native source owners. */
-  paddedGifSource?: { bytes: number; reserve: () => void } | undefined;
+  paddedGifSource?:
+    | {
+        bytes: number;
+        configuredAboveCap: boolean;
+        reserve: () => void;
+      }
+    | undefined;
   /** Shared WebP source/task/result reservation ledger for the parallel path. */
   frameMemoryBudget?: WebpFrameMemoryBudget | undefined;
   /** Testable lower ceiling; production callers cannot raise the hard packet-work limit. */
@@ -289,8 +296,10 @@ export async function decodeFrames(
     (demux.config.displayAspectHeight ?? 0) > 0
       ? (demux.config.displayAspectHeight ?? configuredSourceHeight)
       : configuredSourceHeight;
-  const MAX_DECODE_QUEUE = 8;
-  const queuedSourceHeadroomCount = MAX_DECODE_QUEUE + 1;
+  const configuredAboveCap = paddedGifSource?.configuredAboveCap ?? false;
+  // Restrict outstanding decode requests as well as app-owned frames. Native
+  // decoder references may remain internal after a request leaves this queue.
+  const queuedSourceHeadroomCount = configuredAboveCap ? 1 : 9;
   const maxPendingConversions = frameMemoryBudget
     ? frameMemoryBudget.calculatePendingSourceCapacity(
         estimateDecodedSourceFrameBytes(
@@ -320,7 +329,10 @@ export async function decodeFrames(
     );
   }
   const targetWorkingBytes =
-    frameMemoryBudget?.targetTaskBytes ?? estimateActiveFrameBytes(width, height, pixelFormat);
+    frameMemoryBudget?.targetTaskBytes ??
+    (configuredAboveCap
+      ? estimateSerialGifCanvasTargetBytes(width, height)
+      : estimateActiveFrameBytes(width, height, pixelFormat));
   const configuredRuntimeSourceBytes = estimateRuntimeDecodedSourceFrameBytes(
     configuredSourceWidth,
     configuredSourceHeight,
@@ -342,12 +354,13 @@ export async function decodeFrames(
     motionMemoryBytes
   );
   let stagedLookaheadEnabled =
+    !configuredAboveCap &&
     stagedCopyLookahead &&
     (frameMemoryBudget
       ? frameMemoryBudget.allowsTargetLookahead
       : twoTargetSourceCapacity >= queuedSourceHeadroomCount);
   let retainedSourceFrameBytes = 0;
-  let paddedGifActive = false;
+  let paddedGifActive = configuredAboveCap;
   let activeStagedTargetSlots = 0;
   let stagedTargetGateClosed = false;
   const stagedTargetWaiters: Array<{
@@ -759,24 +772,46 @@ export async function decodeFrames(
     frameHeight > 0 &&
     frameWidth <= MAX_FRAME_PIXEL_COUNT / frameHeight;
   const hasSafeFrameDimensions = (frame: VideoFrame): boolean => {
-    if (!isSafeExtent(frame.displayWidth, frame.displayHeight)) return false;
-    if (isSafeExtent(frame.codedWidth, frame.codedHeight)) return true;
+    if (!configuredAboveCap) {
+      if (!isSafeExtent(frame.displayWidth, frame.displayHeight)) return false;
+      if (isSafeExtent(frame.codedWidth, frame.codedHeight)) return true;
+    }
     if (!paddedGifSource) return false;
     const rect = frame.visibleRect;
+    if (
+      !Number.isSafeInteger(frame.codedWidth) ||
+      frame.codedWidth < configuredSourceWidth ||
+      frame.codedWidth > configuredSourceWidth + GIF_MAX_CODED_RIGHT_PADDING ||
+      frame.displayWidth !== configuredSourceWidth ||
+      frame.displayHeight !== configuredSourceHeight ||
+      !rect ||
+      rect.x !== 0 ||
+      rect.y !== 0 ||
+      rect.width !== configuredSourceWidth ||
+      rect.height !== configuredSourceHeight ||
+      ('rotation' in frame && frame.rotation !== 0) ||
+      ('flip' in frame && frame.flip)
+    ) {
+      return false;
+    }
+    if (!configuredAboveCap) {
+      return (
+        frame.codedWidth > configuredSourceWidth && frame.codedHeight === configuredSourceHeight
+      );
+    }
+    // Verify the actual coded size including native row padding, even when
+    // allocationSize reports only the copyable visible planes.
     return (
-      Number.isSafeInteger(frame.codedWidth) &&
-      frame.codedWidth > configuredSourceWidth &&
-      frame.codedWidth <= configuredSourceWidth + GIF_MAX_CODED_RIGHT_PADDING &&
-      frame.codedHeight === configuredSourceHeight &&
-      frame.displayWidth === configuredSourceWidth &&
-      frame.displayHeight === configuredSourceHeight &&
-      rect != null &&
-      rect.x === 0 &&
-      rect.y === 0 &&
-      rect.width === configuredSourceWidth &&
-      rect.height === configuredSourceHeight &&
-      (!('rotation' in frame) || frame.rotation === 0) &&
-      (!('flip' in frame) || !frame.flip)
+      Number.isSafeInteger(frame.codedHeight) &&
+      frame.codedHeight >= configuredSourceHeight &&
+      frame.codedWidth <= paddedGifSource.bytes / frame.codedHeight &&
+      estimateRuntimeDecodedSourceFrameBytes(
+        frame.codedWidth,
+        frame.codedHeight,
+        frame.displayWidth,
+        frame.displayHeight,
+        null
+      ) <= paddedGifSource.bytes
     );
   };
 
@@ -1503,7 +1538,8 @@ export async function decodeFrames(
     encodedChunkBudgetBytes !== undefined &&
     retainedEncodedChunkBytes + offeredBytes > encodedChunkBudgetBytes;
   const decodeCapacityBlocked = (offeredBytes: number): boolean =>
-    activeDecoder.decodeQueueSize > MAX_DECODE_QUEUE || encodedCreditBlocked(offeredBytes);
+    activeDecoder.decodeQueueSize >= queuedSourceHeadroomCount ||
+    encodedCreditBlocked(offeredBytes);
   const needsKeyBoundaryFlush = (offeredBytes: number): boolean => {
     if (encodedCreditBlocked(offeredBytes)) return true;
     const availableSourceBytes =

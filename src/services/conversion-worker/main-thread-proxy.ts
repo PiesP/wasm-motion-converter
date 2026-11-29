@@ -22,7 +22,7 @@ import {
   clearLastConversionProfileReport,
   setLastConversionProfileReport,
 } from '@services/conversion-profile-store';
-import { resolveVideoDimensions } from '@services/frame-utils';
+import { resolveConversionDimensions } from '@services/frame-utils';
 import { copyOwnedInputIndex } from '@services/owned-input-index-cache';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import type { OwnedVp8FailureKind } from '@services/owned-vp8-errors';
@@ -395,7 +395,7 @@ export async function runPipelineWithFallback(
   // Reject untrusted display-aspect metadata before allocating a Worker or
   // transferring the input buffer. The worker pipeline repeats this check
   // after demux as defense in depth.
-  if (!resolveVideoDimensions(config)) {
+  if (!resolveConversionDimensions(config, options)) {
     throw new Error('Unable to determine video dimensions');
   }
 
