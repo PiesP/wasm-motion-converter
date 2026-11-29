@@ -15,7 +15,7 @@ import type {
   SerializedDecoderConfig,
 } from '@services/conversion-worker/types';
 import { validateOutput } from '@services/error-recovery';
-import { resolveVideoDimensions } from '@services/frame-utils';
+import { resolveConversionDimensions } from '@services/frame-utils';
 import { clearOwnedInputSelection } from '@services/owned-input-index-cache';
 import {
   ownedVp8FailureKind,
@@ -301,7 +301,9 @@ async function performConversion(
       memoryPressureCadenceRatio,
       settings
     );
-    const sourceDimensions = serializedConfig ? resolveVideoDimensions(serializedConfig) : null;
+    const sourceDimensions = serializedConfig
+      ? resolveConversionDimensions(serializedConfig, serializedOptions)
+      : null;
     if (!sourceDimensions) {
       throw new Error('Unable to determine video dimensions');
     }

@@ -109,6 +109,25 @@ afterEach(() => {
 });
 
 describe('worker pipeline smart frame skip forwarding', () => {
+  it('routes above-cap half-scale GIF dimensions to the bounded encoder', async () => {
+    mocks.demuxVideo.mockResolvedValueOnce({
+      ...demuxResult,
+      config: { ...demuxResult.config, codedWidth: 4096, codedHeight: 2504 },
+    });
+    await runWorkerPipeline(
+      new Blob(['video']),
+      { ...baseOptions, scale: 0.5, smartFrameSkip: 'off' },
+      vi.fn(),
+      'above-cap-gif'
+    );
+    expect(mocks.encodeGif.mock.calls[0]?.[1]).toMatchObject({
+      width: 4096,
+      height: 2504,
+      scale: 0.5,
+    });
+    expect(demuxResult.dispose).toHaveBeenCalledOnce();
+  });
+
   it.each(['gif', 'webp'] as const)(
     'forwards playback counts to the %s encoder',
     async (format) => {

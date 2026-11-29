@@ -21,13 +21,10 @@
 
 import { schedulerYield as yieldToMain } from '@piesp/browser-core/util';
 import {
-  FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
-  GIF_MAX_CODED_RIGHT_PADDING,
   GIF_LZW_RATIO,
   GIF_MAX_BUFFER_BYTES,
   GIF_MAX_FRAME_DELAY_CS,
   GIF_MIN_FRAME_DELAY_MS,
-  MAX_FRAME_PIXEL_COUNT,
 } from '@utils/constants';
 import { logger } from '@utils/logger';
 
@@ -37,7 +34,7 @@ import { decodeFrames, type BorrowedGifFrame, type PresentationInterval } from '
 import type { DemuxResult } from './demuxer-service';
 import { createDynamicDecimationController } from './dynamic-decimation-controller';
 import type { BaseEncoderOptions } from './encoder-common';
-import { estimateActiveFrameBytes, estimateRuntimeDecodedSourceFrameBytes } from './frame-memory';
+import { planHalfScaleGifSource } from './frame-utils';
 import { OwnedGifWriter } from './gif-owned-writer';
 import { createGifScalarQuantizer } from './gif-scalar-wasm';
 import { OutputLimitError, resolveOutputLimits } from './output-limits';
@@ -196,33 +193,8 @@ export async function encodeGif(
   const frameDecimation = opts.frameDecimation ?? 1;
   const outputLimits = resolveOutputLimits('gif', opts);
 
-  // Only change admission where right padding can cross the ordinary pixel
-  // limit. Keep the configured display, scaling and other routes unchanged.
-  const paddedWidth = srcW + GIF_MAX_CODED_RIGHT_PADDING;
-  let paddedSourceBytes: number | undefined;
-  let possiblePaddedDecodeBytes = 0;
-  if (
-    opts.scale === 0.5 &&
-    (opts.smartFrameSkip ?? 'off') === 'off' &&
-    (demux.rotation ?? 0) === 0 &&
-    Number.isSafeInteger(srcW) &&
-    Number.isSafeInteger(srcH) &&
-    srcW > 0 &&
-    srcH > 0 &&
-    srcW <= MAX_FRAME_PIXEL_COUNT / srcH &&
-    paddedWidth > MAX_FRAME_PIXEL_COUNT / srcH &&
-    demux.config.codedWidth === srcW &&
-    demux.config.codedHeight === srcH &&
-    (demux.config.displayAspectWidth ?? srcW) === srcW &&
-    (demux.config.displayAspectHeight ?? srcH) === srcH
-  ) {
-    const sourceBytes = estimateRuntimeDecodedSourceFrameBytes(paddedWidth, srcH, srcW, srcH, null);
-    const decodeBytes = 2 * sourceBytes + estimateActiveFrameBytes(w, h, 'rgba');
-    if (decodeBytes <= FRAME_PIPELINE_MEMORY_BUDGET_BYTES) {
-      paddedSourceBytes = sourceBytes;
-      possiblePaddedDecodeBytes = decodeBytes;
-    }
-  }
+  let sourcePlan = planHalfScaleGifSource({ ...demux.config, rotation: demux.rotation }, opts);
+  if (sourcePlan && (sourcePlan.width !== srcW || sourcePlan.height !== srcH)) sourcePlan = null;
 
   logger.info('encoders', '  │  ├─ GIF: codec support check', { codec: demux.config.codec });
 
@@ -245,13 +217,14 @@ export async function encodeGif(
       ? Math.min(initialCapacity, 1024 * 1024, Math.max(1, Math.floor(maxOutputBytes / 8)))
       : Math.min(maxOutputBytes, initialCapacity);
   opts.assertAdditionalMemoryBytes?.(initialStreamCapacity);
-  if (paddedSourceBytes !== undefined) {
+  if (sourcePlan) {
     try {
-      opts.assertAdditionalMemoryBytes?.(initialStreamCapacity + possiblePaddedDecodeBytes);
+      opts.assertAdditionalMemoryBytes?.(initialStreamCapacity + sourcePlan.frameBytes);
     } catch (error) {
-      if (!(error instanceof ConversionMemoryLimitError)) throw error;
+      if (sourcePlan.configuredAboveCap || !(error instanceof ConversionMemoryLimitError))
+        throw error;
       // The normal decoder route remains available without the padding reserve.
-      paddedSourceBytes = undefined;
+      sourcePlan = null;
     }
   }
   const pixelCount = w * h;
@@ -260,7 +233,7 @@ export async function encodeGif(
   let liveIndexedBytes = 0;
   let comparisonWorkingBytes = 0;
   let wasmCapacity = 0;
-  let paddedDecodeBytes = 0;
+  let paddedDecodeBytes = sourcePlan?.configuredAboveCap ? sourcePlan.frameBytes : 0;
 
   const assertGifWorkingMemory = (
     streamPeakBytes: number,
@@ -704,6 +677,7 @@ export async function encodeGif(
   };
 
   try {
+    const reservedSource = sourcePlan;
     // Decode frames with a streaming callback and retain at most two pending indices.
     const {
       totalInputFrames: totalDecoded,
@@ -724,13 +698,14 @@ export async function encodeGif(
         pressureCadenceRatio: opts.pressureCadenceRatio,
         hwAccel: 'prefer-hardware',
         smartFrameSkip: opts.smartFrameSkip,
-        ...(paddedSourceBytes === undefined
+        ...(!reservedSource
           ? {}
           : {
               paddedGifSource: {
-                bytes: paddedSourceBytes,
+                bytes: reservedSource.sourceBytes,
+                configuredAboveCap: reservedSource.configuredAboveCap,
                 reserve() {
-                  paddedDecodeBytes = possiblePaddedDecodeBytes;
+                  paddedDecodeBytes = reservedSource.frameBytes;
                   assertGifWorkingMemory(encoder.retainedBytes);
                 },
               },

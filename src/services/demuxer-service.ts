@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 PiesP
 
 import { schedulerYield as yieldToMain } from '@piesp/browser-core/util';
+import { planHalfScaleGifSource } from '@services/frame-utils';
 import { ownedDecoderConfig, ownedTimestampUs } from '@services/owned-demux-config';
 import {
   classifyOwnedDemuxError,
@@ -147,11 +148,22 @@ export async function demuxVideo(
       (stats && Number.isFinite(stats.averagePacketRate) && stats.averagePacketRate > 0
         ? Math.round(stats.averagePacketRate * 100) / 100
         : DEFAULT_FPS);
-    const rotation: VideoRotation =
-      preComputedMetadata?.rotation ??
-      (track.rotation === 90 || track.rotation === 180 || track.rotation === 270
+    const trackRotation: VideoRotation =
+      track.rotation === 90 || track.rotation === 180 || track.rotation === 270
         ? track.rotation
-        : 0);
+        : 0;
+    const rotation = preComputedMetadata?.rotation ?? trackRotation;
+    if (
+      request.format === 'gif' &&
+      planHalfScaleGifSource({ ...config, rotation }, request)?.configuredAboveCap &&
+      (config.codedWidth !== track.width ||
+        config.codedHeight !== track.height ||
+        (config.displayAspectWidth ?? config.codedWidth) !== track.displayWidth ||
+        (config.displayAspectHeight ?? config.codedHeight) !== track.displayHeight ||
+        rotation !== trackRotation)
+    ) {
+      throw new Error('Half-scale GIF source geometry differs from the owned demux track');
+    }
     const safeFramerate = Number.isFinite(framerate) && framerate > 0 ? framerate : DEFAULT_FPS;
     const trimmedDuration = getTrimmedDurationSeconds(duration, request.trimStart, request.trimEnd);
     const estimatedTotalFrames = Math.max(1, Math.round(trimmedDuration * safeFramerate));

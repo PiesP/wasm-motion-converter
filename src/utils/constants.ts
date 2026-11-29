@@ -232,10 +232,10 @@ export const WORKER_MAX_MEMORY_MB = CONVERSION_MEMORY_BUDGET_BYTES / BYTES_PER_M
 /**
  * Ordinary coded and displayed pixel limit for one decoded frame.
  *
- * A live task retains a power-of-two RGB pool buffer plus a decoded surface,
- * RGBA staging, and Canvas storage. Twenty bytes per pixel conservatively
- * covers that rounded peak, and the frame-concurrency gate shares this budget.
- * Half-scale GIF may admit bounded native right padding under a separate byte check.
+ * The ordinary guard models a decoded surface, Canvas storage, and format-specific
+ * pixel staging, including rounded allocations on pooled paths. The frame-concurrency
+ * gate shares this budget. Serial half-scale GIF checks source layout and peak
+ * resize/readback bytes separately.
  */
 export const MAX_FRAME_PIXEL_COUNT = Math.floor(FRAME_PIPELINE_MEMORY_BUDGET_BYTES / 20);
 
