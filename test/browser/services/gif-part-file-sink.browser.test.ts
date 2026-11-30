@@ -261,3 +261,51 @@ it('preserves data written after the first empty snapshot if opening the writer 
     expect(sink.count).toBe(0);
   });
 });
+
+it.each([
+  ['part', 'opening'],
+  ['part', 'staging'],
+  ['manifest', 'opening'],
+  ['manifest', 'staging'],
+] as const)('preserves separately published data for the %s while %s', async (kind, phase) => {
+  await withFolder(async (folder) => {
+    seedNames();
+    const sink = createGifPartFileSink(folder);
+    const { signal } = new AbortController();
+    if (kind === 'manifest') await sink.save(part, signal);
+
+    const filename = kind === 'manifest' ? 'parts_3333333333334333.json' : partFilename;
+    const nativeOpen = FileSystemFileHandle.prototype.createWritable;
+    const nativeWrite = FileSystemWritableFileStream.prototype.write;
+    const abort = vi.spyOn(FileSystemWritableFileStream.prototype, 'abort');
+    vi.spyOn(FileSystemFileHandle.prototype, 'createWritable').mockImplementationOnce(
+      async function (this: FileSystemFileHandle, options) {
+        const publishElsewhere = async () => {
+          const foreign = await nativeOpen.call(this);
+          await nativeWrite.call(foreign, 'separately published data');
+          await foreign.close();
+        };
+        if (phase === 'opening') await publishElsewhere();
+        const own = await nativeOpen.call(this, options);
+        if (phase === 'staging') {
+          vi.spyOn(own, 'write').mockImplementationOnce(async (data) => {
+            await nativeWrite.call(own, data);
+            await publishElsewhere();
+          });
+        }
+        return own;
+      }
+    );
+    const saving = kind === 'manifest' ? sink.finish(signal) : sink.save(part, signal);
+    const [settlement] = await Promise.allSettled([saving]);
+    const result = await folder.getDirectoryHandle(sink.folderName);
+    const file = await (await result.getFileHandle(filename)).getFile();
+    expect.soft(await file.text()).toBe('separately published data');
+    expect.soft(settlement).toMatchObject({
+      status: 'rejected',
+      reason: expect.objectContaining({ message: 'The output entry already contains data' }),
+    });
+    expect.soft(sink.count).toBe(kind === 'manifest' ? 1 : 0);
+    expect(abort).toHaveBeenCalledOnce();
+  });
+});

@@ -75,11 +75,15 @@ async function writeNewFile(
     signal.throwIfAborted();
     await writer.write(contents);
     signal.throwIfAborted();
+    // The open stream stages its own bytes. Recheck the committed file before publishing.
+    containsExistingData = (await file.getFile()).size !== 0;
+    if (containsExistingData) throw new Error('The output entry already contains data');
+    signal.throwIfAborted();
     await writer.close();
   } catch (error) {
-    if (containsExistingData) throw error;
     // A native write failure can put the stream in an errored state already.
     await writer?.abort().catch(() => undefined);
+    if (containsExistingData) throw error;
     try {
       await removeOwnedEntry(directory, file);
     } catch (cleanupError) {
