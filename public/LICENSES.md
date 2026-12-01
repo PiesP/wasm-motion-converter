@@ -13,7 +13,7 @@ The sections below identify the shipped code and the separate development oracle
 | `src/services/owned-demux.wasm` | Container parsing and packet indexing | MIT |
 | `crates/owned-vp8/owned-vp8.wasm` | Software VP8 encoding for WebP | MIT AND BSD-3-Clause |
 
-[Standard library copyright and third-party notices for Rust 1.100.0](notices/rust-1.100.0.html). The pinned Rust release supplies this report for its standard library across targets.
+[Standard library copyright and third-party notices for Rust 1.100.1](notices/rust-1.100.0.html). The pinned Rust release supplies this report for its standard library across targets.
 
 ### Project MIT license
 
