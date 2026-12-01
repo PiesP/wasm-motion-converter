@@ -413,8 +413,9 @@ record:
 - the same VFR/PAR WebP output contract through the production WASM fallback,
   with Worker construction and native WebP encoding disabled under the deployed
   CSP; the real WASM binary must initialize without JavaScript string evaluation;
-- short-tail GIF raw delays and ordinary `<img>` playback observed through
-  bounded timestamped compositor PNGs; repeated red-return cycles containing
+- short-tail GIF raw delays and ordinary `<img>` playback in the browser
+  selected by the desktop bundle (Chrome or Edge), observed through bounded
+  timestamped compositor PNGs; repeated red-return cycles containing
   lime have a declared sampling tolerance separate from serialized endpoint
   error. Qualifying transition brackets must be at most 35 ms, each cycle must
   be within 35 ms of the 120 ms serialized cycle, and the median error must be
@@ -460,10 +461,13 @@ observations. VM results must not be used as host-hardware benchmark evidence.
 
 The production service-worker scenario in `offline-recovery.ts` uses a separate
 task-owned browser context and loopback origin. It serves the recorded prior
-distribution, creates a downloadable result and caches a prior JS asset, then
-switches the same origin to the candidate distribution. It checks the retained
-tab and result, the prior asset while offline, a removed never-fetched JS
-chunk's 404, polluted asset rejection, and recovery online. It also seeds a
+distribution and requests its inventoried conversion pipeline through the
+active worker. It verifies the cached bytes against the prior inventory and
+selects a removed JS control once both prior tabs have completed a conversion.
+The control must be absent from both cache and request records. After switching
+the origin to the candidate distribution, the test checks the retained tab and
+result, the prior asset while offline, the removed control's 404, polluted asset
+rejection, and recovery online. It also seeds a
 prior polluted document cache, verifies activation removes it while preserving
 an unrelated cache, and checks offline application recovery and settings. The
 server, contexts, and offline state are restored in `finally`. This is

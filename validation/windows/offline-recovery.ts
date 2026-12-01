@@ -1863,6 +1863,12 @@ async function exerciseBuildUpgrade(
       ? await persistent.launch()
       : { context: await browser.newContext({ locale: 'en-US', acceptDownloads: true }) };
     context = warm.context;
+    const requestedAssets = new Set<string>();
+    context.on('request', (request) => {
+      const url = new URL(request.url());
+      if (url.origin === baseUrl && url.pathname.startsWith('/assets/'))
+        requestedAssets.add(url.pathname);
+    });
     if ('close' in warm) closeOwnedBrowser = warm.close;
     const page = context.pages()[0] ?? (await context.newPage());
     if (priorSoftware) await forceMainSoftwareWebp(page);
@@ -1889,32 +1895,30 @@ async function exerciseBuildUpgrade(
         ),
         'No actual archived document entry response'
       );
-    await page.waitForFunction(async () => {
-      const names = await caches.keys();
-      for (const name of names.filter((value) => value.startsWith('dropconvert-dynamic-'))) {
-        const keys = await (await caches.open(name)).keys();
-        if (keys.some((key) => new URL(key.url).pathname.endsWith('.js'))) return true;
-      }
-      return false;
-    });
-    const cached = await page.evaluate(async () => {
+    const priorPipeline = emittedAsset(priorBuild, /^assets\/conversion-pipeline[.-][\w-]{8}\.js$/);
+    const cached = await page.evaluate(async (path) => {
+      // The idle app can load every startup script from the static cache.
+      // Request a prior lazy asset through the active worker before checking its dynamic copy.
+      const url = new URL(path, location.origin).href;
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`Prior build could not load ${path}: ${response.status}`);
       for (const name of (await caches.keys()).filter((value) =>
         value.startsWith('dropconvert-dynamic-')
       )) {
-        const cache = await caches.open(name);
-        for (const key of await cache.keys()) {
-          if (!new URL(key.url).pathname.endsWith('.js')) continue;
-          const response = await cache.match(key);
-          if (response)
-            return {
-              cacheName: name,
-              url: key.url,
-              bytes: Array.from(new Uint8Array(await response.arrayBuffer())),
-            };
-        }
+        const cachedResponse = await (await caches.open(name)).match(url);
+        if (cachedResponse)
+          return {
+            url,
+            bytes: Array.from(new Uint8Array(await cachedResponse.arrayBuffer())),
+          };
       }
-      throw new Error('Prior build has no cached JS asset');
-    });
+      throw new Error(`Prior build did not cache ${path} in its dynamic cache`);
+    }, assetPath(priorPipeline));
+    assert.equal(
+      sha256(Buffer.from(cached.bytes)),
+      priorPipeline.sha256,
+      'Cached prior JS differs from its deployment inventory'
+    );
     const nextAssets = new Set(await readdir(join(bundleRoot, 'dist/assets')));
     const oldOnly = priorBuild.state.files
       .filter((file) => /^assets\/[^/]+\.js$/.test(file.path))
@@ -2035,43 +2039,6 @@ async function exerciseBuildUpgrade(
     const seededCallerAliases = removal
       ? await seedArchivedCacheAliases(page, bundleRoot, priorRelativePath, RETIRED_WEBP_CALLERS)
       : null;
-    const cachedPaths = await page.evaluate(async () => {
-      const paths = [];
-      for (const name of (await caches.keys()).filter((value) =>
-        value.startsWith('dropconvert-')
-      )) {
-        for (const key of await (await caches.open(name)).keys())
-          paths.push(new URL(key.url).pathname);
-      }
-      return paths;
-    });
-    const neverFetchedLocale = oldOnly.find(
-      (name) => /^(?:ar|es|ja|ko|zh-CN)\./.test(name) && !cachedPaths.includes(`/assets/${name}`)
-    );
-    // A codec-only change need not rebuild locale chunks. Keep the same real,
-    // inventoried removed/uncached asset contract, using the retired codec when
-    // no locale changed. Never fabricate a removed asset for ordinary upgrades.
-    const neverFetched = neverFetchedLocale ?? selectRemovedUncachedAsset(oldOnly, cachedPaths);
-    if (!requireChangedWorker)
-      assert(
-        neverFetched,
-        'Prior build has no removed, never-fetched JS chunk for upgrade acceptance'
-      );
-    const missingAsset = neverFetched ?? 'handoff-control.abcdefgh.js';
-    assert(!nextAssets.has(missingAsset) && !cachedPaths.includes(`/assets/${missingAsset}`));
-    const locale = neverFetchedLocale?.split('.')[0];
-    assert.equal(
-      await page.evaluate(
-        (path) =>
-          performance
-            .getEntriesByType('resource')
-            .some((entry) => new URL(entry.name).pathname === path),
-        `/assets/${missingAsset}`
-      ),
-      false,
-      'Uncached control was already requested'
-    );
-
     // A second old-build tab runs an actual conversion while the completed
     // result remains available in the first tab. The high-motion fixture is
     // also used by the maintained cancellation acceptance.
@@ -2348,6 +2315,30 @@ async function exerciseBuildUpgrade(
       : null;
     await context.setOffline(false);
 
+    const cachedPaths = await page.evaluate(async () => {
+      const paths = [];
+      for (const name of (await caches.keys()).filter((value) =>
+        value.startsWith('dropconvert-')
+      )) {
+        for (const key of await (await caches.open(name)).keys())
+          paths.push(new URL(key.url).pathname);
+      }
+      return paths;
+    });
+    const seenPaths = [...cachedPaths, ...requestedAssets];
+    const neverFetchedLocale = oldOnly.find(
+      (name) => /^(?:ar|es|ja|ko|zh-CN)\./.test(name) && !seenPaths.includes(`/assets/${name}`)
+    );
+    // Choose the control after both predecessor tabs have loaded their conversion assets.
+    const neverFetched = neverFetchedLocale ?? selectRemovedUncachedAsset(oldOnly, seenPaths);
+    if (!requireChangedWorker)
+      assert(
+        neverFetched,
+        'Prior build has no removed JS chunk left uncached and unrequested after both conversions'
+      );
+    const missingAsset = neverFetched ?? 'handoff-control.abcdefgh.js';
+    assert(!nextAssets.has(missingAsset) && !seenPaths.includes(`/assets/${missingAsset}`));
+    const locale = neverFetchedLocale?.split('.')[0];
     const missingPath = `/assets/${missingAsset}`;
     const missingUrl = `${baseUrl}${missingPath}`;
     // The updated worker intentionally turns an invalid 404 asset response
