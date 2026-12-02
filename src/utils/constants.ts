@@ -178,7 +178,7 @@ export const GIF_LZW_RATIO = 0.1;
 /** GIF encoder maximum initial buffer estimate (32 MB) */
 export const GIF_MAX_BUFFER_BYTES = 32 * BYTES_PER_MB;
 
-/** Maximum native right-edge padding eligible for a half-scale GIF. */
+/** Default native right-edge padding reservation for a half-scale GIF. */
 export const GIF_MAX_CODED_RIGHT_PADDING = 64;
 
 /** Decoder diagnostic that must take precedence over generic memory errors. */

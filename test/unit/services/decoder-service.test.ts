@@ -555,6 +555,7 @@ describe('decoder-service', () => {
             pixelFormat: 'rgba',
             paddedGifSource: {
               bytes: plan.sourceBytes,
+              maxCodedWidth: plan.maxCodedWidth,
               configuredAboveCap: true,
               reserve: vi.fn(),
             },
@@ -3484,6 +3485,7 @@ describe('decoder-service', () => {
           extraHeight = 0,
           aboveCap = false,
           originX = 0,
+          vp9Neighbor = false,
           flip = false,
           admit = true,
           reserve = vi.fn(),
@@ -3493,32 +3495,40 @@ describe('decoder-service', () => {
           extraHeight?: number;
           aboveCap?: boolean;
           originX?: number;
+          vp9Neighbor?: boolean;
           flip?: boolean;
           admit?: boolean;
           reserve?: () => void;
           signal?: AbortSignal;
         } = {}
       ) {
-        const height = aboveCap ? 2504 : sourceHeight;
-        const dimensions = { ...target, height: Math.floor(height / 2) };
+        const width = vp9Neighbor ? 3920 : configuredWidth;
+        const height = vp9Neighbor ? 2560 : aboveCap ? 2504 : sourceHeight;
+        const dimensions = {
+          ...target,
+          width: Math.floor(width / 2),
+          height: Math.floor(height / 2),
+        };
+        const config = { codec: 'vp09.00.10.08', codedWidth: width, codedHeight: height };
         const plan = planHalfScaleGifSource(
-          { codedWidth: configuredWidth, codedHeight: height },
+          vp9Neighbor ? config : { codedWidth: width, codedHeight: height },
           { scale: 0.5 }
         );
-        const { Decoder } = createFlushBurstVideoDecoder(count, configuredWidth, height, (index) =>
+        const nativeWidth = vp9Neighbor ? 4000 : codedWidth;
+        const { Decoder } = createFlushBurstVideoDecoder(count, width, height, (index) =>
           Object.assign(
             new FakeVideoFrame(
               index,
               index * 500_000,
               500_000,
-              codedWidth + extraWidth,
+              nativeWidth + extraWidth,
               height + extraHeight,
-              configuredWidth,
+              width,
               height
             ),
             {
               flip,
-              visibleRect: { x: originX, y: 0, width: configuredWidth, height },
+              visibleRect: { x: originX, y: 0, width, height },
             }
           )
         );
@@ -3529,11 +3539,7 @@ describe('decoder-service', () => {
           {
             ...queuedEventDemux(),
             chunks: [],
-            config: {
-              codec: 'vp09.00.10.08',
-              codedWidth: configuredWidth,
-              codedHeight: height,
-            },
+            config,
             totalFrames: count,
           },
           {
@@ -3542,6 +3548,11 @@ describe('decoder-service', () => {
               ? {
                   paddedGifSource: {
                     bytes: plan.sourceBytes,
+                    maxCodedWidth: plan.maxCodedWidth,
+                    wider: plan.wider && {
+                      bytes: plan.wider.sourceBytes,
+                      maxCodedWidth: plan.wider.maxCodedWidth,
+                    },
                     configuredAboveCap: plan.configuredAboveCap,
                     reserve,
                   },
@@ -3566,6 +3577,48 @@ describe('decoder-service', () => {
         expect(canvas.copies()).toBe(2);
         expect(delivered).toEqual([0, 1]);
         for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      });
+
+      it('delivers a below-cap VP9 frame with 80 coded right columns', async () => {
+        const reserve = vi.fn();
+        const { decoding, delivered } = decodeBurst(2, { vp9Neighbor: true, reserve });
+        await expect(decoding).resolves.toMatchObject({ selectedFrames: 2 });
+        expect(reserve).toHaveBeenCalledExactlyOnceWith(81_920_000);
+        expect(delivered).toEqual([0, 1]);
+        for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      });
+
+      it('keeps the smaller VP9 reservation when the widened source slot is available', async () => {
+        const reserve = vi.fn();
+        const { decoding, delivered } = decodeBurst(2, {
+          vp9Neighbor: true,
+          extraWidth: -16,
+          reserve,
+        });
+        await expect(decoding).resolves.toMatchObject({ selectedFrames: 2 });
+        expect(reserve).toHaveBeenCalledExactlyOnceWith(81_592_320);
+        expect(delivered).toEqual([0, 1]);
+      });
+
+      it('closes native VP9 output when the wider aggregate reservation fails', async () => {
+        const failure = new Error('Aggregate reservation refused');
+        const reserve = vi.fn(() => {
+          throw failure;
+        });
+        const { decoding, delivered } = decodeBurst(2, { vp9Neighbor: true, reserve });
+        await expect(decoding).rejects.toBe(failure);
+        expect(reserve).toHaveBeenCalledExactlyOnceWith(81_920_000);
+        expect(delivered).toEqual([]);
+        for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      });
+
+      it('rejects and closes VP9 output beyond the widened source slot', async () => {
+        const { decoding, delivered } = decodeBurst(1, { vp9Neighbor: true, extraWidth: 1 });
+        await expect(decoding).rejects.toThrow(
+          'Decoded frame dimensions exceed the per-frame memory limit'
+        );
+        expect(delivered).toEqual([]);
+        expect(FakeVideoFrame.instances[0]?.close).toHaveBeenCalledOnce();
       });
 
       it('rejects a third source owner during a native flush burst', async () => {

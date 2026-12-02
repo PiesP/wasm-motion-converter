@@ -26,7 +26,6 @@ import {
   DEFAULT_FPS,
   FPS_CLAMP_MAX,
   FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
-  GIF_MAX_CODED_RIGHT_PADDING,
   MAX_DECODE_INPUT_CHUNKS,
   MAX_FRAME_PIXEL_COUNT,
   MIN_OUTPUT_FPS,
@@ -172,8 +171,10 @@ export interface DecodeOptions {
   paddedGifSource?:
     | {
         bytes: number;
+        maxCodedWidth: number;
         configuredAboveCap: boolean;
-        reserve: () => void;
+        wider?: { bytes: number; maxCodedWidth: number } | undefined;
+        reserve: (bytes: number) => void;
       }
     | undefined;
   /** Shared WebP source/task/result reservation ledger for the parallel path. */
@@ -362,6 +363,7 @@ export async function decodeFrames(
       : twoTargetSourceCapacity >= queuedSourceHeadroomCount);
   let retainedSourceFrameBytes = 0;
   let paddedGifActive = configuredAboveCap;
+  let activePaddedSource: { bytes: number; maxCodedWidth: number } | undefined = paddedGifSource;
   let activeStagedTargetSlots = 0;
   let stagedTargetGateClosed = false;
   const stagedTargetWaiters: Array<{
@@ -776,17 +778,20 @@ export async function decodeFrames(
     frameWidth > 0 &&
     frameHeight > 0 &&
     frameWidth <= MAX_FRAME_PIXEL_COUNT / frameHeight;
-  const hasSafeFrameDimensions = (frame: VideoFrame): boolean => {
+  const hasSafeFrameDimensions = (
+    frame: VideoFrame,
+    paddedSource: { bytes: number; maxCodedWidth: number } | undefined
+  ): boolean => {
     if (!configuredAboveCap) {
       if (!isSafeExtent(frame.displayWidth, frame.displayHeight)) return false;
       if (isSafeExtent(frame.codedWidth, frame.codedHeight)) return true;
     }
-    if (!paddedGifSource) return false;
+    if (!paddedSource) return false;
     const rect = frame.visibleRect;
     if (
       !Number.isSafeInteger(frame.codedWidth) ||
       frame.codedWidth < configuredSourceWidth ||
-      frame.codedWidth > configuredSourceWidth + GIF_MAX_CODED_RIGHT_PADDING ||
+      frame.codedWidth > paddedSource.maxCodedWidth ||
       frame.displayWidth !== configuredSourceWidth ||
       frame.displayHeight !== configuredSourceHeight ||
       !rect ||
@@ -809,14 +814,14 @@ export async function decodeFrames(
     return (
       Number.isSafeInteger(frame.codedHeight) &&
       frame.codedHeight >= configuredSourceHeight &&
-      frame.codedWidth <= paddedGifSource.bytes / frame.codedHeight &&
+      frame.codedWidth <= paddedSource.bytes / frame.codedHeight &&
       estimateRuntimeDecodedSourceFrameBytes(
         frame.codedWidth,
         frame.codedHeight,
         frame.displayWidth,
         frame.displayHeight,
         null
-      ) <= paddedGifSource.bytes
+      ) <= paddedSource.bytes
     );
   };
 
@@ -836,12 +841,12 @@ export async function decodeFrames(
       frame.displayHeight,
       runtimeAllocationBytes
     );
-    if (!paddedGifActive || !paddedGifSource) return sourceBytes;
-    if (sourceBytes > paddedGifSource.bytes) {
+    if (!paddedGifActive || !activePaddedSource) return sourceBytes;
+    if (sourceBytes > activePaddedSource.bytes) {
       throw new Error('Decoded frame exceeds the padded GIF source byte reservation');
     }
     // Charge the full slot even when this frame's runtime layout is smaller.
-    return paddedGifSource.bytes;
+    return activePaddedSource.bytes;
   };
 
   const retainPresentationFrame = (frame: VideoFrame, knownEndUs: number | null): void => {
@@ -904,7 +909,7 @@ export async function decodeFrames(
   const frameProcessor = {
     processDecodedFrame(frame: VideoFrame, sourceEndUs: number, deferredDuplicateCount = 0): void {
       try {
-        if (!hasSafeFrameDimensions(frame)) {
+        if (!hasSafeFrameDimensions(frame, activePaddedSource)) {
           recordDecoderError(new Error(DECODED_FRAME_DIMENSION_LIMIT));
           frame.close();
           return;
@@ -1420,7 +1425,13 @@ export async function decodeFrames(
   const decoderInit: VideoDecoderInit = {
     output(frame: VideoFrame) {
       releaseEncodedChunkForOutput(frame.timestamp);
-      if (!hasSafeFrameDimensions(frame)) {
+      const paddedSource =
+        !paddedGifActive &&
+        paddedGifSource?.wider &&
+        frame.codedWidth > paddedGifSource.maxCodedWidth
+          ? paddedGifSource.wider
+          : activePaddedSource;
+      if (!hasSafeFrameDimensions(frame, paddedSource)) {
         recordDecoderError(new Error(DECODED_FRAME_DIMENSION_LIMIT));
         frame.close();
         return;
@@ -1431,6 +1442,7 @@ export async function decodeFrames(
       }
       if (
         paddedGifSource &&
+        paddedSource &&
         !paddedGifActive &&
         !isSafeExtent(frame.codedWidth, frame.codedHeight)
       ) {
@@ -1440,7 +1452,8 @@ export async function decodeFrames(
           if (retainedSourceFrameBytes !== 0) {
             throw new Error(DECODED_FRAME_DIMENSION_LIMIT);
           }
-          paddedGifSource.reserve();
+          paddedGifSource.reserve(paddedSource.bytes);
+          activePaddedSource = paddedSource;
           stagedLookaheadEnabled = false;
           paddedGifActive = true;
         } catch (error) {
