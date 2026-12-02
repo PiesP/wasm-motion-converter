@@ -357,10 +357,11 @@ validated; they do not authorize analytics or external script loading.
 
 `deployment-state.json` records source/tree/core identity and hashes of the
 postprocessed public distribution. The source SHA distinguishes revisions built
-on the same date. After every successful `master` CI run, Production verification
-downloads that exact run's build artifact, waits at most eight source checks
-for Pages, compares the complete runtime inventory, and executes the maintained
-deploy profile. It has read permissions and no production secrets. Superseded
+on the same date. The [Production verification workflow](.github/workflows/deployment-verification.yaml)
+runs its public verification job after successful CI for a push to this
+repository's `master` branch. The job downloads that exact run's build artifact,
+waits at most eight source checks for Pages, compares the complete runtime
+inventory, and executes the maintained deploy profile. It has read permissions and no production secrets. Superseded
 sources fail explicitly as incomplete verification; unavailable expected metadata fails with a
 provider pending/failed/skipped diagnostic instead of accepting old production.
 The provider deployment ID, terminal result and source still need account
