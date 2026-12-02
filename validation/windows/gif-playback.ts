@@ -956,7 +956,10 @@ export async function collectGifPlayback({
 /** Apply the predeclared cadence threshold after evidence has been retained. */
 export function assertGifPlayback(
   observation: GifPlaybackObservation,
-  { expectedCycleMs = 120 }: { expectedCycleMs?: number } = {}
+  {
+    expectedCycleMs = 120,
+    expectedBrowser = 'msedge',
+  }: { expectedCycleMs?: number; expectedBrowser?: 'chrome' | 'msedge' } = {}
 ): GifPlaybackObservation {
   const errors = [
     ...observation.errors,
@@ -967,12 +970,14 @@ export function assertGifPlayback(
   if (!observation.cycleAnalysis) errors.push('Scoped cycle analysis is missing');
   if (!Number.isFinite(expectedCycleMs) || expectedCycleMs <= 0)
     errors.push('Invalid expected cycle duration');
-  if (
-    !observation.browserIdentity.version ||
-    !/\bEdg\/\d/.test(observation.browserIdentity.userAgent ?? '')
-  ) {
-    errors.push('Installed Edge browser identity was not observed');
-  }
+  const userAgent = observation.browserIdentity.userAgent ?? '';
+  const edge = /\bEdg\/\d/.test(userAgent);
+  const matchesBrowser =
+    expectedBrowser === 'msedge' ? edge : !edge && /\bChrome\/\d/.test(userAgent);
+  if (!observation.browserIdentity.version || !matchesBrowser)
+    errors.push(
+      `Installed ${expectedBrowser === 'msedge' ? 'Edge' : 'Chrome'} browser identity was not observed`
+    );
   if (
     !observation.rawGceDelaysCs.length ||
     observation.rawGceDelaysCs.some((delay) => delay < 2 || delay > 200)
