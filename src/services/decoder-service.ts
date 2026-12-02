@@ -680,12 +680,16 @@ export async function decodeFrames(
     activeConfig = await resolveDecoderConfig(demux.config, hwAccel);
     if (
       demux.verifyStandaloneVp9Keys &&
-      queuedSourceHeadroomBytes + targetWorkingBytes + motionMemoryBytes >
-        FRAME_PIPELINE_MEMORY_BUDGET_BYTES
+      (configuredAboveCap ||
+        queuedSourceHeadroomBytes + targetWorkingBytes + motionMemoryBytes >
+          FRAME_PIPELINE_MEMORY_BUDGET_BYTES)
     ) {
-      // Ordinary decoding can deliver two frames in one burst even when all are keys.
+      // A small decode queue can still deliver a burst of already submitted frames.
+      const sourceSlotBytes = paddedGifSource?.configuredAboveCap
+        ? paddedGifSource.bytes
+        : configuredRuntimeSourceBytes;
       const fitsTwoSourceFrames =
-        2 * configuredRuntimeSourceBytes + targetWorkingBytes + motionMemoryBytes <=
+        2 * sourceSlotBytes + targetWorkingBytes + motionMemoryBytes <=
         FRAME_PIPELINE_MEMORY_BUDGET_BYTES;
       const standalone =
         fitsTwoSourceFrames && (await demux.verifyStandaloneVp9Keys().catch(() => false));

@@ -529,6 +529,46 @@ describe('decoder-service', () => {
       }
     );
 
+    it.each([
+      { allKeys: false, supported: true, expected: true },
+      { allKeys: false, supported: false, expected: false },
+      { allKeys: true, supported: true, expected: false },
+    ])(
+      'probes low latency for the above-cap half-scale route ($allKeys, $supported)',
+      async ({ allKeys, supported, expected }) => {
+        const config = { codec: 'vp09.00.10.08', codedWidth: 4000, codedHeight: 2560 };
+        const plan = planHalfScaleGifSource(config, { scale: 0.5 });
+        if (!plan?.configuredAboveCap) throw new Error('Expected the padded source plan');
+        const { Decoder } = createFlushBurstVideoDecoder(0);
+        const configure = vi.spyOn(Decoder.prototype, 'configure');
+        const probe = vi.spyOn(Decoder, 'isConfigSupported').mockImplementation(async (value) => ({
+          config: value,
+          supported: !value.optimizeForLatency || supported,
+        }));
+        vi.stubGlobal('VideoDecoder', Decoder);
+        const verifyStandaloneVp9Keys = vi.fn(async () => allKeys);
+        await decodeFrames(
+          { ...deliveryDemux(0), config, verifyStandaloneVp9Keys },
+          {
+            width: 2000,
+            height: 1280,
+            pixelFormat: 'rgba',
+            paddedGifSource: {
+              bytes: plan.sourceBytes,
+              configuredAboveCap: true,
+              reserve: vi.fn(),
+            },
+            onFrameAvailable: releasePixels,
+          }
+        );
+        expect(verifyStandaloneVp9Keys).toHaveBeenCalledOnce();
+        expect(probe.mock.calls.some(([value]) => value.optimizeForLatency)).toBe(!allKeys);
+        expect(configure).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ optimizeForLatency: expected })
+        );
+      }
+    );
+
     it('releases demux and does not configure a decoder when the VP9 proof is canceled', async () => {
       vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
       const cancellation = new AbortController();
