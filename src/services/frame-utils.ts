@@ -4,9 +4,9 @@
 /**
  * Frame Processing Utilities
  *
- * Zero-copy frame processing where possible:
- * - VideoFrame.copyTo() for standard 4-channel formats (RGBA/BGRA/RGBX/BGRX)
- * - Canvas for scaling and unsupported layouts, using createImageBitmap for resize
+ * VideoFrame.copyTo() writes four-channel pixels (RGBA/BGRA/RGBX/BGRX) into a
+ * pooled destination. Packed RGB repacks them into a second pooled buffer.
+ * Canvas handles scaling, rotation, and fallback when native copies fail.
  *
  * The owned VP8 encoder can request packed RGB or opaque RGBA from the
  * same native or canvas frame source.
