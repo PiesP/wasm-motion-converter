@@ -211,6 +211,21 @@ describe('ordinary-image GIF playback evidence', () => {
     expect(assertGifPlayback(observation([5, 5, 2])).analysis.cycles).toHaveLength(3);
   });
 
+  it('requires the selected installed browser for the same GIF playback evidence', () => {
+    const edge = observation([5, 5, 2]);
+    const chrome = {
+      ...edge,
+      browserIdentity: { ...edge.browserIdentity, userAgent: 'Chrome/154.0.0.0' },
+    };
+    expect(assertGifPlayback(chrome, { expectedBrowser: 'chrome' })).toBe(chrome);
+    expect(() => assertGifPlayback(chrome, { expectedBrowser: 'msedge' })).toThrow(
+      'Installed Edge browser identity was not observed'
+    );
+    expect(() => assertGifPlayback(edge, { expectedBrowser: 'chrome' })).toThrow(
+      'Installed Chrome browser identity was not observed'
+    );
+  });
+
   it('qualifies 32ms-bracketed red/lime returns while full RGB diagnosis stays inconclusive', () => {
     const frames = sampledScopedCycles([128, 128, 128], 1);
     const evidence = observation([5, 5, 2], frames);
