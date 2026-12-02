@@ -181,6 +181,10 @@ export const GIF_MAX_BUFFER_BYTES = 32 * BYTES_PER_MB;
 /** Maximum native right-edge padding eligible for a half-scale GIF. */
 export const GIF_MAX_CODED_RIGHT_PADDING = 64;
 
+/** Decoder diagnostic that must take precedence over generic memory errors. */
+export const DECODED_FRAME_DIMENSION_LIMIT =
+  'Decoded frame dimensions exceed the per-frame memory limit';
+
 // ============================================================================
 // TIMEOUT CONSTANTS (milliseconds)
 // ============================================================================

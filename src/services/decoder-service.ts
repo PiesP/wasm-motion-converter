@@ -22,6 +22,7 @@ import { getErrorMessage } from '@piesp/browser-core/error';
 import { LruMap } from '@piesp/browser-core/util';
 import type { SmartFrameSkipMode } from '@t/conversion-types';
 import {
+  DECODED_FRAME_DIMENSION_LIMIT,
   DEFAULT_FPS,
   FPS_CLAMP_MAX,
   FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
@@ -900,9 +901,7 @@ export async function decodeFrames(
     processDecodedFrame(frame: VideoFrame, sourceEndUs: number, deferredDuplicateCount = 0): void {
       try {
         if (!hasSafeFrameDimensions(frame)) {
-          recordDecoderError(
-            new Error('Decoded frame dimensions exceed the per-frame memory limit')
-          );
+          recordDecoderError(new Error(DECODED_FRAME_DIMENSION_LIMIT));
           frame.close();
           return;
         }
@@ -1418,7 +1417,7 @@ export async function decodeFrames(
     output(frame: VideoFrame) {
       releaseEncodedChunkForOutput(frame.timestamp);
       if (!hasSafeFrameDimensions(frame)) {
-        recordDecoderError(new Error('Decoded frame dimensions exceed the per-frame memory limit'));
+        recordDecoderError(new Error(DECODED_FRAME_DIMENSION_LIMIT));
         frame.close();
         return;
       }
@@ -1435,7 +1434,7 @@ export async function decodeFrames(
           // Existing ordinary frames carry a different reservation and cannot
           // overlap the first padded frame. The old route rejected this frame.
           if (retainedSourceFrameBytes !== 0) {
-            throw new Error('Decoded frame dimensions exceed the per-frame memory limit');
+            throw new Error(DECODED_FRAME_DIMENSION_LIMIT);
           }
           paddedGifSource.reserve();
           stagedLookaheadEnabled = false;

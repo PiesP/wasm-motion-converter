@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 PiesP
 
+import { DECODED_FRAME_DIMENSION_LIMIT } from '@utils/constants';
+
 /**
  * Classify a conversion error for worker context.
  *
@@ -11,6 +13,7 @@
  */
 export function classifyWorkerError(message: string): string {
   const lower = message.toLowerCase();
+  if (lower.includes(DECODED_FRAME_DIMENSION_LIMIT.toLowerCase())) return 'FRAME_DIMENSION_LIMIT';
   if (
     /memory|oom|wasm\s*memory|stack\s*overflow|(?:output\s+(?:frame|byte)|input\s+packet)\s+limit/i.test(
       lower
