@@ -15,7 +15,7 @@ import type {
   SerializedDecoderConfig,
 } from '@services/conversion-worker/types';
 import { validateOutput } from '@services/error-recovery';
-import { resolveConversionDimensions } from '@services/frame-utils';
+import { planHalfScaleGifSource, resolveConversionDimensions } from '@services/frame-utils';
 import { clearOwnedInputSelection } from '@services/owned-input-index-cache';
 import {
   ownedVp8FailureKind,
@@ -117,13 +117,15 @@ function findKnownConversionFailure(error: unknown): KnownConversionFailure | un
 }
 
 function finishConversionRun(runtime: ConversionRuntimeController, intent: ConversionIntent): void {
-  const wasCancelled = intent.signal.aborted;
-  runtime.finishConversionIntent(intent);
-  if (wasCancelled && appState() === 'cancelling') {
-    batch(() => {
+  const isSettlingCancellation = intent.signal.aborted && appState() === 'cancelling';
+  batch(() => {
+    runtime.finishConversionIntent(intent);
+    if (isSettlingCancellation) {
       runtime.resetRuntimeState();
       setAppState('idle');
-    });
+    }
+  });
+  if (isSettlingCancellation) {
     focusElementUnlessUserIsEditing('[data-testid="convert-button"]');
   }
 }
@@ -263,7 +265,12 @@ async function performConversion(
   const { isActive, runId, signal } = intent;
 
   try {
+    const halfScaleGif =
+      settings.format === 'gif' && metadata?.config
+        ? planHalfScaleGifSource({ ...metadata.config, rotation: metadata.rotation }, settings)
+        : null;
     batch(() => {
+      runtime.setBusyPreviewSuppressed(halfScaleGif?.configuredAboveCap ?? false);
       transitionToState('converting');
       setConversionStatusMessage('');
       setConversionResults([]);

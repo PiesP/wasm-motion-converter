@@ -28,6 +28,7 @@ interface FileDropzoneProps {
   memoryUsage?: (string | null) | undefined;
   subPhaseLabel?: string | undefined;
   previewUrl?: (string | null) | undefined;
+  suppressBusyPreview?: boolean | undefined;
   phase?: ('demuxing' | 'decoding' | 'encoding' | 'assembling') | undefined;
   outputFrames?: number | undefined;
   fileName?: string | undefined;
@@ -59,6 +60,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
     'memoryUsage',
     'subPhaseLabel',
     'previewUrl',
+    'suppressBusyPreview',
     'phase',
     'outputFrames',
     'fileName',
@@ -213,6 +215,18 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
     local.previewUrl;
     stopSelectionPreview();
     setPreviewUnavailable(false);
+  });
+
+  createEffect(() => {
+    if (!isBusy() || !local.suppressBusyPreview) return;
+    // The old tile may already be detached. Reset its native player before the
+    // next selection preview is mounted with the same source URL.
+    const video = previewVideoElement;
+    if (!video) return;
+    stopSelectionPreview();
+    previewVideoElement = undefined;
+    video.removeAttribute('src');
+    video.load();
   });
 
   createEffect(() => {
@@ -376,7 +390,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
             </Show>
 
             {/* Video preview thumbnail during conversion */}
-            <Show when={hasFile() && local.previewUrl}>
+            <Show when={hasFile() && local.previewUrl && !local.suppressBusyPreview}>
               <div class="relative mx-auto w-full max-w-xs overflow-hidden rounded-lg bg-black">
                 <video
                   src={local.previewUrl!}
