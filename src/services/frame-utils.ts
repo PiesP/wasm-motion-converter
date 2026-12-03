@@ -41,6 +41,7 @@ function isMemoryAdmissionError(error: unknown): boolean {
 // ─── Video Dimension Resolution ────────────────────────────────────
 
 export interface VideoConfigWithDimensions {
+  codec?: string | undefined;
   codedWidth?: number | undefined;
   codedHeight?: number | undefined;
   displayAspectWidth?: number | undefined;
@@ -144,12 +145,25 @@ export function planHalfScaleGifSource(
   // padding fits only when charged to the same two source slots.
   const sourceCapacity = Math.floor((FRAME_PIPELINE_MEMORY_BUDGET_BYTES - targetBytes) / 2);
   if (paddedBytes > sourceCapacity) return null;
+  // Profile-0 VP9 can expose 80 native right columns on a below-cap
+  // source. Keep a separate wider reservation for frames that need it.
+  const vp9Width = width + 80;
+  const vp9Bytes =
+    !configuredAboveCap && config.codec?.startsWith('vp09.00.')
+      ? estimateRuntimeDecodedSourceFrameBytes(vp9Width, height, width, height, null)
+      : null;
+  const wider =
+    vp9Bytes !== null && vp9Bytes <= sourceCapacity
+      ? { sourceBytes: vp9Bytes, maxCodedWidth: vp9Width, frameBytes: 2 * vp9Bytes + targetBytes }
+      : undefined;
   const sourceBytes = configuredAboveCap ? sourceCapacity : paddedBytes;
   return {
     width,
     height,
     sourceBytes,
+    maxCodedWidth: paddedWidth,
     frameBytes: 2 * sourceBytes + targetBytes,
+    wider,
     configuredAboveCap,
   };
 }

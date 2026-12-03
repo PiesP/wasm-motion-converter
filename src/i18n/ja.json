@@ -39,6 +39,7 @@
   "error.dismiss": "エラーメッセージを閉じる",
   "error.format": "この動画形式はサポートされていません。別のファイルをお試しください。",
   "error.memory": "メモリが不足しました。他のブラウザタブを閉じるか、低い品質設定を使用してください。",
+  "error.resolution": "デコードした動画フレームがサイズの上限を超えています。解像度の低い元動画をお試しください。",
   "error.retry": "同じファイルで再試行",
   "error.selectDifferent": "別の動画ファイルを選択して変換してください",
   "error.selectDifferentFallback": "別の動画ファイルを選択",

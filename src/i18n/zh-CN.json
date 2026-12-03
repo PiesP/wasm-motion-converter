@@ -39,6 +39,7 @@
   "error.dismiss": "关闭错误消息",
   "error.format": "不支持此视频格式。请尝试其他文件。",
   "error.memory": "内存不足。请关闭其他浏览器标签页或使用较低的质量设置。",
+  "error.resolution": "解码后的视频帧超出尺寸限制。请尝试分辨率更低的源视频。",
   "error.retry": "使用相同文件重试转换",
   "error.selectDifferent": "选择其他视频文件进行转换",
   "error.selectDifferentFallback": "选择其他视频文件",

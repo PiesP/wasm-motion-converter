@@ -5,6 +5,27 @@ import { classifyConversionError } from '@utils/classify-conversion-error';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 describe('classifyConversionError', () => {
+  it('identifies the decoded frame limit from direct and Worker errors', () => {
+    const message = 'Conversion failed: Decoded frame dimensions exceed the per-frame memory limit';
+    const expected = { code: 'FRAME_DIMENSION_LIMIT', type: 'resolution' };
+    expect(classifyConversionError(message, null)).toMatchObject(expected);
+    expect(
+      classifyConversionError(
+        'Changed diagnostic',
+        null,
+        undefined,
+        undefined,
+        'FRAME_DIMENSION_LIMIT'
+      )
+    ).toMatchObject(expected);
+    expect(
+      classifyConversionError(message, null, undefined, undefined, 'OUT_OF_MEMORY')
+    ).toMatchObject({
+      code: 'OUT_OF_MEMORY',
+      type: 'memory',
+    });
+  });
+
   it('classifies output budget failures as memory errors', () => {
     const result = classifyConversionError('GIF output byte limit exceeded (268435456)', null);
 

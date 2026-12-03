@@ -272,6 +272,7 @@ export interface TranslationKeys {
   'error.codecSuggestion': string;
   'error.timeout': string;
   'error.memory': string;
+  'error.resolution': string;
   'error.unknown': string;
   'error.conversionFailed': string;
   'error.dismiss': string;
