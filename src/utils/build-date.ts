@@ -24,9 +24,8 @@ export function formatBuildDate(date: string, locale: string): string {
   const dayFormat = { dateStyle: 'long', timeZone: 'UTC' } as const;
   if (date.length === 10) return new Intl.DateTimeFormat(locale, dayFormat).format(instant);
   if (locale === 'ko') {
-    const day = new Intl.DateTimeFormat(locale, dayFormat).format(instant);
-    const minute = String(instant.getUTCMinutes()).padStart(2, '0');
-    return `${day} ${instant.getUTCHours()}시 ${minute}분`;
+    const [year, month, day, hour, minute] = date.match(/\d+/g)!;
+    return `${year}년 ${month}월 ${day}일 ${hour}시 ${minute}분`;
   }
   return new Intl.DateTimeFormat(locale, {
     ...dayFormat,

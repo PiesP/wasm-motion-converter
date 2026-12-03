@@ -33,8 +33,8 @@ it('accepts UTC build minutes and legacy dates with the requested build identity
 });
 
 it('formats UTC minutes in the active locale and preserves the precision of older dates', () => {
-  expect(formatBuildDate('2026-12-03T03:07Z', 'ko')).toBe('2026년 12월 3일 3시 07분');
-  expect(formatBuildDate('2026-12-03T00:00Z', 'ko')).toBe('2026년 12월 3일 0시 00분');
+  expect(formatBuildDate('2026-12-03T03:07Z', 'ko')).toBe('2026년 12월 03일 03시 07분');
+  expect(formatBuildDate('2026-01-02T00:00Z', 'ko')).toBe('2026년 01월 02일 00시 00분');
   expect(formatBuildDate('2026-12-03T03:07Z', 'en')).toMatch(/December 3, 2026.*03:07/);
   expect(formatBuildDate('2026-12-03', 'ko')).toBe('2026년 12월 3일');
 });
