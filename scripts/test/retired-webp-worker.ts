@@ -123,7 +123,7 @@ function matchTable(candidate: Node, source: string) {
 }
 
 const require = createRequire(import.meta.url);
-const PARSER_VERSION = '7.29.14';
+const PARSER_VERSION = '7.29.15';
 
 function checkedParser(entry: string): typeof parse | undefined {
   const metadata = require(join(dirname(entry), '..', 'package.json'));

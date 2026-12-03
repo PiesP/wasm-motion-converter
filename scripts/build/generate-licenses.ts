@@ -193,8 +193,9 @@ const wasmModules = [
 
 function wasmLicenseIndex(modules: (typeof wasmModules)[number][]): string {
   if (!modules.length) return '';
-  const version = '1.100.0';
-  const report = `notices/rust-${version}.html`;
+  const version = '1.100.1';
+  // Rust 1.100.1 ships the same report bytes. Preserve the historical URL.
+  const report = 'notices/rust-1.100.0.html';
   const expectedHash = '626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799';
   const actualHash = createHash('sha256')
     .update(readFileSync(join(ROOT, 'public', report)))

@@ -24,6 +24,7 @@ patches/mediabunny@*.patch text eol=lf
 # Preserve exact historical or recovered patch context.
 patches/mediabunny@1.62.1.patch -whitespace
 patches/mediabunny@1.66.2.patch -whitespace
+patches/mediabunny@1.66.5.patch -whitespace
 
 # Source-bound GIF scalar WASM inputs and supplemental notice
 /LICENSE text eol=lf

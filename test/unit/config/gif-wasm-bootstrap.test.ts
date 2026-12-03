@@ -26,6 +26,7 @@ import {
 } from '../../../scripts/build/build-gif-scalar-wasm';
 
 const sourceRoot = resolve(import.meta.dirname, '../../..');
+const expectedRustVersion = '1.100.1';
 const sourcePaths = [
   'scripts/build/build-gif-scalar-wasm.ts',
   'scripts/build/gifenc-LICENSE.txt',
@@ -145,11 +146,14 @@ describe('GIF WASM source bootstrap', () => {
       join(sourceRoot, 'crates/gif-scalar-quantizer/rust-toolchain.toml'),
       'utf8'
     );
+    const expectedChannel = `channel = "${expectedRustVersion}"`;
+    const previousChannel = 'channel = "1.100.0"';
+    expect(pinned).toContain(expectedChannel);
     expect(() => assertPinnedToolchain(pinned)).not.toThrow();
     for (const altered of [
-      pinned.replace('channel = "1.100.0"', '# channel = "1.100.0"\nchannel = "1.98.0"'),
-      pinned.replace('channel = "1.100.0"', 'channel = "1.98.0"'),
-      pinned.replace('channel = "1.100.0"', 'channel = "1.100.0"\nchannel = "1.98.0"'),
+      pinned.replace(expectedChannel, `# ${expectedChannel}\n${previousChannel}`),
+      pinned.replace(expectedChannel, previousChannel),
+      pinned.replace(expectedChannel, `${expectedChannel}\n${previousChannel}`),
     ]) {
       expect(() => assertPinnedToolchain(altered)).toThrow('toolchain pin differs');
     }
@@ -200,7 +204,7 @@ describe('GIF WASM source bootstrap', () => {
     expect(env.HOME).toBe('/private-home');
     expect(env.TASK_CREDENTIAL).toBe('private');
     expect(env.RUSTUP_HOME).toBe('/rustup');
-    expect(env.RUSTUP_TOOLCHAIN).toBe('1.100.0');
+    expect(env.RUSTUP_TOOLCHAIN).toBe(expectedRustVersion);
     expect(env.RUSTFLAGS).toBe(
       '-C link-arg=--export-memory -C target-feature=-simd128,-relaxed-simd'
     );

@@ -25,6 +25,12 @@ selects the 1.65.2 patch through its frozen pnpm installation.
 
 ## MediaBunny memory limits
 
+The active development oracle uses [MediaBunny 1.66.5](https://github.com/Vanilagy/mediabunny/releases/tag/v1.66.5)
+with `mediabunny@1.66.5.patch`. The patch ports the same input and memory
+bounds to the exact published package. The 41 source-locked inputs produced
+identical oracle records with 1.66.2 and 1.66.5.
+
+
 `mediabunny@1.66.2.patch` applies to the exact published 1.66.2 package. The
 development-only oracle sets finite limits in `test/helpers/mediabunny-oracle.ts`.
 The patch enforces them in the oracle's imported ESM modules and includes
