@@ -509,6 +509,7 @@
         "required_inputs": [
           "dist",
           "test/fixtures/owned-demux",
+          "test/helpers/owned-demux-fixture-clock.ts",
           "validation/windows/inputs/owned-demux-product.json"
         ],
         "generated_assets": ["dist"],
@@ -602,6 +603,7 @@
     "validation/windows/vp8-timing-probe.ts",
     "validation/windows/helpers/vp8-windows-environment.ts",
     "validation/windows/helpers/owned-demux-product.ts",
+    "test/helpers/owned-demux-fixture-clock.ts",
     "validation/windows/helpers/owned-demux-measurement.ts",
     "test/fixtures/owned-demux"
   ]

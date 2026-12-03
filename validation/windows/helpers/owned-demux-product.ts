@@ -9,6 +9,7 @@ import { join } from 'node:path';
 
 import type { Browser, Page } from '@playwright/test';
 
+import { ownedDemuxFixtureClock } from '../../../test/helpers/owned-demux-fixture-clock.ts';
 import { parseGifDelaysCs } from '../gif-playback.ts';
 import { installMotionObserver } from '../motion-signature.ts';
 
@@ -260,9 +261,17 @@ export async function exerciseOwnedDemuxProduct({
   try {
     for (const fixture of oracle.fixtures) {
       assert(fixture.packets.length > 0, `${fixture.id}: oracle has no packets`);
-      const firstPresentationUs = Math.min(...fixture.packets.map((packet) => packet.timestampUs));
-      assert(Number.isSafeInteger(firstPresentationUs), `${fixture.id}: invalid first PTS`);
-      const normalizedDurationUs = fixture.duration * 1_000_000 - Math.max(0, firstPresentationUs);
+      const clock = ownedDemuxFixtureClock(fixture.id, fixture.packets);
+      const referenceFirstPresentationUs = Math.min(
+        ...fixture.packets.map((packet) => packet.timestampUs)
+      );
+      assert(
+        Number.isSafeInteger(referenceFirstPresentationUs),
+        `${fixture.id}: invalid first PTS`
+      );
+      const firstPresentationUs = clock.timestampUs(referenceFirstPresentationUs);
+      const visibleDuration = clock.duration(fixture.duration);
+      const normalizedDurationUs = visibleDuration * 1_000_000 - Math.max(0, firstPresentationUs);
       assert(normalizedDurationUs > 0, `${fixture.id}: invalid presentation interval`);
       const path = await validateBundleFile(
         bundleRoot,
@@ -322,7 +331,9 @@ export async function exerciseOwnedDemuxProduct({
           variant: variant.id,
           input: fixture.input,
           expected: {
-            duration: fixture.duration,
+            duration: visibleDuration,
+            referenceDuration: fixture.duration,
+            referenceFirstPresentationUs,
             rotation: fixture.rotation,
             geometry: expectedGeometry(fixture),
             codec: fixture.config.codec,
@@ -406,7 +417,7 @@ export async function exerciseOwnedDemuxProduct({
             `${fixture.id}: no visible duration`
           );
           assert(
-            Math.abs(displayedDurationSeconds(fields.Duration) - fixture.duration) <= 0.1,
+            Math.abs(displayedDurationSeconds(fields.Duration) - visibleDuration) <= 0.1,
             `${fixture.id}: visible duration differs from oracle`
           );
           if (variant.trim) {
