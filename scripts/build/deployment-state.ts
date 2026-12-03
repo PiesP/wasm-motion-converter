@@ -104,10 +104,10 @@ export function applicationSourceSha(root: string): string | null {
 export function writeDeploymentState(root: string, dist: string): void {
   const source = readSource(root);
   // Independent Pages and CI builds keep identical source and asset manifests.
-  // Their wall-clock completion dates can legitimately differ.
+  // Their UTC wall-clock completion times can legitimately differ.
   const buildDate = {
     sourceSha: source && !source.sourceDirty ? source.sourceSha : null,
-    date: new Date().toISOString().slice(0, 10),
+    date: new Date().toISOString().slice(0, 16) + 'Z',
   };
   writeFileSync(join(dist, BUILD_DATE_PATH), JSON.stringify(buildDate) + '\n');
   if (!source) {

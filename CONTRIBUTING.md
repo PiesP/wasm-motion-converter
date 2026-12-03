@@ -274,9 +274,9 @@ command `node --experimental-strip-types scripts/build/pages-build.ts`, and
 installs the frozen lockfile with build dependencies,
 then runs `vp run build`. Its quality, license and postbuild lifecycle stays a
 deployment prerequisite. At the end of the build, `build-date.json` records its UTC
-calendar date and source commit. The footer shows this date in the selected language.
-CI and Pages validate their own date against the source commit. The deployment
-manifest and inventoried files remain byte-identical across build dates. Read the provider log
+completion time to the minute and source commit. The footer shows this value in the
+selected language. CI and Pages validate their own timestamp against the source commit.
+The deployment manifest and inventoried files remain byte-identical across build times. Read the provider log
 for effective tools and core SHA. Declare `SKIP_DEPENDENCY_INSTALL = "1"` in
 Wrangler `[vars]` as well as
 the project settings: Pages projects using a Wrangler file read its variables

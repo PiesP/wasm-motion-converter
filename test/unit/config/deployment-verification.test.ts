@@ -91,11 +91,11 @@ describe('source-bound public verification', () => {
     await expect(verifyDeploymentBytes(target, state, fetcher)).rejects.toThrow('sourceSha');
   });
 
-  it('verifies the served UTC build date independently and binds it to the exact source', async () => {
+  it('verifies the served UTC build minute independently and binds it to the exact source', async () => {
     const expected = { ...state, buildDatePath: 'build-date.json' } as const;
     const manifest = JSON.stringify(expected);
     const manifestHash = createHash('sha256').update(manifest).digest('hex');
-    let sidecar = { sourceSha: state.sourceSha, date: '2026-11-22' };
+    let sidecar = { sourceSha: state.sourceSha, date: '2026-11-22T23:59Z' };
     const fetcher: typeof fetch = async (input) => {
       switch (new URL(String(input)).pathname) {
         case '/deployment-state.json':
@@ -109,12 +109,12 @@ describe('source-bound public verification', () => {
     await expect(
       verifyDeploymentBytes(target, expected, fetcher, manifestHash)
     ).resolves.toMatchObject({
-      buildDate: '2026-11-22',
+      buildDate: '2026-11-22T23:59Z',
       manifestSha256: manifestHash,
     });
-    sidecar = { ...sidecar, date: '2026-02-30' };
+    sidecar = { ...sidecar, date: '2026-02-30T23:59Z' };
     await expect(verifyDeploymentBytes(target, expected, fetcher)).rejects.toThrow('build date');
-    sidecar = { sourceSha: 'e'.repeat(40), date: '2026-11-22' };
+    sidecar = { sourceSha: 'e'.repeat(40), date: '2026-11-22T23:59Z' };
     await expect(verifyDeploymentBytes(target, expected, fetcher)).rejects.toThrow('build date');
   });
 
