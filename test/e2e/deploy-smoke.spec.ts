@@ -345,6 +345,11 @@ test.describe('Deployment: Page Load', () => {
       const displayed = page.getByRole('contentinfo').locator('time');
       await expect(displayed).toBeVisible();
       await expect(displayed).toHaveAttribute('datetime', date!);
+      if (date?.includes('T')) {
+        const [year, month, day, hour, minute] = date.match(/\d+/g)!;
+        await page.getByTestId('language-selector').selectOption('ko');
+        await expect(displayed).toHaveText(`${year}년 ${month}월 ${day}일 ${hour}시 ${minute}분`);
+      }
     }
     const files = (metadata as { files: { path: string; size: number; sha256: string }[] }).files;
     expect(files.length).toBeGreaterThan(0);

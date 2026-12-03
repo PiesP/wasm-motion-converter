@@ -385,11 +385,11 @@ describe('Pages source-build contract', () => {
       manifest = readManifest();
       expect(readBuildDate()).toEqual({
         sourceSha: git(['rev-parse', 'HEAD']),
-        date: '2026-11-22',
+        date: '2026-11-22T23:59Z',
       });
       vi.setSystemTime(new Date('2026-11-23T00:00:01Z'));
       writeDeploymentState(root, join(root, 'dist'));
-      expect(readBuildDate().date).toBe('2026-11-23');
+      expect(readBuildDate().date).toBe('2026-11-23T00:00Z');
       expect(readManifest()).toBe(manifest);
     } finally {
       vi.useRealTimers();

@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 PiesP
 
 import { useLocale } from '@hooks/use-locale';
+import { formatBuildDate } from '@utils/build-date';
 import { type Component, createSignal, onMount, Show } from 'solid-js';
 
 import { loadBuildDate } from '@/build-date';
@@ -91,11 +92,7 @@ const LicenseAttribution: Component = () => {
           {(date) => (
             <p>
               {t('footer.buildDate')}{' '}
-              <time datetime={date()}>
-                {new Intl.DateTimeFormat(locale(), { dateStyle: 'long', timeZone: 'UTC' }).format(
-                  new Date(date())
-                )}
-              </time>
+              <time datetime={date()}>{formatBuildDate(date(), locale())}</time>
             </p>
           )}
         </Show>
