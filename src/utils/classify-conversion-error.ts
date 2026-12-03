@@ -24,7 +24,7 @@ import type { TranslationKeys } from '@t/i18n-types';
 // Error code type — re-exported from conversion-types.ts for convenience.
 // The canonical definition lives in conversion-types.ts (ErrorContext.code).
 // ---------------------------------------------------------------------------
-import { MAX_TOTAL_PIXEL_COUNT } from '@utils/constants';
+import { DECODED_FRAME_DIMENSION_LIMIT, MAX_TOTAL_PIXEL_COUNT } from '@utils/constants';
 
 // ---------------------------------------------------------------------------
 // Error classification rule system
@@ -64,6 +64,14 @@ const ERROR_RULES: readonly ErrorRule[] = [
     pattern: /abort(?:error|ed)/i,
     condition: (msg) => !/memory|oom|wasm\s.*memory|stack\s*overflow/i.test(msg),
     suggestion: 'The conversion was cancelled. You can try again with different settings.',
+  },
+
+  {
+    name: 'frame-dimension-limit',
+    type: 'resolution',
+    code: 'FRAME_DIMENSION_LIMIT',
+    pattern: new RegExp(DECODED_FRAME_DIMENSION_LIMIT, 'i'),
+    suggestion: '',
   },
 
   // -- Memory -------------------------------------------------------------
@@ -207,6 +215,7 @@ const ERROR_RULES: readonly ErrorRule[] = [
 const KNOWN_CODE_RULE_NAMES: Partial<Record<ErrorCode, string>> = {
   CANCELLED: 'abort-error-cancelled',
   OUT_OF_MEMORY: 'out-of-memory',
+  FRAME_DIMENSION_LIMIT: 'frame-dimension-limit',
   TIMEOUT: 'conversion-timeout',
   CODEC_NOT_SUPPORTED: 'codec-error',
   ENCODER_ERROR: 'encoder-error',
@@ -217,6 +226,7 @@ export function isKnownConversionErrorCode(value: string): value is ErrorCode {
   return (
     value === 'CANCELLED' ||
     value === 'OUT_OF_MEMORY' ||
+    value === 'FRAME_DIMENSION_LIMIT' ||
     value === 'TIMEOUT' ||
     value === 'CODEC_NOT_SUPPORTED' ||
     value === 'DECODER_ERROR' ||

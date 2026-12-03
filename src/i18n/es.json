@@ -39,6 +39,7 @@
   "error.dismiss": "Descartar mensaje de error",
   "error.format": "Este formato de vídeo no es compatible. Prueba con un archivo diferente.",
   "error.memory": "Memoria agotada. Cierra otras pestañas del navegador o usa una configuración de calidad más baja.",
+  "error.resolution": "El fotograma decodificado supera el límite de tamaño. Prueba con un vídeo de origen de menor resolución.",
   "error.retry": "Reintentar la conversión con el mismo archivo",
   "error.selectDifferent": "Selecciona otro archivo de vídeo para convertir",
   "error.selectDifferentFallback": "Selecciona otro archivo de vídeo",

@@ -223,6 +223,31 @@ describe('half-scale GIF geometry', () => {
     });
   });
 
+  it('budgets both widened below-cap VP9 slots and retains the existing above-cap limit', () => {
+    const vp9 = { codec: 'vp09.00.10.08', codedWidth: 3920, codedHeight: 2560 };
+    expect(planHalfScaleGifSource(vp9, gif)).toMatchObject({
+      maxCodedWidth: 3984,
+      wider: {
+        maxCodedWidth: 4000,
+        sourceBytes: 81_920_000,
+        frameBytes: 200_687_616,
+      },
+    });
+    expect(planHalfScaleGifSource({ ...vp9, codec: 'vp09.02.10.10' }, gif)).toMatchObject({
+      maxCodedWidth: 3984,
+      wider: undefined,
+    });
+    expect(planHalfScaleGifSource({ ...vp9, codedWidth: 3968 }, gif)).toMatchObject({
+      configuredAboveCap: true,
+      maxCodedWidth: 4032,
+      wider: undefined,
+    });
+    expect(planHalfScaleGifSource({ ...vp9, ...config, codedHeight: 2460 }, gif)).toMatchObject({
+      configuredAboveCap: true,
+      maxCodedWidth: 4160,
+    });
+  });
+
   it('admits the 2504 fixture and keeps the 192 MiB byte boundary', () => {
     const larger = { ...config, codedHeight: 2504 };
     expect(resolveVideoDimensions(larger)).toBeNull();

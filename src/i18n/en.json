@@ -39,6 +39,7 @@
   "error.dismiss": "Dismiss error message",
   "error.format": "This video format is not supported. Please try a different file.",
   "error.memory": "Ran out of memory. Close other browser tabs or use lower quality settings.",
+  "error.resolution": "The decoded video frame is too large. Try a lower-resolution source video.",
   "error.retry": "Retry conversion with the same file",
   "error.selectDifferent": "Select a different video file to convert",
   "error.selectDifferentFallback": "Select a different video file",

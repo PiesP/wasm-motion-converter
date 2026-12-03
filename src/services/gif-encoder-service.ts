@@ -703,9 +703,17 @@ export async function encodeGif(
           : {
               paddedGifSource: {
                 bytes: reservedSource.sourceBytes,
+                maxCodedWidth: reservedSource.maxCodedWidth,
                 configuredAboveCap: reservedSource.configuredAboveCap,
-                reserve() {
-                  paddedDecodeBytes = reservedSource.frameBytes;
+                wider: reservedSource.wider && {
+                  bytes: reservedSource.wider.sourceBytes,
+                  maxCodedWidth: reservedSource.wider.maxCodedWidth,
+                },
+                reserve(bytes) {
+                  paddedDecodeBytes =
+                    bytes === reservedSource.wider?.sourceBytes
+                      ? reservedSource.wider.frameBytes
+                      : reservedSource.frameBytes;
                   assertGifWorkingMemory(encoder.retainedBytes);
                 },
               },
