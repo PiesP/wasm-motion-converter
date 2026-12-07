@@ -23,6 +23,11 @@ import {
   setLastConversionProfileReport,
 } from '@services/conversion-profile-store';
 import { resolveConversionDimensions } from '@services/frame-utils';
+import {
+  createModuleWorker,
+  getNativeScriptURLPolicyFactory,
+  type ScriptURLPolicy,
+} from '@services/native-script-url';
 import { copyOwnedInputIndex } from '@services/owned-input-index-cache';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import type { OwnedVp8FailureKind } from '@services/owned-vp8-errors';
@@ -39,6 +44,26 @@ import type {
   SerializedDecoderConfig,
   WorkerRequest,
 } from './types';
+// eslint-disable-next-line import/default -- Vite generates the URL module's default export.
+import conversionWorkerAsset from './worker.ts?worker&url';
+
+let conversionWorkerPolicy: ScriptURLPolicy | undefined;
+
+function createConversionWorker(): Worker {
+  const url = new URL(conversionWorkerAsset, import.meta.url);
+  const factory = getNativeScriptURLPolicyFactory();
+  if (!factory) return createModuleWorker(url);
+  if (url.origin !== location.origin) throw new TypeError('Unexpected conversion worker origin');
+
+  const expected = url.href;
+  conversionWorkerPolicy ??= factory.createPolicy('dropconvert-conversion-worker', {
+    createScriptURL(input) {
+      if (input !== expected) throw new TypeError('Unexpected conversion worker URL');
+      return input;
+    },
+  });
+  return createModuleWorker(conversionWorkerPolicy.createScriptURL(expected));
+}
 
 /**
  * Error thrown when a worker operation exceeds the timeout.
@@ -126,7 +151,7 @@ export async function runPipelineViaWorker(
     // Classify synchronous Worker construction failures as unavailability.
     let worker: Worker;
     try {
-      worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+      worker = createConversionWorker();
     } catch (error) {
       reject(new WorkerUnavailableError(getErrorMessage(error), { cause: error }));
       return;
