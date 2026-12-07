@@ -22,6 +22,31 @@ import { WEBP_WORKER_MAX_COUNT, WORKER_TIMEOUT_MS } from '@utils/constants';
 import { logger } from '@utils/logger';
 
 import { globalBufferPool } from './buffer-pool';
+import {
+  createModuleWorker,
+  getNativeScriptURLPolicyFactory,
+  type ScriptURLPolicy,
+} from './native-script-url';
+// eslint-disable-next-line import/default -- Vite generates the URL module's default export.
+import encoderWorkerAsset from './webp-encoder-worker.ts?worker&url';
+
+let encoderWorkerPolicy: ScriptURLPolicy | undefined;
+
+function createEncoderWorker(): Worker {
+  const url = new URL(encoderWorkerAsset, import.meta.url);
+  const factory = getNativeScriptURLPolicyFactory();
+  if (!factory) return createModuleWorker(url);
+  if (url.origin !== location.origin) throw new TypeError('Unexpected WebP worker origin');
+
+  const expected = url.href;
+  encoderWorkerPolicy ??= factory.createPolicy('dropconvert-webp-worker', {
+    createScriptURL(input) {
+      if (input !== expected) throw new TypeError('Unexpected WebP worker URL');
+      return input;
+    },
+  });
+  return createModuleWorker(encoderWorkerPolicy.createScriptURL(expected));
+}
 
 // ─── Types ─────────────────────────────────────────────────────────
 
@@ -175,9 +200,7 @@ export class WebpWorkerPool {
   }
 
   private createWorker(): Worker {
-    const worker = new Worker(new URL('./webp-encoder-worker.ts', import.meta.url), {
-      type: 'module',
-    });
+    const worker = createEncoderWorker();
     worker.onmessage = (event: MessageEvent) => {
       this.handleWorkerMessage(worker, event.data);
     };
