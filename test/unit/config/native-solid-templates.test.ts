@@ -81,6 +81,18 @@ describe('emitted HTML sink policy', () => {
     'window.document.writeln(value);',
     'node.setAttribute("srcdoc", value);',
     'setProperty(node, "innerHTML", value);',
+    'node[`innerHTML`] = value;',
+    'setProperty(node, `innerHTML`, value);',
+    'Reflect.set(node, `outerHTML`, value);',
+    'spread(node, { get "prop:innerHTML"() { return value; } });',
+    'spread(node, { "attr:SRCDOC": value });',
+    'const { [`insertAdjacentHTML`]: insert } = node;',
+    'node.setAttribute(`SRCDOC`, value);',
+    'node.setAttributeNS(null, "SrcDoc", value);',
+    'const { write: appendMarkup } = window.document;',
+    'const appendMarkup = Document.prototype[`writeln`];',
+    'node.appendHTMLUnsafe(value);',
+    'node.streamReplaceWithHTMLUnsafe();',
   ])('rejects %s', (code) => {
     expect(() => verifyNoExplicitHtmlSinks(code, 'assets/control.js')).toThrow(
       /Unreviewed HTML API/
@@ -94,5 +106,21 @@ describe('emitted HTML sink policy', () => {
         'assets/app.js'
       )
     ).not.toThrow();
+  });
+
+  it('keeps unrelated write methods and attribute values outside the explicit check', () => {
+    expect(() =>
+      verifyNoExplicitHtmlSinks(
+        'const { write } = stream; stream.write(value); node.setAttribute("title", "SRCDOC");' +
+          'spread(node, { "prop:value": value, "attr:title": value });',
+        'assets/app.js'
+      )
+    ).not.toThrow();
+  });
+
+  it('reports setHTML separately because it intrinsically sanitizes input', () => {
+    expect(() => verifyNoExplicitHtmlSinks('node.setHTML(value);', 'assets/control.js')).toThrow(
+      /Unreviewed sanitizing HTML API setHTML/
+    );
   });
 });

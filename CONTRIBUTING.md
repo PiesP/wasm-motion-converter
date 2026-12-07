@@ -371,9 +371,14 @@ Builds fail on new compiler modes, nonliteral inputs, escaping bindings and
 unreviewed template elements or attributes. Cover any proposed expansion
 against the original browser parser before admitting it. Postbuild scans every
 shipped JavaScript file for explicit HTML API uses before recording distribution
-hashes. The check covers direct property and method syntax and literal keys
-passed to generic setters. The separate Trusted Types rollout owns Worker URL
-policy, response headers and deployment acceptance.
+hashes. The check covers direct property and method syntax, static computed
+keys, literal keys passed to generic setters, static Solid spread directives
+for HTML properties and `srcdoc`, and direct document-write destructuring.
+It also reports use of the sanitizing `setHTML()` method as a
+separate review decision. The scanner does not resolve aliases, computed keys
+that require evaluation, or data flow through dynamic setters. Trusted Types
+enforcement independently uses the Pages response headers and executable URL
+policies.
 
 `deployment-state.json` records source/tree/core identity and hashes of the
 postprocessed public distribution. The source SHA distinguishes revisions built
