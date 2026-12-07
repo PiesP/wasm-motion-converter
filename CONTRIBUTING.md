@@ -355,6 +355,26 @@ inline scripts or load external runtime code. Legacy provider CSP hashes are
 retained until their original script is identified and removal is separately
 validated; they do not authorize analytics or external script loading.
 
+
+### Compiled Solid templates
+
+Converter builds run the native DOM template transform immediately after Solid's
+JSX transform. It accepts calls through the compiler's standalone template
+import only from its top-level variable initializers. Every accepted call
+contains static markup and recognized literal flags. Build-time HTML parsing
+keeps browser fragment rules for tables, selects, template content and SVG.
+The runtime lazily creates one prototype in the browser's inert template
+document and clones or imports it using the original Solid factory contract.
+Dynamic bindings and delegated events continue to use Solid's own runtime.
+
+Builds fail on new compiler modes, nonliteral inputs, escaping bindings and
+unreviewed template elements or attributes. Cover any proposed expansion
+against the original browser parser before admitting it. Postbuild scans every
+shipped JavaScript file for explicit HTML API uses before recording distribution
+hashes. The check covers direct property and method syntax and literal keys
+passed to generic setters. The separate Trusted Types rollout owns Worker URL
+policy, response headers and deployment acceptance.
+
 `deployment-state.json` records source/tree/core identity and hashes of the
 postprocessed public distribution. The source SHA distinguishes revisions built
 on the same date. The [Production verification workflow](.github/workflows/deployment-verification.yaml)

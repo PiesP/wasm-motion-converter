@@ -1,5 +1,7 @@
 import { lazyPlugins, type UserConfig } from 'vite-plus';
 
+import { nativeSolidTemplatesPlugin } from '../plugins/native-solid-templates.ts';
+
 export function browserAppManualChunk(id: string): string | undefined {
   if (id === '\0vite/preload-helper.js') {
     return 'preload-helper';
@@ -12,7 +14,7 @@ const browserAppPreset: UserConfig = {
     lazyPlugins(async () => {
       const { default: solid } = await import('vite-plugin-solid');
       const { default: tailwindcss } = await import('@tailwindcss/vite');
-      return [solid(), tailwindcss()];
+      return [solid(), nativeSolidTemplatesPlugin(), tailwindcss()];
     }) ?? [],
 
   server: {
