@@ -64,6 +64,18 @@ describe('Content Security Policy', () => {
     expect(deployedHeaders).toContain("style-src 'self' 'unsafe-inline'");
   });
 
+  it('enforces only the three build-owned executable policies on Pages and preview', () => {
+    const names =
+      'trusted-types dropconvert-conversion-worker dropconvert-webp-worker dropconvert-service-worker';
+    const headers = readFileSync(resolve(root, 'public/_headers'), 'utf8');
+    const policy = /^  Content-Security-Policy: (.+)$/m.exec(headers)?.[1]?.split('; ');
+    expect(policy?.filter((directive) => directive.startsWith('trusted-types'))).toEqual([names]);
+    expect(policy).toContain("require-trusted-types-for 'script'");
+    const preview = readFileSync(resolve(root, 'vite.config.ts'), 'utf8').split('preview: {')[1];
+    expect(preview).toContain(names);
+    expect(preview).toContain("require-trusted-types-for 'script'");
+  });
+
   it('uses absolute paths for Cloudflare Pages header rules', () => {
     const deployedHeaders = readFileSync(resolve(root, 'public/_headers'), 'utf8');
     const routeRules = deployedHeaders
