@@ -866,9 +866,17 @@ activation and the transition back to the previous verified generation. Keep
 the original asset URLs and digests for the entire transition.
 
 Merging to master starts deployment. Record the authorized source and previous
-Pages deployment ID before merging. After deployment, compare the served
-manifest, service worker, both Worker assets and headers against the staged
-hashes and run the existing production verification. A failed startup, policy
-refusal for an intended resource or failed saved-output oracle holds promotion.
+Pages deployment ID before merging. Keep the staged hashes with the pre-merge
+qualification record.
+
+[Production verification](./.github/workflows/deployment-verification.yaml)
+uses `build-<SHA>` from the successful CI run triggered by the push of the
+landed commit to `master`. The workflow checks out that same commit and passes
+its SHA as `EXPECTED_SOURCE_SHA` to `vp run verify:deploy`. The verifier uses
+the artifact's `deployment-state.json` and file hashes to check the served
+manifest and assets, including the service worker and both Worker bundles. It
+also checks the production response headers. Preserve this result with the
+landed SHA and Pages deployment ID. A failed startup, policy refusal for an
+intended resource or failed saved-output oracle holds promotion.
 A separately authorized rollback restores the verified previous Pages deployment;
 repeat the identity, cache handoff and physical-download checks after rollback.
