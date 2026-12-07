@@ -25,6 +25,7 @@ import type { Stats } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 import { fingerprintedAssetHeaders, writeDeploymentState } from './deployment-state.ts';
+import { verifyDistHtmlSinks } from './verify-html-sink-output.ts';
 import { verifyServiceWorkerOutput } from './verify-service-worker-output.ts';
 
 export type PrivateInputFingerprint = { bytes: number; sha256: string };
@@ -263,6 +264,9 @@ export function postbuild(
       readFileSync(resolve(root, 'public/_headers'), 'utf8'),
       readdirSync(assetsDir)
     )
+  );
+  console.log(
+    `[postbuild] Checked ${verifyDistHtmlSinks(dist)} JavaScript assets for explicit HTML APIs`
   );
   verifyUiNotices(root, dist);
   writeDeploymentState(root, dist);

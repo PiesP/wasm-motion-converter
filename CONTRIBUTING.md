@@ -355,6 +355,31 @@ inline scripts or load external runtime code. Legacy provider CSP hashes are
 retained until their original script is identified and removal is separately
 validated; they do not authorize analytics or external script loading.
 
+
+### Compiled Solid templates
+
+Converter builds run the native DOM template transform immediately after Solid's
+JSX transform. It accepts calls through the compiler's standalone template
+import only from its top-level variable initializers. Every accepted call
+contains static markup and recognized literal flags. Build-time HTML parsing
+keeps browser fragment rules for tables, selects, template content and SVG.
+The runtime lazily creates one prototype in the browser's inert template
+document and clones or imports it using the original Solid factory contract.
+Dynamic bindings and delegated events continue to use Solid's own runtime.
+
+Builds fail on new compiler modes, nonliteral inputs, escaping bindings and
+unreviewed template elements or attributes. Cover any proposed expansion
+against the original browser parser before admitting it. Postbuild scans every
+shipped JavaScript file for explicit HTML API uses before recording distribution
+hashes. The check covers direct property and method syntax, static computed
+keys, literal keys passed to generic setters, static Solid spread directives
+for HTML properties and `srcdoc`, and direct document-write destructuring.
+It also reports use of the sanitizing `setHTML()` method as a
+separate review decision. The scanner does not resolve aliases, computed keys
+that require evaluation, or data flow through dynamic setters. Trusted Types
+enforcement independently uses the Pages response headers and executable URL
+policies.
+
 `deployment-state.json` records source/tree/core identity and hashes of the
 postprocessed public distribution. The source SHA distinguishes revisions built
 on the same date. The [Production verification workflow](.github/workflows/deployment-verification.yaml)
@@ -824,3 +849,26 @@ By contributing, you agree that your changes are licensed under the
 [project license](./LICENSE).
 
 Duplication is reviewed in context. Consolidate code only when responsibility, lifecycle, and reasons for change are compatible.
+
+### Trusted Types deployment qualification
+
+The production CSP admits the named conversion, encoder and service worker
+policies. Preview enforces the same Trusted Types directives. Pages keeps the
+two reviewed legacy inline-script hashes for older documents; local preview
+serves the current external module. Development HMR uses its existing policy.
+
+Before authorizing a Pages rollout, stage the exact candidate and the last
+verified production deployment, including their manifests, headers and service
+workers. Exercise Report-Only on the candidate first, then the actual enforcing
+headers, with saved GIF/WebP output in fresh and retained documents. Verify
+offline conversion after the origin is unavailable, interrupted updates,
+activation and the transition back to the previous verified generation. Keep
+the original asset URLs and digests for the entire transition.
+
+Merging to master starts deployment. Record the authorized source and previous
+Pages deployment ID before merging. After deployment, compare the served
+manifest, service worker, both Worker assets and headers against the staged
+hashes and run the existing production verification. A failed startup, policy
+refusal for an intended resource or failed saved-output oracle holds promotion.
+A separately authorized rollback restores the verified previous Pages deployment;
+repeat the identity, cache handoff and physical-download checks after rollback.

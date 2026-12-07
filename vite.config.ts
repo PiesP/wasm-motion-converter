@@ -9,8 +9,8 @@ import browserAppPreset from './tooling/vite/presets/browser-app.ts';
 
 export default defineConfig(({ command }) => {
   // Solid applies reactive width and position style attributes at runtime, and
-  // Vite HMR injects styles in development. Keep preview aligned with the
-  // deployed Cloudflare policy in public/_headers.
+  // Vite HMR injects styles in development. Pages also retains two script
+  // hashes for legacy documents. Preview serves the current external module.
   // Allow WebAssembly compilation without enabling JavaScript eval()/Function().
   const styleSrc = "'self' 'unsafe-inline'";
   const scriptSrc = "'self' 'wasm-unsafe-eval'";
@@ -161,7 +161,11 @@ export default defineConfig(({ command }) => {
     },
     preview: {
       headers: {
-        'Content-Security-Policy': cspHeader,
+        'Content-Security-Policy': [
+          cspHeader,
+          "require-trusted-types-for 'script'",
+          'trusted-types dropconvert-conversion-worker dropconvert-webp-worker dropconvert-service-worker',
+        ].join('; '),
       },
     },
   };

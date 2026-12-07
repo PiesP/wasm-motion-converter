@@ -47,7 +47,9 @@ function fixture() {
     'scripts/check/run-child.ts',
     'scripts/build/deployment-state.ts',
     'src/utils/build-date.ts',
+    'scripts/build/verify-html-sink-output.ts',
     'scripts/build/verify-service-worker-output.ts',
+    'tooling/walk-js-ast.ts',
     'tooling/vite/plugins/emit-service-worker.ts',
     'scripts/build/heroicons-v1-LICENSE.txt',
     'scripts/build/heroicons-v2-LICENSE.txt',
@@ -61,11 +63,10 @@ function fixture() {
     copyFileSync(join(project, path), join(root, path));
   }
   mkdirSync(join(root, 'node_modules/@babel'), { recursive: true });
-  symlinkSync(
-    join(project, 'node_modules/@babel/parser'),
-    join(root, 'node_modules/@babel/parser'),
-    'dir'
-  );
+  for (const name of ['parser', 'types']) {
+    const module = `node_modules/@babel/${name}`;
+    symlinkSync(join(project, module), join(root, module), 'dir');
+  }
   writeFileSync(join(root, 'package.json'), '{"type":"module","version":"0.2.2"}\n');
   const run = (entry: string, environment: NodeJS.ProcessEnv = process.env) =>
     spawnSync(process.execPath, ['--experimental-strip-types', join(root, entry)], {
@@ -676,6 +677,11 @@ export const quantize = () => {};
     );
     expect(existsSync(join(root, 'dist/assets/b.wasm'))).toBe(false);
     expect(existsSync(join(root, 'dist/test-video-sample.mp4'))).toBe(false);
+    writeFileSync(join(root, 'dist/assets/lazy-codec.js'), 'parser.parseFromString(markup);');
+    const unexpectedHtml = run('scripts/build/postbuild.ts');
+    expect(unexpectedHtml.status).not.toBe(0);
+    expect(unexpectedHtml.stderr).toContain('Unreviewed HTML API parseFromString');
+    writeFileSync(join(root, 'dist/assets/lazy-codec.js'), 'fetch("/assets/a.wasm")');
     for (const heading of ['Tailwind CSS', 'Heroicons v1', 'Heroicons v2']) {
       // Leave the component and its license label in the delivered file but remove its terms.
       const incomplete = notices

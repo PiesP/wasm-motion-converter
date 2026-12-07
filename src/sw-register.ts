@@ -3,6 +3,11 @@
 
 /// <reference lib="webworker" />
 
+import {
+  getNativeScriptURLPolicyFactory,
+  type NativeTrustedScriptURL,
+  type ScriptURLPolicy,
+} from '@services/native-script-url';
 import { logger } from '@utils/logger';
 
 import { isAppAssetPath } from './asset-recovery';
@@ -11,6 +16,21 @@ import type { SWRegisterOptions, SWRegistrationState } from './sw-types';
 declare const __APP_SOURCE_SHA__: string | null;
 const SW_PATH = '/service-worker.js';
 const RETIREMENT_RETRIES = [250, 750, 1_500, 3_000];
+let registrationPolicy: ScriptURLPolicy | undefined;
+
+function serviceWorkerScriptURL(): string | NativeTrustedScriptURL {
+  const factory = getNativeScriptURLPolicyFactory();
+  if (!factory) return SW_PATH;
+
+  const expected = new URL(SW_PATH, location.origin).href;
+  registrationPolicy ??= factory.createPolicy('dropconvert-service-worker', {
+    createScriptURL(input) {
+      if (input !== expected) throw new TypeError('Unexpected service worker URL');
+      return input;
+    },
+  });
+  return registrationPolicy.createScriptURL(expected);
+}
 
 // ── Register ──────────────────────────────────────────────
 
@@ -30,7 +50,7 @@ export async function registerServiceWorker(
   }
 
   try {
-    const registration = await navigator.serviceWorker.register(SW_PATH, {
+    const registration = await navigator.serviceWorker.register(serviceWorkerScriptURL(), {
       type: 'module',
     });
 
