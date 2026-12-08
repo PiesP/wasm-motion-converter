@@ -336,8 +336,7 @@ export async function runPipelineViaWorker(
 
         default: {
           // Exhaustive check
-          const _exhaustiveCheck: never = response;
-          void _exhaustiveCheck;
+          response satisfies never;
           break;
         }
       }

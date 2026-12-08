@@ -234,7 +234,7 @@ describe('translations', () => {
       const errorKeys = Object.keys(enTranslations).filter((k) => k.startsWith('error.'));
       expect(errorKeys.length).toBeGreaterThan(0);
       for (const key of errorKeys) {
-        expect(koTranslations[key]).toBeDefined();
+        expect(koTranslations).toHaveProperty([key]);
       }
     });
 
@@ -242,7 +242,7 @@ describe('translations', () => {
       const validationKeys = Object.keys(enTranslations).filter((k) => k.startsWith('validation.'));
       expect(validationKeys.length).toBeGreaterThan(0);
       for (const key of validationKeys) {
-        expect(koTranslations[key]).toBeDefined();
+        expect(koTranslations).toHaveProperty([key]);
       }
     });
 
@@ -250,7 +250,7 @@ describe('translations', () => {
       const progressKeys = Object.keys(enTranslations).filter((k) => k.startsWith('progress.'));
       expect(progressKeys.length).toBeGreaterThan(0);
       for (const key of progressKeys) {
-        expect(koTranslations[key]).toBeDefined();
+        expect(koTranslations).toHaveProperty([key]);
       }
     });
 

@@ -260,7 +260,7 @@ describe('owned VP8 conversion-owned host adapter', () => {
         })
     );
     vi.stubGlobal('fetch', fetchMock);
-    const entered = Promise.withResolvers<BufferSource>();
+    const entered = Promise.withResolvers<Parameters<typeof WebAssembly.compile>[0]>();
     const physical = Promise.withResolvers<WebAssembly.Module>();
     const module = await WebAssembly.compile(wasmBytes);
     const compile = vi.spyOn(WebAssembly, 'compile').mockImplementation((bytes) => {
