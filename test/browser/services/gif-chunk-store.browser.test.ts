@@ -2,6 +2,7 @@
 // Copyright (c) 2026 PiesP
 
 import { openGifChunkStore, type GifJobIdentity } from '@services/gif-chunk-store';
+import { GifStorageQuotaError } from '@services/gif-storage-quota-error';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import source from '../../fixtures/owned-demux/vp8.webm.base64?raw';
@@ -212,6 +213,66 @@ describe('continuous GIF transaction boundaries', () => {
     await store.discard(retiring);
     expect(await store.current()).toBeUndefined();
   });
+
+  it.each(['quota only', 'explicit abort'] as const)(
+    'preserves the committed prefix through a quota transaction with %s',
+    async (scenario) => {
+      const sink = await store.begin();
+      await sink.append(new Blob(['GIF']), 0);
+      const prefix = await store.current();
+      const quota = new DOMException('', 'QuotaExceededError');
+      const cancellation = new DOMException('Owner cancelled', 'AbortError');
+      const controller = new AbortController();
+      const nativeError = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'error')!.get!;
+      let failedTransaction: IDBTransaction | undefined;
+      const settled = Promise.withResolvers<void>();
+
+      // Use a real IndexedDB abort/rollback. Substitute only the selected transaction's
+      // native error so the test is independent of the browser's available disk space.
+      const readError = vi
+        .spyOn(IDBTransaction.prototype, 'error', 'get')
+        .mockImplementation(function (this: IDBTransaction) {
+          return this === failedTransaction ? quota : nativeError.call(this);
+        });
+      const add = IDBObjectStore.prototype.add;
+      IDBObjectStore.prototype.add = function (...args) {
+        const request = add.apply(this, args);
+        if (this.name !== 'chunks') return request;
+        const tx = this.transaction;
+        failedTransaction = tx;
+        tx.addEventListener('abort', () => settled.resolve(), { once: true });
+        request.addEventListener(
+          'success',
+          () => {
+            if (scenario === 'explicit abort') controller.abort(cancellation);
+            else tx.abort();
+          },
+          { once: true }
+        );
+        return request;
+      };
+
+      try {
+        const append = sink.append(new Blob(['89a']), 3, controller.signal);
+        if (scenario === 'explicit abort') {
+          await expect(append).rejects.toBe(cancellation);
+        } else {
+          const error: unknown = await append.catch((cause: unknown) => cause);
+          expect(error).toBeInstanceOf(GifStorageQuotaError);
+          expect(error).toMatchObject({ cause: quota, code: 'STORAGE_QUOTA_EXCEEDED' });
+        }
+        await settled.promise;
+      } finally {
+        IDBObjectStore.prototype.add = add;
+        readError.mockRestore();
+      }
+
+      expect(await store.current()).toEqual(prefix);
+      await sink.append(new Blob(['89a']), 3);
+      await sink.publish(6);
+      expect(await (await store.prepareDownload((await store.current())!)).text()).toBe('GIF89a');
+    }
+  );
 
   it('leaves cancelled or oversized appends outside the acknowledged prefix', async () => {
     const sink = await store.begin();
