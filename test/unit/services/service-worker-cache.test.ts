@@ -163,7 +163,12 @@ function loadServiceWorker(
 ): {
   cacheEntries: Map<string, unknown>;
   staticCacheEntries: Map<string, unknown>;
-  dispatchFetch: (url: string, destination?: string, clientId?: string) => Promise<unknown>;
+  dispatchFetch: (
+    url: string,
+    destination?: string,
+    clientId?: string,
+    method?: string
+  ) => Promise<unknown>;
   dispatchMessage: (client: ClientLike, claimedGeneration?: string) => Promise<void>;
   addClient: (
     id: string,
@@ -403,13 +408,18 @@ function loadServiceWorker(
       });
       await Promise.all(waits);
     },
-    dispatchFetch: async (url: string, destination = '', clientId = 'test-client') => {
+    dispatchFetch: async (
+      url: string,
+      destination = '',
+      clientId = 'test-client',
+      method = 'GET'
+    ) => {
       const waits: Promise<unknown>[] = [];
       let responsePromise: Promise<unknown> | undefined;
       listeners.get('fetch')?.({
         request: {
           destination,
-          method: 'GET',
+          method,
           mode: destination === 'document' ? 'navigate' : 'cors',
           url,
         },
@@ -615,6 +625,55 @@ describe('service worker dynamic cache boundaries', () => {
     await expect(worker.dispatchFetch(`${origin}/`, 'document')).resolves.toBe(
       worker.staticCacheEntries.get(`${origin}/`)
     );
+  });
+
+  it('forwards the build date response and supplies no content only on failed network access', async () => {
+    const worker = loadServiceWorker();
+    const url = `${origin}/build-date.json`;
+    const notCached = Response.json({ stale: true });
+    worker.cacheEntries.set(url, notCached);
+    const online = Response.json({ sourceSha: '7'.repeat(40), date: '2026-12-08T03:12Z' });
+    const missing = new Response('unavailable', { status: 503 });
+    for (const response of [online, missing]) {
+      worker.setNetworkResponse(response);
+      await expect(worker.dispatchFetch(url)).resolves.toBe(response);
+    }
+
+    worker.setNetworkFailure(new TypeError('offline'));
+    const offline = await worker.dispatchFetch(url);
+    expect(offline).toBeInstanceOf(Response);
+    if (!(offline instanceof Response)) throw new Error('Expected a Response');
+    expect(offline.status).toBe(204);
+    expect(offline.body).toBeNull();
+    expect(offline.headers.get('cache-control')).toBe('no-store');
+    expect(worker.fetchMock).toHaveBeenCalledTimes(3);
+    expect(worker.fetchMock).toHaveBeenLastCalledWith({
+      destination: '',
+      method: 'GET',
+      mode: 'cors',
+      url,
+    });
+    expect(worker.cacheEntries.get(url)).toBe(notCached);
+    expect(worker.staticCacheEntries.size).toBe(0);
+    expect(worker.cacheWrites()).toBe(0);
+  });
+
+  it('limits the build date fallback to the exact same-origin GET fetch', async () => {
+    const worker = loadServiceWorker();
+    const url = `${origin}/build-date.json`;
+    worker.setNetworkFailure(new TypeError('offline'));
+    for (const [target, destination] of [
+      [url, 'document'],
+      [url, 'script'],
+      [`${url}?alternate=1`, ''],
+      ['https://elsewhere.test/build-date.json', ''],
+      [`${origin}/deployment-state.json`, ''],
+    ] as const) {
+      await expect(worker.dispatchFetch(target, destination)).rejects.toThrow('offline');
+    }
+    await expect(worker.dispatchFetch(url, '', 'test-client', 'HEAD')).resolves.toBeUndefined();
+    expect(worker.fetchMock).toHaveBeenCalledTimes(5);
+    expect(worker.cacheWrites()).toBe(0);
   });
 
   it('does not cache video files or substitute the app for API/cross-origin misses', async () => {
