@@ -153,6 +153,7 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
           <label class="mt-3 flex min-h-target-minimum items-center gap-2 text-sm text-text-secondary">
             <input
               type="checkbox"
+              autocomplete="off"
               checked={local.tabGifMode === true}
               disabled={local.isBusy}
               data-testid="tab-gif-mode"
