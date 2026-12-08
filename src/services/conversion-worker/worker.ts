@@ -11,6 +11,7 @@
 
 import { getErrorMessage, isCancellationError } from '@piesp/browser-core/error';
 import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
+import { findGifStorageQuotaError } from '@services/gif-storage-quota-error';
 import {
   OwnedDemuxAbiError,
   OwnedDemuxConversionError,
@@ -156,8 +157,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           (vp8Failure === undefined && isCancellationError(err));
         const timedOut = err instanceof Error && err.name === 'TimeoutError';
         const memoryLimit = err instanceof ConversionMemoryLimitError ? err : undefined;
-        // Cancellation, timeout, and the outer pipeline limit take priority over codec details.
-        const codecFailure = !cancelled && !timedOut && memoryLimit === undefined;
+        const storageLimit = request.documentGif ? findGifStorageQuotaError(err) : undefined;
+        // Cancellation, timeout, and pipeline resource limits take priority over codec details.
+        const resourceLimit = memoryLimit ?? storageLimit;
+        const codecFailure = !cancelled && !timedOut && resourceLimit === undefined;
         const demuxFailureKind = codecFailure ? ownedDemuxFailureKind(err) : undefined;
         const ownedVp8FailureKind =
           codecFailure && demuxFailureKind === undefined ? vp8Failure : undefined;
@@ -165,8 +168,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           ? 'CANCELLED'
           : timedOut
             ? 'TIMEOUT'
-            : memoryLimit
-              ? memoryLimit.code
+            : resourceLimit
+              ? resourceLimit.code
               : demuxFailureKind === 'resource'
                 ? 'OUT_OF_MEMORY'
                 : demuxFailureKind !== undefined

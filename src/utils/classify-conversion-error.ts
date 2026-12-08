@@ -231,6 +231,7 @@ export function isKnownConversionErrorCode(value: string): value is ErrorCode {
     value === 'CODEC_NOT_SUPPORTED' ||
     value === 'DECODER_ERROR' ||
     value === 'ENCODER_ERROR' ||
+    value === 'STORAGE_QUOTA_EXCEEDED' ||
     value === 'CORRUPT_OUTPUT'
   );
 }
@@ -276,6 +277,8 @@ export function classifyConversionError(
 
   if (knownCode === 'STORED_RESULT_LOST')
     return { ...baseContext, type: 'storage', code: knownCode };
+  if (knownCode === 'STORAGE_QUOTA_EXCEEDED')
+    return { ...baseContext, type: 'storageQuota', code: knownCode };
 
   // A known producer code survives harmless diagnostic wording changes.
   // Keep the more specific existing rule when its code agrees with the producer.

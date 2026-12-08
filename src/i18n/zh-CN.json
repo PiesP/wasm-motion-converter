@@ -46,6 +46,7 @@
   "error.suggestion": "建议：",
   "error.technicalDetails": "技术细节",
   "error.storage": "浏览器中已没有此 GIF。请重新转换以再次生成它。",
+  "error.storageQuota": "此次转换达到了浏览器为此网站设定的存储上限。如果出现未完成的 GIF，请先删除它，然后缩小输出大小再试。",
   "error.timeout": "转换时间过长。请尝试较短的视频或降低质量设置。",
   "error.unknown": "转换意外失败",
   "footer.buildDate": "构建日期（UTC）",

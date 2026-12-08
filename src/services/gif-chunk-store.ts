@@ -4,6 +4,7 @@
 import { BYTES_PER_MB } from '@utils/constants';
 
 import type { GifChunkSink } from './gif-encoder-service';
+import { GifStorageQuotaError } from './gif-storage-quota-error';
 
 export const DOCUMENT_GIF_DATABASE = 'dropconvert-document-gif-v1';
 export const GIF_CHUNK_STORE_MAX_BYTES = 512 * BYTES_PER_MB;
@@ -64,6 +65,11 @@ async function transaction<T>(
     abort();
     await end.catch(() => undefined);
     signal?.throwIfAborted();
+    if (mode === 'readwrite') {
+      const cause =
+        error instanceof DOMException && error.name === 'QuotaExceededError' ? error : tx.error;
+      if (cause?.name === 'QuotaExceededError') throw new GifStorageQuotaError(cause);
+    }
     throw error;
   } finally {
     signal?.removeEventListener('abort', abort);
