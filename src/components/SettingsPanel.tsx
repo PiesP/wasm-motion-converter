@@ -150,17 +150,24 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
           <span class="ms-2 font-normal text-text-tertiary">· {frameSkipSelection()}</span>
         </summary>
         <Show when={local.settings.format === 'gif' && local.onTabGifModeChange}>
-          <label class="mt-3 flex min-h-target-minimum items-center gap-2 text-sm text-text-secondary">
-            <input
-              type="checkbox"
-              autocomplete="off"
-              checked={local.tabGifMode === true}
-              disabled={local.isBusy}
-              data-testid="tab-gif-mode"
-              onChange={(event) => local.onTabGifModeChange?.(event.currentTarget.checked)}
-            />
+          <button
+            type="button"
+            role="switch"
+            aria-checked={local.tabGifMode === true}
+            disabled={local.isBusy}
+            data-testid="tab-gif-mode"
+            onClick={() => local.onTabGifModeChange?.(!local.tabGifMode)}
+            class="mt-3 flex min-h-target-minimum items-center gap-2 rounded-sm text-start text-sm text-text-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-60"
+          >
+            <span
+              aria-hidden="true"
+              class="flex h-5 w-9 shrink-0 items-center rounded-full border border-current px-0.5"
+              classList={{ 'justify-end text-primary': local.tabGifMode === true }}
+            >
+              <span class="h-3.5 w-3.5 rounded-full bg-current" />
+            </span>
             {t('tabGif.mode')}
-          </label>
+          </button>
         </Show>
         <div class="mt-4 [&>fieldset]:mb-0">
           <SmartFrameSkipSelector
