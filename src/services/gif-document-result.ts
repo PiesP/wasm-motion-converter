@@ -20,6 +20,12 @@ import {
 const LOCK = 'dropconvert-document-gif-output-v1';
 type Store = Awaited<ReturnType<typeof openGifChunkStore>>;
 
+export class StoredGifResultLostError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Stored GIF result is no longer available', options);
+  }
+}
+
 async function clearOrphan(store: Store) {
   const orphan = await store.current();
   if (orphan) await store.discard(orphan);
@@ -111,9 +117,27 @@ export function createGifDocumentResult() {
     const ownStore = store;
     const owner = identity;
     if (!ownStore || !owner || lifetime.signal.aborted) return undefined;
-    const job = await ownStore.owned(owner);
-    if (!job || store !== ownStore || identity !== owner || lifetime.signal.aborted)
+    let job: GifJob | undefined;
+    try {
+      job = await ownStore.owned(owner);
+    } catch {
+      // Clearing site data can close a live IDB connection. Only a successful
+      // read under our lease can establish that the reserved generation is gone.
+      const reopened = await openGifChunkStore('document');
+      if (identity !== owner) {
+        reopened.close();
+        return undefined;
+      }
+      store?.close();
+      store = reopened;
+      job = await reopened.owned(owner);
+    }
+    if (identity !== owner) return undefined;
+    if (!job) {
+      release();
+      await leaseFinished;
       return undefined;
+    }
     return observe(job);
   }
 
@@ -127,11 +151,12 @@ export function createGifDocumentResult() {
     framerate?: number
   ) {
     lifetime.signal.throwIfAborted();
-    if (options.format !== 'gif' || busy || identity)
-      throw new Error('Stored GIF slot unavailable');
+    if (options.format !== 'gif' || busy) throw new Error('Stored GIF slot unavailable');
     busy = true;
     const running = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+    let reserved = false;
     try {
+      if (identity && (await current())) throw new Error('Stored GIF slot unavailable');
       await visited;
       await acquire();
       running.throwIfAborted();
@@ -146,6 +171,7 @@ export function createGifDocumentResult() {
       const writer = await opened.begin();
       lifetime.signal.throwIfAborted();
       identity = writer.identity;
+      reserved = true;
       running.throwIfAborted();
       const bytes = await runPipelineViaWorker(
         file,
@@ -163,9 +189,12 @@ export function createGifDocumentResult() {
       return job;
     } catch (error) {
       // A lost Worker reply can follow a committed publication. Adoption is limited to this owner.
-      const job = await current().catch(() => undefined);
+      const job = reserved ? await current().catch(() => undefined) : undefined;
       if (!running.aborted && job?.phase === 'ready') return job;
-      if (!identity) release();
+      if (!identity) {
+        release();
+        if (reserved && !running.aborted) throw new StoredGifResultLostError({ cause: error });
+      }
       throw error;
     } finally {
       busy = false;

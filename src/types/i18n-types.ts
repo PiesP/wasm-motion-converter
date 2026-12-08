@@ -287,6 +287,7 @@ export interface TranslationKeys {
   'error.timeout': string;
   'error.memory': string;
   'error.resolution': string;
+  'error.storage': string;
   'error.unknown': string;
   'error.conversionFailed': string;
   'error.dismiss': string;

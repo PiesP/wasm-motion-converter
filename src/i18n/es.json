@@ -45,6 +45,7 @@
   "error.selectDifferentFallback": "Selecciona otro archivo de vídeo",
   "error.suggestion": "Sugerencia:",
   "error.technicalDetails": "Detalles técnicos",
+  "error.storage": "El navegador ya no tiene este GIF. Vuelve a convertirlo para crearlo de nuevo.",
   "error.timeout": "La conversión tardó demasiado. Prueba con un vídeo más corto o una configuración de calidad más baja.",
   "error.unknown": "La conversión falló inesperadamente",
   "footer.buildDate": "Fecha de compilación (UTC)",

@@ -45,6 +45,7 @@
   "error.selectDifferentFallback": "다른 비디오 파일 선택",
   "error.suggestion": "제안:",
   "error.technicalDetails": "기술 세부 정보",
+  "error.storage": "브라우저에 이 GIF가 더 이상 없습니다. 다시 변환해 주세요.",
   "error.timeout": "변환 시간이 초과되었습니다. 더 짧은 비디오나 낮은 품질 설정을 시도해 주세요.",
   "error.unknown": "변환이 예기치 않게 실패했습니다",
   "footer.buildDate": "빌드 날짜(UTC)",

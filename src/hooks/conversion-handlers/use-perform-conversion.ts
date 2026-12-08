@@ -17,6 +17,7 @@ import type {
 } from '@services/conversion-worker/types';
 import { validateOutput } from '@services/error-recovery';
 import { resolveConversionDimensions } from '@services/frame-utils';
+import { StoredGifResultLostError } from '@services/gif-document-result';
 import { clearOwnedInputSelection } from '@services/owned-input-index-cache';
 import {
   ownedVp8FailureKind,
@@ -98,6 +99,7 @@ function findKnownConversionFailure(error: unknown): KnownConversionFailure | un
   let current = error;
   for (let depth = 0; depth < 16 && current instanceof Error && !seen.has(current); depth++) {
     seen.add(current);
+    if (current instanceof StoredGifResultLostError) return { code: 'STORED_RESULT_LOST' };
     if (
       current instanceof ConversionMemoryLimitError ||
       current instanceof WorkerMemoryLimitError ||

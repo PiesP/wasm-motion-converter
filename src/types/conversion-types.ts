@@ -187,6 +187,7 @@ export type ConversionErrorType =
   | 'format'
   | 'codec'
   | 'timeout'
+  | 'storage'
   | 'general';
 
 /** Structured error code for programmatic handling */
@@ -198,6 +199,7 @@ export type ErrorCode =
   | 'ENCODER_ERROR'
   | 'CANCELLED'
   | 'TIMEOUT'
+  | 'STORED_RESULT_LOST'
   | 'CORRUPT_OUTPUT'
   | 'UNKNOWN';
 

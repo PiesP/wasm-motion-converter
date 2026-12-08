@@ -57,6 +57,22 @@ export function useTabGifResult(t: TFunction) {
     });
   });
 
+  async function reconcileFailedAction(owner: Session, selected: GifJob) {
+    // A rejected read leaves the last known result available for another attempt.
+    const retained = await owner.current().catch(() => selected);
+    if (owner !== session || selected !== job()) return;
+    if (!retained) {
+      clear();
+      return;
+    }
+    batch(() => {
+      setJob(retained);
+      setPrepared(false);
+      setFailed(true);
+      setBusy(false);
+    });
+  }
+
   async function prepare() {
     const selected = job();
     const owner = session;
@@ -67,7 +83,7 @@ export function useTabGifResult(t: TFunction) {
       await owner.prepareDownload(selected);
       if (owner === session && selected === job()) setPrepared(true);
     } catch {
-      if (owner === session && selected === job()) setFailed(true);
+      await reconcileFailedAction(owner, selected);
     } finally {
       if (owner === session && selected === job()) setBusy(false);
     }
@@ -114,15 +130,8 @@ export function useTabGifResult(t: TFunction) {
       });
       if (owner === session && selected === job()) setJob(updated);
     } catch {
-      if (owner === session && selected === job()) {
-        setFailed(true);
-        // Dispatch and receipt persistence can fail independently. Reconcile only this owner.
-        const latest = await owner.current().catch(() => undefined);
-        if (owner === session && selected === job() && latest?.generation === selected.generation) {
-          setJob(latest);
-          setPrepared(false);
-        }
-      }
+      // Dispatch and receipt persistence can fail independently.
+      await reconcileFailedAction(owner, selected);
     } finally {
       if (owner === session) setBusy(false);
     }
@@ -143,12 +152,7 @@ export function useTabGifResult(t: TFunction) {
         await owner.discard(selected);
         if (owner === session && selected === job()) clear();
       } catch {
-        if (owner !== session) return;
-        const retained = await owner.current().catch(() => undefined);
-        if (owner !== session || selected !== job()) return;
-        if (retained?.generation === selected.generation) setJob(retained);
-        setFailed(true);
-        setBusy(false);
+        await reconcileFailedAction(owner, selected);
       }
     };
     if (

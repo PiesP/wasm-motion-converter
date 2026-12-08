@@ -45,6 +45,7 @@
   "error.selectDifferentFallback": "اختر ملف فيديو مختلف",
   "error.suggestion": "اقتراح:",
   "error.technicalDetails": "تفاصيل تقنية",
+  "error.storage": "لم يعد ملف GIF هذا موجودًا في المتصفح. أعد التحويل لإنشائه من جديد.",
   "error.timeout": "استغرق التحويل وقتًا طويلاً. جرب فيديو أقصر أو إعدادات جودة أقل.",
   "error.unknown": "فشل التحويل بشكل غير متوقع",
   "footer.buildDate": "تاريخ البناء (UTC)",

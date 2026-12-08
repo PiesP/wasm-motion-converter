@@ -45,6 +45,7 @@
   "error.selectDifferentFallback": "Select a different video file",
   "error.suggestion": "Suggestion:",
   "error.technicalDetails": "Technical details",
+  "error.storage": "The browser no longer has this GIF. Retry conversion to create it again.",
   "error.timeout": "The conversion took too long. Try a shorter video or lower quality settings.",
   "error.unknown": "Conversion failed unexpectedly",
   "footer.buildDate": "Build date (UTC)",

@@ -110,6 +110,46 @@ describe('document-owned GIF result', () => {
     }
   });
 
+  it('releases a vanished reservation and retries in the same document', async () => {
+    producer
+      .mockImplementationOnce(async () => {
+        await new Promise<void>((resolve, reject) => {
+          const removal = indexedDB.deleteDatabase(DOCUMENT_GIF_DATABASE);
+          removal.onsuccess = () => resolve();
+          removal.onerror = () => reject(removal.error);
+        });
+        throw new Error('Producer lost its store');
+      })
+      .mockImplementation(publish);
+    const doc = enter();
+    await expect(convert(doc)).rejects.toThrow('Stored GIF result is no longer available');
+    const other = enter();
+    await other.discard(await convert(other));
+    await doc.discard(await convert(doc));
+  });
+
+  it('retains the lease when the stored generation cannot yet be read', async () => {
+    producer.mockRejectedValueOnce(new Error('Producer stopped'));
+    const doc = enter();
+    await expect(convert(doc)).rejects.toThrow('Producer stopped');
+    const fault = () => {
+      throw new DOMException('Temporary read failure', 'UnknownError');
+    };
+    const reads = vi
+      .spyOn(IDBObjectStore.prototype, 'get')
+      .mockImplementationOnce(fault)
+      .mockImplementationOnce(fault);
+    try {
+      await expect(doc.current()).rejects.toThrow('Temporary read failure');
+    } finally {
+      reads.mockRestore();
+    }
+    await expect(convert(enter())).rejects.toThrow(/another document/i);
+    const row = await doc.current();
+    expect(row?.phase).toBe('writing');
+    await doc.discard(row!);
+  });
+
   it('rejects an old delayed producer after expiry and replacement reservation', async () => {
     const started = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
