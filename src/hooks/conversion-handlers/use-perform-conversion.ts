@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 PiesP
 
+import type { ConvertTabGif } from '@hooks/use-tab-gif-result';
 import { getErrorMessage, isCancellationError } from '@piesp/browser-core/error';
 import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
 import { buildConversionRequest } from '@services/conversion-worker/build-conversion-request';
@@ -130,7 +131,8 @@ function finishConversionRun(runtime: ConversionRuntimeController, intent: Conve
 
 export async function handleConvert(
   runtime: ConversionRuntimeController,
-  t: TFunction
+  t: TFunction,
+  convertTabGif?: ConvertTabGif
 ): Promise<void> {
   const file = inputFile();
   if (!file) {
@@ -197,7 +199,8 @@ export async function handleConvert(
               runtime,
               t,
               intent,
-              durationValidation.duration
+              durationValidation.duration,
+              convertTabGif
             )
               .catch((error) => {
                 logger.error('conversion', 'Post-confirmation conversion failed', {
@@ -238,14 +241,15 @@ export async function handleConvert(
       runtime,
       t,
       intent,
-      durationValidation.duration
+      durationValidation.duration,
+      convertTabGif
     );
   } catch (validationError) {
     if (!intent.isActive() || isCancellationError(validationError)) return;
     logger.warn('conversion', 'Duration validation failed, proceeding anyway', {
       error: getErrorMessage(validationError),
     });
-    await performConversion(file, settings, metadata, runtime, t, intent);
+    await performConversion(file, settings, metadata, runtime, t, intent, undefined, convertTabGif);
   } finally {
     finishConversionRun(runtime, intent);
   }
@@ -258,7 +262,8 @@ async function performConversion(
   runtime: ConversionRuntimeController,
   t: TFunction,
   intent: ConversionIntent,
-  videoDurationMs?: number
+  videoDurationMs?: number,
+  convertTabGif?: ConvertTabGif
 ): Promise<void> {
   const { isActive, runId, signal } = intent;
 
@@ -311,6 +316,28 @@ async function performConversion(
       width: Math.max(1, Math.floor(sourceDimensions.width * serializedOptions.scale)),
       height: Math.max(1, Math.floor(sourceDimensions.height * serializedOptions.scale)),
     };
+
+    if (convertTabGif && serializedOptions.format === 'gif') {
+      if (!serializedConfig) throw new Error('Video decoder configuration unavailable');
+      await convertTabGif(
+        file,
+        serializedConfig,
+        serializedOptions,
+        progressCallback,
+        signal,
+        metadata?.duration,
+        metadata?.framerate
+      );
+      if (isActive()) {
+        batch(() => {
+          runtime.resetRuntimeState();
+          setConversionStatusMessage('');
+          transitionToState('done');
+        });
+        focusElementUnlessUserIsEditing('[data-testid="tab-gif-save"]');
+      }
+      return;
+    }
 
     const output = await executePipeline(
       serializedConfig,
@@ -651,7 +678,11 @@ export function handleReset(runtime: ConversionRuntimeController): void {
   });
 }
 
-export function handleRetry(runtime: ConversionRuntimeController, t: TFunction): void {
+export function handleRetry(
+  runtime: ConversionRuntimeController,
+  t: TFunction,
+  convertTabGif?: ConvertTabGif
+): void {
   const file = inputFile();
   if (file && appState() === 'error') {
     // Clear previous results immediately to avoid flash of stale content
@@ -665,7 +696,7 @@ export function handleRetry(runtime: ConversionRuntimeController, t: TFunction):
       const settings = conversionSettings();
       const intent = runtime.beginConversionIntent();
       if (!intent) return;
-      void performConversion(file, settings, metadata, runtime, t, intent)
+      void performConversion(file, settings, metadata, runtime, t, intent, undefined, convertTabGif)
         .catch((error) =>
           logger.error('conversion', 'Retry conversion failed', { error: getErrorMessage(error) })
         )

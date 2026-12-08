@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PiesP
+
+import { runPipelineViaWorker } from '@services/conversion-worker/main-thread-proxy';
+import type {
+  SerializedConversionOptions,
+  SerializedDecoderConfig,
+} from '@services/conversion-worker/types';
+import type { ProgressCallback } from '@t/conversion-types';
+
+import {
+  DOCUMENT_GIF_DATABASE,
+  GIF_CHUNK_STORE_MAX_BYTES,
+  openGifChunkStore,
+  sameJob,
+  type GifJob,
+  type GifJobIdentity,
+} from './gif-chunk-store';
+
+const LOCK = 'dropconvert-document-gif-output-v1';
+type Store = Awaited<ReturnType<typeof openGifChunkStore>>;
+
+async function clearOrphan(store: Store) {
+  const orphan = await store.current();
+  if (orphan) await store.discard(orphan);
+}
+
+// A new visitor may collect application-owned rows only under the same exclusive lock as producers.
+// Browsers without database enumeration defer collection until a conversion opens the store.
+async function collectOnVisit() {
+  if (!navigator.locks || typeof globalThis.indexedDB?.databases !== 'function') return;
+  const databases = await indexedDB.databases();
+  if (!databases.some((db) => db.name === DOCUMENT_GIF_DATABASE)) return;
+  await navigator.locks.request(LOCK, { ifAvailable: true }, async (lock) => {
+    if (!lock) return;
+    const store = await openGifChunkStore('document');
+    try {
+      await clearOrphan(store);
+    } finally {
+      store.close();
+    }
+  });
+}
+
+/** A cooperative same-origin owner that never exposes a result from a previous Document. */
+export function createGifDocumentResult() {
+  const lifetime = new AbortController();
+  // A failed opportunistic cleanup is retried before the next conversion is admitted.
+  const visited = collectOnVisit().catch(() => undefined);
+  let store: Store | undefined;
+  let identity: GifJobIdentity | undefined;
+  let selected: GifJob | undefined;
+  let prepared: Blob | undefined;
+  let busy = false;
+  let releaseLease: (() => void) | undefined;
+  let leaseFinished: Promise<void> | undefined;
+
+  function release() {
+    store?.close();
+    store = undefined;
+    identity = undefined;
+    selected = undefined;
+    prepared = undefined;
+    releaseLease?.();
+    releaseLease = undefined;
+  }
+
+  function expire() {
+    lifetime.abort();
+    release();
+    window.removeEventListener('pagehide', expire);
+  }
+  window.addEventListener('pagehide', expire, { once: true });
+
+  async function acquire() {
+    lifetime.signal.throwIfAborted();
+    if (!navigator.locks) throw new Error('Stored GIF requires Web Locks');
+    const acquired = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    releaseLease = held.resolve;
+    leaseFinished = navigator.locks
+      .request(LOCK, { ifAvailable: true }, async (lock) => {
+        if (!lock) throw new Error('Another document owns the stored GIF slot');
+        lifetime.signal.throwIfAborted();
+        acquired.resolve();
+        await held.promise;
+      })
+      .catch(acquired.reject);
+    await acquired.promise;
+  }
+
+  function observe(job: GifJob) {
+    if (
+      selected &&
+      selected.operation === job.operation &&
+      selected.generation === job.generation &&
+      selected.revision > job.revision
+    )
+      return selected;
+    selected = Object.freeze({ ...job });
+    return selected;
+  }
+
+  async function current() {
+    const ownStore = store;
+    const owner = identity;
+    if (!ownStore || !owner || lifetime.signal.aborted) return undefined;
+    const job = await ownStore.owned(owner);
+    if (!job || store !== ownStore || identity !== owner || lifetime.signal.aborted)
+      return undefined;
+    return observe(job);
+  }
+
+  async function convert(
+    file: File,
+    config: SerializedDecoderConfig,
+    options: SerializedConversionOptions,
+    onProgress: ProgressCallback,
+    signal?: AbortSignal,
+    duration?: number,
+    framerate?: number
+  ) {
+    lifetime.signal.throwIfAborted();
+    if (options.format !== 'gif' || busy || identity)
+      throw new Error('Stored GIF slot unavailable');
+    busy = true;
+    const running = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+    try {
+      await visited;
+      await acquire();
+      running.throwIfAborted();
+      const opened = await openGifChunkStore('document');
+      if (lifetime.signal.aborted) {
+        opened.close();
+        lifetime.signal.throwIfAborted();
+      }
+      store = opened;
+      await clearOrphan(opened);
+      running.throwIfAborted();
+      const writer = await opened.begin();
+      lifetime.signal.throwIfAborted();
+      identity = writer.identity;
+      running.throwIfAborted();
+      const bytes = await runPipelineViaWorker(
+        file,
+        config,
+        { ...options, maxOutputBytes: GIF_CHUNK_STORE_MAX_BYTES },
+        onProgress,
+        running,
+        duration,
+        framerate,
+        identity
+      );
+      const job = await current();
+      if (job?.phase !== 'ready' || job.bytes !== bytes)
+        throw new Error('Missing stored GIF result');
+      return job;
+    } catch (error) {
+      // A lost Worker reply can follow a committed publication. Adoption is limited to this owner.
+      const job = await current().catch(() => undefined);
+      if (!running.aborted && job?.phase === 'ready') return job;
+      if (!identity) release();
+      throw error;
+    } finally {
+      busy = false;
+    }
+  }
+
+  function assertSelection(job: GifJob): Store {
+    lifetime.signal.throwIfAborted();
+    if (!store || busy || !sameJob(selected, job)) throw new Error('Stale stored GIF selection');
+    return store;
+  }
+
+  async function prepareDownload(job: GifJob) {
+    const ownedStore = assertSelection(job);
+    busy = true;
+    try {
+      const blob = await ownedStore.prepareDownload(job);
+      lifetime.signal.throwIfAborted();
+      prepared = blob;
+      return blob;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function dispatchDownload(job: GifJob, dispatch: (blob: Blob) => void) {
+    const ownedStore = assertSelection(job);
+    if (!prepared || (job.phase !== 'ready' && job.phase !== 'requested'))
+      throw new Error('Stored GIF is not prepared');
+    const original = { ...job };
+    busy = true;
+    try {
+      // Dispatch inside the caller's trusted gesture, before the first await.
+      dispatch(prepared);
+      const updated = await ownedStore.recordRequest(original);
+      lifetime.signal.throwIfAborted();
+      return observe(updated);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function discard(job: GifJob) {
+    const ownedStore = assertSelection(job);
+    busy = true;
+    try {
+      await ownedStore.discard(job);
+      release();
+      await leaseFinished;
+    } catch (error) {
+      await current().catch(() => undefined);
+      throw error;
+    } finally {
+      busy = false;
+    }
+  }
+
+  return { convert, current, prepareDownload, dispatchDownload, discard, expire };
+}

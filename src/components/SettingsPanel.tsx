@@ -21,6 +21,9 @@ interface SettingsPanelProps {
   isConversionActive: boolean;
   settings: ConversionSettings;
   metadata: VideoMetadata | null;
+  tabGifMode?: boolean;
+  tabGifOccupied?: boolean;
+  onTabGifModeChange?: (enabled: boolean) => void;
   onConvert: () => void;
   onCancel: () => void;
   onFormatChange: (format: ConversionSettings['format']) => void;
@@ -49,6 +52,9 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
     'isConversionActive',
     'settings',
     'metadata',
+    'tabGifMode',
+    'tabGifOccupied',
+    'onTabGifModeChange',
     'onConvert',
     'onCancel',
     'onFormatChange',
@@ -73,7 +79,15 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
   );
 
   const [playCountValid, setPlayCountValid] = createSignal(true);
-  const convertDisabled = createMemo(() => !local.metadata || local.isBusy || !playCountValid());
+  const convertDisabled = createMemo(
+    () =>
+      !local.metadata ||
+      local.isBusy ||
+      !playCountValid() ||
+      (local.settings.format === 'gif' &&
+        local.tabGifMode === true &&
+        local.tabGifOccupied === true)
+  );
 
   const convertText = createMemo(() =>
     !local.metadata
@@ -135,6 +149,18 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
           <span>{t('settings.section.performance')}</span>
           <span class="ms-2 font-normal text-text-tertiary">· {frameSkipSelection()}</span>
         </summary>
+        <Show when={local.settings.format === 'gif' && local.onTabGifModeChange}>
+          <label class="mt-3 flex min-h-target-minimum items-center gap-2 text-sm text-text-secondary">
+            <input
+              type="checkbox"
+              checked={local.tabGifMode === true}
+              disabled={local.isBusy}
+              data-testid="tab-gif-mode"
+              onChange={(event) => local.onTabGifModeChange?.(event.currentTarget.checked)}
+            />
+            {t('tabGif.mode')}
+          </label>
+        </Show>
         <div class="mt-4 [&>fieldset]:mb-0">
           <SmartFrameSkipSelector
             disabled={local.isConversionActive}

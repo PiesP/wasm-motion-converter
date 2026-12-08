@@ -203,6 +203,33 @@ describe('handleConvert conversion ownership', () => {
     expect(mocks.runPipelineWithFallback).toHaveBeenCalledTimes(1);
   });
 
+  it('runs the explicit GIF producer with the selected file without publishing an ordinary Blob', async () => {
+    const stored = vi.fn().mockResolvedValue({ phase: 'ready', bytes: 256 });
+    mocks.validateVideoDuration.mockResolvedValue({ duration: 1_000, warnings: [] });
+    await handleConvert(createRuntime(), localizedProgressT, stored);
+    expect(stored).toHaveBeenCalledExactlyOnceWith(
+      expect.any(File),
+      expect.objectContaining({ codec: 'vp09.00.10.08' }),
+      expect.objectContaining({ format: 'gif' }),
+      expect.any(Function),
+      expect.any(AbortSignal),
+      1,
+      30
+    );
+    expect(mocks.runPipelineWithFallback).not.toHaveBeenCalled();
+    expect(mocks.setConversionResults.mock.calls).toEqual([[[]]]);
+    expect(mocks.transitionToState).toHaveBeenCalledWith('done');
+  });
+
+  it('reports explicit producer failure without retrying as an ordinary Blob conversion', async () => {
+    const stored = vi.fn().mockRejectedValue(new Error('Stored GIF unavailable'));
+    mocks.validateVideoDuration.mockResolvedValue({ duration: 1_000, warnings: [] });
+    await handleConvert(createRuntime(), localizedProgressT, stored);
+    expect(stored).toHaveBeenCalledOnce();
+    expect(mocks.runPipelineWithFallback).not.toHaveBeenCalled();
+    expect(mocks.transitionToState).toHaveBeenCalledWith('error');
+  });
+
   it('does not start a pipeline after cancellation during duration validation', async () => {
     let resolveValidation: ((value: unknown) => void) | undefined;
     mocks.validateVideoDuration.mockReturnValue(

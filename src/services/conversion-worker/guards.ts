@@ -257,6 +257,18 @@ export function isWorkerRequest(value: unknown): value is WorkerRequest {
       if (!hasBuffer && !hasBlob) return false;
       if (!isValidDecoderConfig(value.config)) return false;
       if (!isValidConversionOptions(value.options)) return false;
+      if (
+        value.documentGif !== undefined &&
+        (!isRecord(value.documentGif) ||
+          !isRecord(value.options) ||
+          value.options.format !== 'gif' ||
+          ![value.documentGif.operation, value.documentGif.generation].every(
+            (id) =>
+              typeof id === 'string' &&
+              /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
+          ))
+      )
+        return false;
       // Optional pre-computed metadata
       if (value.duration !== undefined && !isFiniteNonNegative(value.duration)) return false;
       if (value.framerate !== undefined && !isFiniteNumber(value.framerate)) return false;
@@ -325,6 +337,8 @@ export function isWorkerResponse(value: unknown): value is WorkerResponse {
         return false;
       return true;
     }
+    case 'persisted':
+      return isNonEmptyString(value.requestId) && isCount(value.bytes) && Number(value.bytes) > 0;
     case 'complete': {
       if (!isNonEmptyString(value.requestId)) return false;
       if (

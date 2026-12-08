@@ -22,11 +22,13 @@ interface AppErrorFallbackProps {
   busy: boolean;
   cancelling: boolean;
   results: ConversionResult[];
+  hasTabGif?: boolean;
   onCancel: () => void;
   onClearResults: () => void;
 }
 
 const AppErrorFallback: Component<AppErrorFallbackProps> = (props) => {
+  const hasResults = () => props.results.length > 0 || props.hasTabGif === true;
   onMount(() => {
     logger.warn('general', 'app.feature-render-failed', {
       kind: 'render',
@@ -34,7 +36,7 @@ const AppErrorFallback: Component<AppErrorFallbackProps> = (props) => {
       operation: appState(),
       online: navigator.onLine,
       swControlled: Boolean(navigator.serviceWorker?.controller),
-      hasResults: props.results.length > 0,
+      hasResults: hasResults(),
       assetPath: assetFailure()?.path ?? null,
       assetStatus: assetFailure()?.status ?? null,
       errorName:
@@ -104,13 +106,8 @@ const AppErrorFallback: Component<AppErrorFallbackProps> = (props) => {
           </Show>
           <button
             type="button"
-            disabled={!canReload(props.busy, props.results.length > 0)}
-            onClick={() =>
-              reloadWhenSafe(
-                () => props.busy,
-                () => props.results.length > 0
-              )
-            }
+            disabled={!canReload(props.busy, hasResults())}
+            onClick={() => reloadWhenSafe(() => props.busy, hasResults)}
             class="inline-flex items-center rounded-md border border-border-standard bg-white/[0.02] px-4 py-2 text-sm font-medium text-text-secondary transition-colors hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/[0.2] focus-visible:ring-offset-2 focus-visible:ring-offset-bg-elevated cursor-pointer"
             data-testid="recovery-reload"
           >

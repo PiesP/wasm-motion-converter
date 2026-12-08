@@ -5,7 +5,8 @@ import { BYTES_PER_MB } from '@utils/constants';
 
 import type { GifChunkSink } from './gif-encoder-service';
 
-const MAX_BYTES = 512 * BYTES_PER_MB;
+export const DOCUMENT_GIF_DATABASE = 'dropconvert-document-gif-v1';
+export const GIF_CHUNK_STORE_MAX_BYTES = 512 * BYTES_PER_MB;
 const MAX_CHUNKS = 1024;
 const DELETE_BATCH = 16;
 const SLOT = 'output';
@@ -74,7 +75,7 @@ async function digest(blob: Blob): Promise<string> {
   return Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function sameJob(head: GifJob | undefined, expected: GifJob): head is GifJob {
+export function sameJob(head: GifJob | undefined, expected: GifJob): head is GifJob {
   return (
     head?.operation === expected.operation &&
     head.generation === expected.generation &&
@@ -90,8 +91,11 @@ function chunkKey(job: GifJob, index: number): IDBValidKey {
 }
 
 /** A single bounded logical output per origin; a partial job remains visible after interruption. */
-export async function openGifChunkStore() {
-  const open = indexedDB.open('dropconvert-continuous-gif-v1', 1);
+export async function openGifChunkStore(scope: 'experiment' | 'document' = 'experiment') {
+  const open = indexedDB.open(
+    scope === 'document' ? DOCUMENT_GIF_DATABASE : 'dropconvert-continuous-gif-v1',
+    1
+  );
   open.onupgradeneeded = () => {
     open.result.createObjectStore('jobs');
     open.result.createObjectStore('chunks');
@@ -172,7 +176,7 @@ export async function openGifChunkStore() {
       operation: crypto.randomUUID(),
       generation: crypto.randomUUID(),
     });
-    let head: GifJob = {
+    const head: GifJob = {
       ...identity,
       revision: 0,
       bytes: 0,
@@ -182,6 +186,20 @@ export async function openGifChunkStore() {
     await transaction(db, 'readwrite', async (tx) => {
       await result(tx.objectStore('jobs').add(head, SLOT));
     });
+    return writer(head);
+  }
+
+  // Workers attach only to a document's already reserved generation; they may never create it.
+  async function attachWriter(identity: GifJobIdentity) {
+    const head = await owned(identity);
+    if (!head || head.phase !== 'writing' || head.revision !== 0)
+      throw new Error('GIF writer reservation expired');
+    return writer(head);
+  }
+
+  function writer(first: GifJob): GifChunkSink & { readonly identity: GifJobIdentity } {
+    let head = first;
+    const identity = Object.freeze({ operation: head.operation, generation: head.generation });
     return {
       identity,
       async append(blob, offset, signal) {
@@ -191,7 +209,7 @@ export async function openGifChunkStore() {
           offset !== expected.bytes ||
           blob.size < 1 ||
           blob.size > BYTES_PER_MB ||
-          expected.bytes + blob.size > MAX_BYTES ||
+          expected.bytes + blob.size > GIF_CHUNK_STORE_MAX_BYTES ||
           expected.chunks >= MAX_CHUNKS
         )
           throw new Error('Invalid GIF chunk extent');
@@ -229,17 +247,28 @@ export async function openGifChunkStore() {
     };
   }
 
-  async function requestDownload(selected: GifJob): Promise<Blob> {
+  async function prepareDownload(selected: GifJob): Promise<Blob> {
     // Keep the original selection through every asynchronous chunk read and the final commit.
     const expected = { ...selected };
     if (expected.phase !== 'ready' && expected.phase !== 'requested')
       throw new Error('GIF is unavailable for download');
     const parts: Blob[] = [];
     await verifyChunks(expected, parts);
-    const blob = new Blob(parts, { type: 'image/gif' });
-    await change(expected, async (job) => {
+    return new Blob(parts, { type: 'image/gif' });
+  }
+
+  async function recordRequest(selected: GifJob): Promise<GifJob> {
+    if (selected.phase !== 'ready' && selected.phase !== 'requested')
+      throw new Error('GIF is unavailable for download');
+    return change({ ...selected }, async (job) => {
       job.phase = 'requested';
     });
+  }
+
+  async function requestDownload(selected: GifJob): Promise<Blob> {
+    const expected = { ...selected };
+    const blob = await prepareDownload(expected);
+    await recordRequest(expected);
     // The caller owns the trusted download action. Physical settlement stays unknown.
     return blob;
   }
@@ -264,5 +293,15 @@ export async function openGifChunkStore() {
     });
   }
 
-  return { begin, current, owned, requestDownload, discard, close: () => db.close() };
+  return {
+    begin,
+    attachWriter,
+    current,
+    owned,
+    prepareDownload,
+    recordRequest,
+    requestDownload,
+    discard,
+    close: () => db.close(),
+  };
 }

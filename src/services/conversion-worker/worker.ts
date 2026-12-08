@@ -97,6 +97,30 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       };
 
       try {
+        if (request.documentGif) {
+          const { openGifChunkStore } = await import('@services/gif-chunk-store');
+          const store = await openGifChunkStore('document');
+          try {
+            const writer = await store.attachWriter(request.documentGif);
+            const { persistedBytes } = await runWorkerPipeline(
+              input,
+              options,
+              respond,
+              requestId,
+              abortController.signal,
+              config,
+              duration,
+              framerate,
+              indexSnapshot,
+              writer
+            );
+            abortController.signal.throwIfAborted();
+            respond({ type: 'persisted', requestId, bytes: persistedBytes });
+          } finally {
+            store.close();
+          }
+          break;
+        }
         const { outputBuffer, profile } = await runWorkerPipeline(
           input,
           options,
