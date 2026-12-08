@@ -17,6 +17,18 @@ describe('continuous GIF transaction boundaries', () => {
     store.close();
   });
 
+  it('does not register the verification Worker on a window', async () => {
+    const previousHandler = window.onmessage;
+    try {
+      await expect(import('../validation/persisted-gif.worker')).rejects.toThrow(
+        'requires a dedicated Worker'
+      );
+      expect(window.onmessage).toBe(previousHandler);
+    } finally {
+      window.onmessage = previousHandler;
+    }
+  });
+
   it('encodes the same full GIF in the ordinary and persisted Worker pipelines', async () => {
     const input = new Blob([Uint8Array.from(atob(source.trim()), (c) => c.charCodeAt(0))]);
     let owner: GifJobIdentity | undefined;
