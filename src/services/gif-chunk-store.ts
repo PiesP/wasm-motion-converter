@@ -107,11 +107,9 @@ export async function openGifChunkStore() {
     );
 
   /** Reconcile the producer's own commit after an interrupted reply, including after reload. */
-  async function owned(identity: GifJobIdentity): Promise<GifJob | undefined> {
+  async function owned({ operation, generation }: GifJobIdentity): Promise<GifJob | undefined> {
     const head = await current();
-    return head?.operation === identity.operation && head.generation === identity.generation
-      ? head
-      : undefined;
+    return head?.operation === operation && head.generation === generation ? head : undefined;
   }
 
   async function change(
@@ -231,7 +229,9 @@ export async function openGifChunkStore() {
     };
   }
 
-  async function requestDownload(expected: GifJob): Promise<Blob> {
+  async function requestDownload(selected: GifJob): Promise<Blob> {
+    // Keep the original selection through every asynchronous chunk read and the final commit.
+    const expected = { ...selected };
     if (expected.phase !== 'ready' && expected.phase !== 'requested')
       throw new Error('GIF is unavailable for download');
     const parts: Blob[] = [];
@@ -244,8 +244,8 @@ export async function openGifChunkStore() {
     return blob;
   }
 
-  async function discard(expected: GifJob): Promise<void> {
-    let head = await change(expected, async (job) => {
+  async function discard(selected: GifJob): Promise<void> {
+    let head = await change({ ...selected }, async (job) => {
       job.phase = 'retiring';
     });
     while (head.chunks > 0) {

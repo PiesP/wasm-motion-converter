@@ -2,7 +2,7 @@
 // Copyright (c) 2026 PiesP
 
 import { openGifChunkStore, type GifJobIdentity } from '@services/gif-chunk-store';
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import source from '../../fixtures/owned-demux/vp8.webm.base64?raw';
 
@@ -102,6 +102,47 @@ describe('continuous GIF transaction boundaries', () => {
     store = await openGifChunkStore();
     expect(await store.current()).toEqual(requested);
     expect(await (await store.requestDownload(requested)).text()).toBe('GIF89a');
+  });
+
+  it('keeps a download bound to the selected generation throughout digest verification', async () => {
+    const first = await store.begin();
+    await first.append(new Blob(['A']), 0);
+    await first.publish(1);
+    const selected = (await store.owned(first.identity))!;
+    let replacement: GifJobIdentity | undefined;
+    const readBytes = Blob.prototype.arrayBuffer;
+    const read = vi.spyOn(Blob.prototype, 'arrayBuffer').mockImplementationOnce(async function (
+      this: Blob
+    ) {
+      await store.discard(selected);
+      const next = await store.begin();
+      replacement = next.identity;
+      await next.append(new Blob(['B']), 0);
+      await next.publish(1);
+      Object.assign(selected, await store.owned(next.identity));
+      return readBytes.call(this);
+    });
+    try {
+      await expect(store.requestDownload(selected)).rejects.toThrow(/changed during verification/);
+      expect(await store.owned(replacement!)).toMatchObject({ phase: 'ready', revision: 2 });
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it('keeps discard and recovery bound to their caller selection during the database read', async () => {
+    const first = await store.begin();
+    const selected = (await store.owned(first.identity))!;
+    await store.discard(selected);
+    const next = await store.begin();
+    const replacement = (await store.owned(next.identity))!;
+    const lookup = store.owned(selected);
+    const discard = store.discard(selected);
+    Object.assign(selected, replacement);
+    const [found, result] = await Promise.all([lookup, Promise.allSettled([discard])]);
+    expect.soft(found).toBeUndefined();
+    expect.soft(result[0]).toMatchObject({ status: 'rejected' });
+    expect(await store.owned(next.identity)).toEqual(replacement);
   });
 
   it('rejects a same-length corrupted payload before publishing the logical output', async () => {
