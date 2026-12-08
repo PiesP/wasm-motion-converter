@@ -80,8 +80,14 @@ export function createGifDocumentResult() {
     releaseLease = held.resolve;
     leaseFinished = navigator.locks
       .request(LOCK, { ifAvailable: true }, async (lock) => {
-        if (!lock) throw new Error('Another document owns the stored GIF slot');
-        lifetime.signal.throwIfAborted();
+        if (!lock || lifetime.signal.aborted) {
+          acquired.reject(
+            lifetime.signal.aborted
+              ? lifetime.signal.reason
+              : new Error('Another document owns the stored GIF slot')
+          );
+          return;
+        }
         acquired.resolve();
         await held.promise;
       })
