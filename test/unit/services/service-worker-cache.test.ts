@@ -21,6 +21,7 @@ const archivedWorker = 'https://drop.test/assets/worker-BG8LzI1q.js';
 const replacedGifPath = '/assets/gif-scalar-quantizer-C4eFz0Ox.wasm';
 const replacedPipelinePath = '/assets/conversion-pipeline.D3cmESmf.js';
 const replacedPipeline = 'export const valid = true;';
+const sharedFixturePath = '/assets/shared-control.abcdefgh.js';
 const replacedWorkerPath = '/assets/worker-B5-WTQ3J.js';
 const replacedDocument = '<!doctype html><title>Prior GIF deployment fixture</title>';
 const replacedGif = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
@@ -334,6 +335,13 @@ function loadServiceWorker(
           size: Buffer.byteLength(replacedDocument),
           sha256: fixtureDigest(replacedDocument),
         };
+        // Keep a shared-asset control even when toolchain changes retire every old helper.
+        manifest.predecessorShared.push(sharedFixturePath);
+        manifest.replacement.shared.push({
+          path: sharedFixturePath,
+          size: Buffer.byteLength(replacedPipeline),
+          sha256: fixtureDigest(replacedPipeline),
+        });
         for (const [expected, body] of [
           [replacedGifPath, replacedGif],
           [replacedPipelinePath, replacedPipeline],
@@ -751,7 +759,7 @@ describe('service worker dynamic cache boundaries', () => {
     worker.cacheEntries.set(url, prior);
     expect(worker.fetchMock).toHaveBeenCalledTimes(networkCount);
 
-    const shared = origin + '/assets/preload-helper.7y9sWmk5.js';
+    const shared = origin + sharedFixturePath;
     worker.cacheEntries.set(shared, assetResponse(shared));
     for (let entry = worker.cacheEntries.size; entry < 64; entry++) {
       const ordinary = assetUrl(`existing-${entry}`);

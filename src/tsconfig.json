@@ -21,6 +21,7 @@
     "noEmit": true,
     "forceConsistentCasingInFileNames": true,
     "paths": {
+      "@i18n/*": ["./i18n/*"],
       "@/*": ["./*"],
       "@components/*": ["./components/*"],
       "@services/*": ["./services/*"],

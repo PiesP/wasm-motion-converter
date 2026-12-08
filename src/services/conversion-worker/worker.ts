@@ -172,8 +172,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
 
     default: {
       // Exhaustive check — all request types should be handled above
-      const _exhaustiveCheck: never = request;
-      void _exhaustiveCheck;
+      request satisfies never;
       break;
     }
   }

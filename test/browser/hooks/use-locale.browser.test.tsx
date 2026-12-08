@@ -4,7 +4,6 @@
 import { LocaleProvider, localeLoaders, useLocale } from '@hooks/use-locale';
 import arTranslations from '@i18n/ar.json';
 import enTranslations from '@i18n/en.json';
-import koTranslations from '@i18n/ko.json';
 import type { SettingLocale } from '@t/i18n-types';
 import { render } from 'solid-js/web';
 import { afterEach, expect, it, vi } from 'vite-plus/test';
@@ -91,6 +90,7 @@ it('survives unavailable storage when detecting and saving a language', async ()
 });
 
 it('keeps the newer language after a delayed older load and falls back after a failed load', async () => {
+  const koModule = await localeLoaders.ko();
   let resolveKo: ((value: Awaited<ReturnType<typeof localeLoaders.ko>>) => void) | undefined;
   const koLoader = vi.spyOn(localeLoaders, 'ko').mockImplementation(
     () =>
@@ -108,7 +108,7 @@ it('keeps the newer language after a delayed older load and falls back after a f
   await vi.waitFor(() => expect(resolveKo).toBeTypeOf('function'));
   expect(koLoader).toHaveBeenCalledOnce();
   setLanguage?.('en');
-  resolveKo?.({ default: koTranslations });
+  resolveKo?.(koModule);
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(document.querySelector('[data-testid="title"]')?.textContent).toBe(
     enTranslations['app.title']
