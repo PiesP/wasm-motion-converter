@@ -72,7 +72,10 @@ it('refreshes a rebuilt source and reuses only a previously observed matching da
   expect(await loadBuildDate(source)).toBe('2026-11-22T23:59Z');
   send(newer, '2026-11-24');
   expect(await loadBuildDate(source)).toBe('2026-11-22T23:59Z');
-  fetcher.mockRejectedValue(new TypeError('offline'));
+  fetcher.mockRejectedValueOnce(new TypeError('offline'));
+  expect(await loadBuildDate(source)).toBe('2026-11-22T23:59Z');
+
+  fetcher.mockResolvedValue(new Response(null, { status: 204 }));
   expect(await loadBuildDate(source)).toBe('2026-11-22T23:59Z');
   expect(await loadBuildDate(newer)).toBeNull();
   expect(await loadBuildDate(null)).toBeNull();
