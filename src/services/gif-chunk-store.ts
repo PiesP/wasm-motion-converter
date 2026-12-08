@@ -62,6 +62,7 @@ async function transaction<T>(
   } catch (error) {
     abort();
     await end.catch(() => undefined);
+    signal?.throwIfAborted();
     throw error;
   } finally {
     signal?.removeEventListener('abort', abort);

@@ -166,5 +166,21 @@ describe('continuous GIF transaction boundaries', () => {
     await expect(sink.append(new Blob(['failed']), 0, AbortSignal.abort())).rejects.toThrow();
     await expect(sink.append(new Blob([new Uint8Array(1024 * 1024 + 1)]), 0)).rejects.toThrow();
     expect(await store.current()).toEqual(head);
+    const ctrl = new AbortController();
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function (...args) {
+      const request = add.apply(this, args);
+      if (this.name === 'chunks')
+        request.addEventListener('success', () => ctrl.abort(), { once: true });
+      return request;
+    };
+    try {
+      await expect(sink.append(new Blob(['rollback']), 0, ctrl.signal)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+    } finally {
+      IDBObjectStore.prototype.add = add;
+    }
+    expect(await store.current()).toEqual(head);
   });
 });
