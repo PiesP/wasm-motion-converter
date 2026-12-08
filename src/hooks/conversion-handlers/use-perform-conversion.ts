@@ -336,7 +336,6 @@ async function performConversion(
           setConversionStatusMessage('');
           transitionToState('done');
         });
-        focusElementUnlessUserIsEditing('[data-testid="tab-gif-save"]');
       }
       return;
     }

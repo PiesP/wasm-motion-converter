@@ -3,7 +3,11 @@
 
 import type { GifJob, GifJobIdentity } from '@services/gif-chunk-store';
 import { createGifDocumentResult } from '@services/gif-document-result';
-import { showConfirmation } from '@stores/confirmation-store';
+import {
+  dismissConfirmation,
+  getConfirmationState,
+  showConfirmation,
+} from '@stores/confirmation-store';
 import type { TFunction } from '@t/i18n-types';
 import { resultDownloadName } from '@utils/result-download';
 import { batch, createSignal, onCleanup, onMount } from 'solid-js';
@@ -21,6 +25,7 @@ export function useTabGifResult(t: TFunction) {
   const [dispatched, setDispatched] = createSignal(false);
   let session: Session | undefined;
   let url: string | undefined;
+  let cancelDeleteDialog: (() => void) | undefined;
   let confirmedDeletion: GifJobIdentity | undefined;
 
   const clear = () => {
@@ -38,6 +43,9 @@ export function useTabGifResult(t: TFunction) {
   };
 
   const expire = () => {
+    if (cancelDeleteDialog && getConfirmationState().onCancel === cancelDeleteDialog)
+      dismissConfirmation();
+    cancelDeleteDialog = undefined;
     session?.expire();
     session = undefined;
     clear();
@@ -81,11 +89,17 @@ export function useTabGifResult(t: TFunction) {
     setFailed(false);
     try {
       await owner.prepareDownload(selected);
-      if (owner === session && selected === job()) setPrepared(true);
+      if (owner !== session || selected !== job()) return;
+      batch(() => {
+        setPrepared(true);
+        setBusy(false);
+      });
+      // Conversion and preparation replace the initiating button. An active
+      // control means the user has already chosen a different focus target.
+      if (document.activeElement === document.body && document.visibilityState === 'visible')
+        document.querySelector<HTMLButtonElement>('[data-testid="tab-gif-save"]')?.focus();
     } catch {
       await reconcileFailedAction(owner, selected);
-    } finally {
-      if (owner === session && selected === job()) setBusy(false);
     }
   }
 
@@ -143,6 +157,7 @@ export function useTabGifResult(t: TFunction) {
     if (!owner || !selected || busy()) return;
     setBusy(true);
     const release = () => {
+      cancelDeleteDialog = undefined;
       if (owner === session && selected === job()) setBusy(false);
     };
     const discard = async () => {
@@ -171,10 +186,14 @@ export function useTabGifResult(t: TFunction) {
           requiresConfirmation: true,
         },
       ],
-      () => void discard(),
+      () => {
+        cancelDeleteDialog = undefined;
+        void discard();
+      },
       release,
       { title: t('tabGif.delete'), confirmLabel: t('tabGif.delete'), cancelLabel: t('tabGif.keep') }
     );
+    cancelDeleteDialog = release;
   }
 
   return {
