@@ -188,6 +188,7 @@ export type ConversionErrorType =
   | 'codec'
   | 'timeout'
   | 'storage'
+  | 'storageQuota'
   | 'general';
 
 /** Structured error code for programmatic handling */
@@ -200,6 +201,7 @@ export type ErrorCode =
   | 'CANCELLED'
   | 'TIMEOUT'
   | 'STORED_RESULT_LOST'
+  | 'STORAGE_QUOTA_EXCEEDED'
   | 'CORRUPT_OUTPUT'
   | 'UNKNOWN';
 

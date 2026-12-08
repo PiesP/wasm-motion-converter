@@ -288,6 +288,7 @@ export interface TranslationKeys {
   'error.memory': string;
   'error.resolution': string;
   'error.storage': string;
+  'error.storageQuota': string;
   'error.unknown': string;
   'error.conversionFailed': string;
   'error.dismiss': string;

@@ -46,6 +46,7 @@
   "error.suggestion": "Sugerencia:",
   "error.technicalDetails": "Detalles técnicos",
   "error.storage": "El navegador ya no tiene este GIF. Vuelve a convertirlo para crearlo de nuevo.",
+  "error.storageQuota": "La conversión alcanzó el límite de almacenamiento del navegador para este sitio. Si aparece un GIF parcial, elimínalo antes de volver a intentarlo con un resultado más pequeño.",
   "error.timeout": "La conversión tardó demasiado. Prueba con un vídeo más corto o una configuración de calidad más baja.",
   "error.unknown": "La conversión falló inesperadamente",
   "footer.buildDate": "Fecha de compilación (UTC)",

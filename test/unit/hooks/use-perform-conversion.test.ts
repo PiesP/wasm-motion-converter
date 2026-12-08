@@ -101,6 +101,7 @@ import {
   WorkerPipelineError,
   WorkerTimeoutError,
 } from '@services/conversion-worker/main-thread-proxy';
+import { GifStorageQuotaError } from '@services/gif-storage-quota-error';
 import {
   OwnedVp8AbiError,
   OwnedVp8InitializationAbiError,
@@ -891,6 +892,24 @@ it.each([
     ]);
   }
 );
+
+it.each([
+  new Error('Frame processing failed', {
+    cause: new GifStorageQuotaError(new DOMException('', 'QuotaExceededError')),
+  }),
+  new WorkerPipelineError('STORAGE_QUOTA_EXCEEDED', 'Frame processing failed'),
+])('reports stored GIF quota failures independently of diagnostic wording', async (failure) => {
+  mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });
+  mocks.metadata = { ...mocks.metadata, width: 1920, height: 1080, duration: 1000 };
+  await handleConvert(createRuntime(), localizedProgressT, vi.fn().mockRejectedValueOnce(failure));
+  expect(mocks.setErrorContext).toHaveBeenCalledWith(
+    expect.objectContaining({
+      code: 'STORAGE_QUOTA_EXCEEDED',
+      type: 'storageQuota',
+      originalError: failure.message,
+    })
+  );
+});
 
 it('keeps a known nested Worker code and leaves an untyped failure on text fallback', async () => {
   mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });

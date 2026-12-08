@@ -18,6 +18,7 @@ import type {
 import { validateOutput } from '@services/error-recovery';
 import { resolveConversionDimensions } from '@services/frame-utils';
 import { StoredGifResultLostError } from '@services/gif-document-result';
+import { GifStorageQuotaError } from '@services/gif-storage-quota-error';
 import { clearOwnedInputSelection } from '@services/owned-input-index-cache';
 import {
   ownedVp8FailureKind,
@@ -102,6 +103,7 @@ function findKnownConversionFailure(error: unknown): KnownConversionFailure | un
     if (current instanceof StoredGifResultLostError) return { code: 'STORED_RESULT_LOST' };
     if (
       current instanceof ConversionMemoryLimitError ||
+      current instanceof GifStorageQuotaError ||
       current instanceof WorkerMemoryLimitError ||
       current instanceof WorkerTimeoutError
     ) {
