@@ -195,7 +195,7 @@ const ConfirmationModal: Component = () => {
             type="button"
             onClick={cancelDialog}
             class="px-4 py-2 min-h-[44px] rounded-md bg-white/[0.02] border-border-standard hover:bg-white/[0.05] transition-colors text-text-secondary cursor-pointer"
-            aria-label={t('modal.cancel')}
+            aria-label={state().cancelLabel ?? t('modal.cancel')}
             data-testid="modal-cancel-button"
           >
             {state().cancelLabel ?? t('modal.cancel')}
@@ -204,7 +204,7 @@ const ConfirmationModal: Component = () => {
             type="button"
             onClick={confirmDialog}
             class="px-4 py-2 min-h-[44px] rounded-md bg-white/[0.02] border-border-standard hover:bg-white/[0.05] transition-colors text-text-secondary cursor-pointer"
-            aria-label={t('modal.confirm')}
+            aria-label={state().confirmLabel ?? t('modal.confirm')}
             data-testid="modal-confirm-button"
           >
             {state().confirmLabel ?? t('modal.confirm')}

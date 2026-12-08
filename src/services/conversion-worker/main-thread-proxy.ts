@@ -23,6 +23,7 @@ import {
   setLastConversionProfileReport,
 } from '@services/conversion-profile-store';
 import { resolveConversionDimensions } from '@services/frame-utils';
+import type { GifJobIdentity } from '@services/gif-chunk-store';
 import {
   createModuleWorker,
   getNativeScriptURLPolicyFactory,
@@ -120,7 +121,7 @@ export class WorkerPipelineError extends Error {
  * @param signal - Abort signal for cancellation
  * @returns Promise resolving to the output GIF Blob or owned ArrayBuffer
  */
-export async function runPipelineViaWorker(
+export function runPipelineViaWorker(
   input: ArrayBuffer | Blob,
   config: SerializedDecoderConfig,
   options: SerializedConversionOptions,
@@ -128,7 +129,27 @@ export async function runPipelineViaWorker(
   signal?: AbortSignal,
   duration?: number,
   framerate?: number
-): Promise<ArrayBuffer | Blob> {
+): Promise<ArrayBuffer | Blob>;
+export function runPipelineViaWorker(
+  input: ArrayBuffer | Blob,
+  config: SerializedDecoderConfig,
+  options: SerializedConversionOptions,
+  onProgress: ProgressCallback,
+  signal: AbortSignal | undefined,
+  duration: number | undefined,
+  framerate: number | undefined,
+  documentGif: GifJobIdentity
+): Promise<number>;
+export async function runPipelineViaWorker(
+  input: ArrayBuffer | Blob,
+  config: SerializedDecoderConfig,
+  options: SerializedConversionOptions,
+  onProgress: ProgressCallback,
+  signal?: AbortSignal,
+  duration?: number,
+  framerate?: number,
+  documentGif?: GifJobIdentity
+): Promise<ArrayBuffer | Blob | number> {
   clearLastConversionProfileReport();
   if (!isBoundedCodecDescription(config.description)) {
     throw new Error('Invalid worker codec description');
@@ -145,7 +166,7 @@ export async function runPipelineViaWorker(
   signal?.throwIfAborted();
   discardOwnedVp8Module();
 
-  return new Promise<ArrayBuffer | Blob>((resolve, reject) => {
+  return new Promise<ArrayBuffer | Blob | number>((resolve, reject) => {
     const requestId = crypto.randomUUID();
 
     // Classify synchronous Worker construction failures as unavailability.
@@ -282,6 +303,15 @@ export async function runPipelineViaWorker(
           break;
         }
 
+        case 'persisted': {
+          settled = true;
+          cleanup();
+          worker.terminate();
+          if (documentGif) resolve(response.bytes);
+          else
+            reject(new WorkerPipelineError('INVALID_RESPONSE', 'Unexpected stored GIF response'));
+          break;
+        }
         case 'complete': {
           settled = true;
           cleanup();
@@ -291,7 +321,9 @@ export async function runPipelineViaWorker(
           // Terminate immediately — transfer is complete once message received.
           // Deferring with queueMicrotask can race with consumer .then() handlers.
           worker.terminate();
-          resolve(response.outputBuffer);
+          if (documentGif)
+            reject(new WorkerPipelineError('INVALID_RESPONSE', 'Missing stored GIF receipt'));
+          else resolve(response.outputBuffer);
           break;
         }
 
@@ -381,6 +413,7 @@ export async function runPipelineViaWorker(
       ...(duration !== undefined ? { duration } : {}),
       ...(framerate !== undefined ? { framerate } : {}),
       ...(indexSnapshot ? { indexSnapshot } : {}),
+      ...(documentGif ? { documentGif } : {}),
     };
     try {
       worker.postMessage(startMsg, [

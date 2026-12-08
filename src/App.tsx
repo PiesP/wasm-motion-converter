@@ -12,10 +12,12 @@ import MemoryWarning from '@components/MemoryWarning';
 import ResultSection from '@components/ResultSection';
 import SettingsPanel from '@components/SettingsPanel';
 import StatusAlerts from '@components/StatusAlerts';
+import TabGifResult from '@components/TabGifResult';
 import VideoMetadataDisplay from '@components/VideoMetadataDisplay';
 import { useConversionHandlers } from '@hooks/use-conversion-handlers';
 import { useLocale } from '@hooks/use-locale';
 import { useNetworkState } from '@hooks/use-network-state';
+import { useTabGifResult } from '@hooks/use-tab-gif-result';
 import { debounce } from '@piesp/browser-core/async';
 import { getErrorMessage } from '@piesp/browser-core/error';
 import { dismissConfirmation } from '@stores/confirmation-store';
@@ -89,6 +91,9 @@ const App: Component = () => {
   let disposed = false;
   let appStateLiveRegion: HTMLDivElement | undefined;
   const { t, locale } = useLocale();
+  const tabGif = useTabGifResult(t);
+  const tabGifSelected = () => tabGif.enabled() && conversionSettings().format === 'gif';
+  const tabGifOccupied = () => tabGifSelected() && Boolean(tabGif.job());
   const [conversionStartTime, setConversionStartTime] = createSignal(0);
   const [estimatedSecondsRemaining, setEstimatedSecondsRemaining] = createSignal<number | null>(
     null
@@ -131,6 +136,7 @@ const App: Component = () => {
     setMemoryWarning,
     setMemoryUsageText,
     setConversionPhase,
+    getTabGifConverter: () => (tabGifSelected() ? tabGif.convert : undefined),
     t,
   });
 
@@ -303,11 +309,13 @@ const App: Component = () => {
   };
 
   const clearResultsForReload = (): void => {
-    if (!isBusy()) setConversionResults([]);
+    if (isBusy()) return;
+    if (tabGif.job()) tabGif.confirmDelete();
+    else setConversionResults([]);
   };
 
   const retryWithCurrentTrim = (): void => {
-    if (prepareOutputSettings()) handleRetry();
+    if (!tabGifOccupied() && prepareOutputSettings()) handleRetry();
   };
 
   const selectNewFile = (): void => {
@@ -354,7 +362,7 @@ const App: Component = () => {
       >
         <AppUpdateNotice
           busy={isBusy()}
-          hasResults={conversionResults().length > 0}
+          hasResults={conversionResults().length > 0 || Boolean(tabGif.job())}
           onClearResults={clearResultsForReload}
           t={t}
         />
@@ -366,7 +374,7 @@ const App: Component = () => {
           errorMessage={appState() === 'error' ? errorMessage() : null}
           onDismissError={handleDismissError}
           onRetry={retryWithCurrentTrim}
-          canRetry={Boolean(inputFile())}
+          canRetry={Boolean(inputFile()) && !tabGifOccupied()}
           onSelectNewFile={selectNewFile}
         />
 
@@ -379,8 +387,9 @@ const App: Component = () => {
               busy={isBusy()}
               cancelling={appState() === 'cancelling'}
               results={conversionResults()}
+              hasTabGif={Boolean(tabGif.job())}
               onCancel={cancelForRecovery}
-              onClearResults={clearResultsForReload}
+              onClearResults={() => setConversionResults([])}
             />
           )}
         >
@@ -451,6 +460,9 @@ const App: Component = () => {
             <div class="lg:sticky lg:top-8 order-2">
               <SettingsPanel
                 isBusy={isBusy()}
+                tabGifMode={tabGif.enabled()}
+                tabGifOccupied={Boolean(tabGif.job())}
+                onTabGifModeChange={tabGif.setEnabled}
                 isCancelling={appState() === 'cancelling' && isConversionActive()}
                 isComplete={appState() === 'done'}
                 isConversionActive={isConversionActive()}
@@ -485,6 +497,7 @@ const App: Component = () => {
             onPreviewHidden={() => setPreferResultPreviewHidden(true)}
           />
         </ErrorBoundary>
+        <TabGifResult result={tabGif} />
       </main>
 
       <LicenseAttribution />

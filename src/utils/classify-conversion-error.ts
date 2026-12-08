@@ -274,6 +274,9 @@ export function classifyConversionError(
     phase: 'unknown' as string,
   };
 
+  if (knownCode === 'STORED_RESULT_LOST')
+    return { ...baseContext, type: 'storage', code: knownCode };
+
   // A known producer code survives harmless diagnostic wording changes.
   // Keep the more specific existing rule when its code agrees with the producer.
   const matchingRule = ERROR_RULES.find(

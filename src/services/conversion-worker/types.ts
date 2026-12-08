@@ -4,6 +4,7 @@
 // Message protocol types for the conversion worker
 
 import type { ConversionProfileReport } from '@services/conversion-profiler';
+import type { GifJobIdentity } from '@services/gif-chunk-store';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import type { OwnedVp8FailureKind } from '@services/owned-vp8-errors';
 import type {
@@ -38,6 +39,7 @@ export type WorkerRequest =
       config: SerializedDecoderConfig;
       options: SerializedConversionOptions;
       /** Pre-computed metadata to skip redundant extractVideoMetadata in worker */
+      documentGif?: GifJobIdentity;
       duration?: number;
       framerate?: number;
       /** Checked logical index copied from the exact selected Blob. */
@@ -47,6 +49,7 @@ export type WorkerRequest =
 
 export type WorkerResponse =
   | { type: 'ready'; requestId: '' }
+  | { type: 'persisted'; requestId: string; bytes: number }
   | {
       type: 'progress';
       requestId: string;

@@ -11,6 +11,7 @@ import {
   handleReset,
   handleRetry,
 } from '@hooks/conversion-handlers/use-perform-conversion';
+import type { ConvertTabGif } from '@hooks/use-tab-gif-result';
 import type { ProgressPhase } from '@t/conversion-types';
 import type { TFunction } from '@t/i18n-types';
 import type { Setter } from 'solid-js';
@@ -22,6 +23,7 @@ interface ConversionHandlersOptions {
   setMemoryWarning: Setter<boolean>;
   setMemoryUsageText: Setter<string | null>;
   setConversionPhase?: Setter<ProgressPhase>;
+  getTabGifConverter?: () => ConvertTabGif | undefined;
   t: TFunction;
 }
 
@@ -48,11 +50,11 @@ export function useConversionHandlers(options: ConversionHandlersOptions): {
 
   return {
     handleFileSelected: (file: File) => handleFileSelected(file, runtime, options.t),
-    handleConvert: () => handleConvert(runtime, options.t),
+    handleConvert: () => handleConvert(runtime, options.t, options.getTabGifConverter?.()),
     handleReset: () => handleReset(runtime),
     handleCancelConversion: () => handleCancelConversion(runtime),
     handleCancelAnalysis: () => handleCancelAnalysis(runtime),
-    handleRetry: () => handleRetry(runtime, options.t),
+    handleRetry: () => handleRetry(runtime, options.t, options.getTabGifConverter?.()),
     handleDismissError,
   };
 }
