@@ -16,7 +16,7 @@ import type { ConversionProfileReport } from '@services/conversion-profiler';
 import { demuxVideo } from '@services/demuxer-service';
 import { type EncoderFrameCounts, resolveCadencePolicy } from '@services/encoder-common';
 import { clearCanvasCache, resolveConversionDimensions } from '@services/frame-utils';
-import { encodeGif } from '@services/gif-encoder-service';
+import { encodeGif, type GifChunkSink } from '@services/gif-encoder-service';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import {
   discardOwnedVp8Module,
@@ -100,7 +100,19 @@ function clampMaxMemoryMB(value: number): number {
  * Runs the full conversion pipeline in a worker.
  * This mirrors the main-thread conversion-pipeline.ts but adapted for worker context.
  */
-export async function runWorkerPipeline(
+export function runWorkerPipeline(
+  input: ArrayBuffer | Blob,
+  options: SerializedConversionOptions,
+  postMessage: (msg: WorkerResponse, transferables?: Transferable[]) => void,
+  requestId: string,
+  signal: AbortSignal | undefined,
+  config: SerializedDecoderConfig | undefined,
+  duration: number | undefined,
+  framerate: number | undefined,
+  indexSnapshot: OwnedInputIndexSnapshot | undefined,
+  gifSink: GifChunkSink
+): Promise<{ persistedBytes: number; profile?: ConversionProfileReport }>;
+export function runWorkerPipeline(
   input: ArrayBuffer | Blob,
   options: SerializedConversionOptions,
   postMessage: (msg: WorkerResponse, transferables?: Transferable[]) => void,
@@ -110,7 +122,24 @@ export async function runWorkerPipeline(
   duration?: number,
   framerate?: number,
   indexSnapshot?: OwnedInputIndexSnapshot
-): Promise<{ outputBuffer: ArrayBuffer | Blob; profile?: ConversionProfileReport }> {
+): Promise<{ outputBuffer: ArrayBuffer | Blob; profile?: ConversionProfileReport }>;
+export async function runWorkerPipeline(
+  input: ArrayBuffer | Blob,
+  options: SerializedConversionOptions,
+  postMessage: (msg: WorkerResponse, transferables?: Transferable[]) => void,
+  requestId: string,
+  signal?: AbortSignal,
+  config?: SerializedDecoderConfig,
+  duration?: number,
+  framerate?: number,
+  indexSnapshot?: OwnedInputIndexSnapshot,
+  gifSink?: GifChunkSink
+): Promise<
+  ({ outputBuffer: ArrayBuffer | Blob } | { persistedBytes: number }) & {
+    profile?: ConversionProfileReport;
+  }
+> {
+  if (gifSink && options.format !== 'gif') throw new Error('Persistent output requires GIF');
   const pipelineStart = performance.now();
   const previousLoad = waitForOwnedVp8Load(signal);
   if (previousLoad) await previousLoad;
@@ -154,7 +183,7 @@ export async function runWorkerPipeline(
     `▶ Worker pipeline started: ${options.format} ${options.quality} ${options.scale}x`
   );
 
-  let output: ArrayBuffer | Blob | undefined;
+  let output: ArrayBuffer | Blob | number | undefined;
 
   // ── Memory sampling and guard (H3 fix) ──
   // Workers do not expose performance.memory. Include the transferred input,
@@ -403,13 +432,13 @@ export async function runWorkerPipeline(
           profileOperation,
           profileCopyPath,
           maxFrames: request.maxFrames,
-          maxOutputBytes: request.maxOutputBytes,
+          maxOutputBytes: gifSink ? options.maxOutputBytes : request.maxOutputBytes,
           assertAdditionalMemoryBytes: assertMemoryBudget,
           onFrameDecoded: decodeProgressCb,
           onFrameEncoded: encodedProgressCb,
         },
         signal,
-        'blob'
+        gifSink ?? 'blob'
       );
       output = gifResult;
     } else {
@@ -471,7 +500,12 @@ export async function runWorkerPipeline(
       }
     }
 
-    const outputBytes = output instanceof Blob ? output.size : (output?.byteLength ?? 0);
+    const outputBytes =
+      typeof output === 'number'
+        ? output
+        : output instanceof Blob
+          ? output.size
+          : (output?.byteLength ?? 0);
     transcodeSpan?.end({ ...observedCounts, outputBytes });
 
     // ── Finalization bookkeeping (UI progress remains "assembling") ──
@@ -483,12 +517,15 @@ export async function runWorkerPipeline(
       throw new Error('Worker pipeline completed without producing output');
     }
 
-    postProgress('assembling', true, outputBytes);
+    postProgress('assembling', true, typeof output === 'number' ? 0 : outputBytes);
 
     finalizationSpan?.end();
     const profile = profiler?.finish();
 
-    return { outputBuffer: output, ...(profile ? { profile } : {}) };
+    return {
+      ...(typeof output === 'number' ? { persistedBytes: output } : { outputBuffer: output }),
+      ...(profile ? { profile } : {}),
+    };
   } finally {
     demuxSession?.dispose?.();
     // Ensure buffer pool is cleared on any error path (matching main thread)
