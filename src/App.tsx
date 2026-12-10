@@ -40,6 +40,7 @@ import {
   setConversionResults,
   setEnvironmentSupported,
   videoMetadata,
+  setVideoPreviewUrl,
   videoPreviewUrl,
 } from '@stores/conversion-store';
 import type { AppState } from '@t/app-types';
@@ -183,9 +184,7 @@ const App: Component = () => {
   onCleanup(() => {
     disposed = true;
     clearAssetFailure();
-    // Revoke video preview blob URL to prevent memory leak on unmount
-    const url = videoPreviewUrl();
-    if (url) URL.revokeObjectURL(url);
+    setVideoPreviewUrl(null);
     // Persist the final change even when the app unmounts inside the debounce window.
     debouncedSaveSettings.flush();
     dismissConfirmation();

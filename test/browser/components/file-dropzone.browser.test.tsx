@@ -2,7 +2,8 @@
 // Copyright (c) 2026 PiesP
 
 import FileDropzone from '@components/FileDropzone';
-import { createSignal } from 'solid-js';
+import { setVideoPreviewUrl, videoPreviewUrl } from '@stores/conversion-store';
+import { batch, createSignal } from 'solid-js';
 import { render } from 'solid-js/web';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -72,6 +73,55 @@ describe('FileDropzone', () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     document.body.innerHTML = '';
+  });
+
+  it('unloads interactive and busy videos before revoking the replaced input preview', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const oldUrl = 'blob:previous-input';
+    const newUrl = 'blob:replacement-input';
+    const [busy, setBusy] = createSignal(false);
+    const unloaded: HTMLMediaElement[] = [];
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(function (
+      this: HTMLMediaElement
+    ) {
+      if (!this.hasAttribute('src')) unloaded.push(this);
+    });
+    const revocation = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    setVideoPreviewUrl(oldUrl);
+    const dispose = render(
+      () => <FileDropzone onFileSelected={() => {}} previewUrl={videoPreviewUrl()} busy={busy()} />,
+      container
+    );
+    try {
+      const interactive = container.querySelector<HTMLVideoElement>('video')!;
+      expect(interactive.getAttribute('src')).toBe(oldUrl);
+
+      setBusy(true);
+      const compact = container.querySelector<HTMLVideoElement>('video')!;
+      expect(compact).not.toBe(interactive);
+      expect(compact.getAttribute('src')).toBe(oldUrl);
+      expect(interactive.getAttribute('src')).toBeNull();
+      expect(unloaded).toContain(interactive);
+      expect(revocation).not.toHaveBeenCalled();
+
+      revocation.mockImplementation((url) => {
+        if (url !== oldUrl) return;
+        expect(compact.getAttribute('src')).toBeNull();
+        expect(unloaded).toContain(compact);
+      });
+      batch(() => {
+        setVideoPreviewUrl(newUrl);
+        setBusy(false);
+      });
+      await Promise.resolve();
+      expect(revocation).toHaveBeenCalledExactlyOnceWith(oldUrl);
+      expect(container.querySelector('video')?.getAttribute('src')).toBe(newUrl);
+    } finally {
+      dispose();
+      setVideoPreviewUrl(null);
+      await Promise.resolve();
+    }
   });
 
   it('replaces the pending timeout when another file is selected', () => {

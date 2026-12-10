@@ -16,7 +16,6 @@ import {
   setVideoMetadata,
   setVideoPreviewUrl,
   transitionToState,
-  videoPreviewUrl,
 } from '@stores/conversion-store';
 import type { TFunction } from '@t/i18n-types';
 import { classifyConversionError } from '@utils/classify-conversion-error';
@@ -74,8 +73,6 @@ export async function handleFileSelected(
   // Keeping the old input here would make Retry process a different file than
   // the one named in the current validation error.
   setInputFile(null);
-  const previousPreviewUrl = videoPreviewUrl();
-  if (previousPreviewUrl) URL.revokeObjectURL(previousPreviewUrl);
   setVideoPreviewUrl(null);
 
   let validation: Awaited<ReturnType<typeof validateVideoFile>>;
@@ -178,8 +175,6 @@ export async function handleFileSelected(
     runtime.finishAnalysisRun(run);
     if (run.signal.aborted) clearOwnedInputSelection(selectionGeneration);
     if (run.signal.aborted && run.isLatest() && appState() === 'cancelling') {
-      const url = videoPreviewUrl();
-      if (url) URL.revokeObjectURL(url);
       batch(() => {
         setInputFile(null);
         setVideoPreviewUrl(null);

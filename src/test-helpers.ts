@@ -50,7 +50,6 @@ import {
   setVideoMetadata,
   setVideoPreviewUrl,
   videoMetadata,
-  videoPreviewUrl,
 } from '@stores/conversion-store';
 import type { AppState as AppStateType } from '@t/app-types';
 import type { ConversionFormat, VideoMetadata } from '@t/conversion-types';
@@ -213,9 +212,6 @@ const autoConfirm = (): void => {
 };
 
 const injectFile = async (file: File, metadata?: VideoMetadata): Promise<void> => {
-  const prevUrl = videoPreviewUrl();
-  if (prevUrl) URL.revokeObjectURL(prevUrl);
-
   setInputFile(file);
   const previewUrl = URL.createObjectURL(file);
   setVideoPreviewUrl(previewUrl);
@@ -231,9 +227,6 @@ const injectFile = async (file: File, metadata?: VideoMetadata): Promise<void> =
 };
 
 const resetApp = (): void => {
-  const prevUrl = videoPreviewUrl();
-  if (prevUrl) URL.revokeObjectURL(prevUrl);
-
   setAppState('idle');
   setInputFile(null);
   setVideoMetadata(null);
