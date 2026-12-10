@@ -16,14 +16,26 @@ export async function installAppWorkerObserver(page: Page) {
   await page.addInitScript(() => {
     const NativeWorker = Worker;
     const observations: AppWorkerObservation[] = [];
+    const scriptUrls = new Map<string, string | URL>();
     Reflect.set(globalThis, '__wmcAppWorkerObservations', observations);
+    Reflect.set(globalThis, '__wmcCreateAppWorkerProbe', (href: string) => {
+      const scriptURL = scriptUrls.get(href);
+      if (scriptURL === undefined || new URL(String(scriptURL), location.href).href !== href) {
+        throw new Error('No matching app Worker script URL');
+      }
+      return new NativeWorker(scriptURL, { type: 'module' });
+    });
     globalThis.Worker = class ObservedWorker extends NativeWorker {
       private readonly record: AppWorkerObservation | undefined;
 
       constructor(scriptURL: string | URL, options?: WorkerOptions) {
         super(scriptURL, options);
         const url = new URL(String(scriptURL), location.href);
-        if (!/^\/assets\/worker-[\w-]+\.js$/.test(url.pathname)) return;
+        if (url.origin !== location.origin || !/^\/assets\/worker-[\w-]+\.js$/.test(url.pathname)) {
+          return;
+        }
+        // Keep the original TrustedScriptURL in the page, apart from the serialized evidence.
+        scriptUrls.set(url.href, scriptURL);
         this.record = { url: url.href, starts: [], completes: [], errors: [] };
         observations.push(this.record);
         this.addEventListener('message', ({ data }) => {
@@ -203,7 +215,11 @@ export async function readMainThreadWebpObservation(page: Page) {
 /** Exercise the built conversion module captured from a successful app conversion. */
 export async function exerciseInvalidWorkerOptions(page: Page, workerUrl: string) {
   const result = await page.evaluate(async (url) => {
-    const worker = new Worker(url, { type: 'module' });
+    const createProbe = Reflect.get(globalThis, '__wmcCreateAppWorkerProbe') as
+      | ((href: string) => Worker)
+      | undefined;
+    if (typeof createProbe !== 'function') throw new Error('App Worker observer is unavailable');
+    const worker = createProbe(url);
     const receive = (requestId: string): Promise<Record<string, unknown>> =>
       new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
