@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vite-plus/test';
 const root = resolve(import.meta.dirname, '../../..');
 const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
 const provider =
-  'uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc';
+  'uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e';
 
 function job(workflow: string, name: string): string {
   const marker = `  ${name}:\n`;
