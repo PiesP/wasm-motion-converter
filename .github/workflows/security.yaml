@@ -50,7 +50,7 @@ jobs:
       - name: 📥 Checkout reviewed pin source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 12137191a4b397816568f15b6b9635ef50a3b0ae
+          ref: 5c84fba89cc6de9653dbf97674e4b19accc0f3f8
           persist-credentials: false
           submodules: false
 
@@ -175,7 +175,7 @@ jobs:
       - name: 📥 Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 12137191a4b397816568f15b6b9635ef50a3b0ae
+          ref: 5c84fba89cc6de9653dbf97674e4b19accc0f3f8
           persist-credentials: false
           submodules: false
 
