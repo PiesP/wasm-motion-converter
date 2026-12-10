@@ -46,14 +46,15 @@ export function mountCompactProgressHarness(locale: Locale): () => void {
 
 export function mountResultPreviewHarness(
   format: 'gif' | 'webp' = 'gif',
-  locale: Locale = 'en'
+  locale: Locale = 'en',
+  originalName = 'sample.mp4'
 ): () => void {
   const host = replaceAppWithHarness('result-preview-harness');
   return render(
     () => (
       <LocaleProvider initialLocale={locale}>
         <ResultPreview
-          originalName="sample.mp4"
+          originalName={originalName}
           originalSize={1_000}
           outputBlob={new Blob(['result'], { type: `image/${format}` })}
           outputWidth={320}

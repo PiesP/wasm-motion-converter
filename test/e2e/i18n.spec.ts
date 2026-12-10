@@ -33,6 +33,8 @@ const KO = {
   scaleTitle: '출력 크기',
 } as const;
 
+const AR_SUBTITLE = 'تحويل الفيديوهات إلى صور GIF أو WebP متحركة';
+
 // ── Helpers ────────────────────────────────────────────────────────
 
 /** Set locale in localStorage and reload the page. */
@@ -178,22 +180,41 @@ test.describe('i18n: Language selector interaction', () => {
     await expect(page.locator('[data-testid="language-selector"]')).toBeVisible();
   });
 
-  test('selecting Korean via language selector changes locale', async ({ page }) => {
+  test('switches language in place and restores the selected language after reload', async ({
+    page,
+  }) => {
     await page.goto('/');
     await waitForAppReady(page);
 
-    // Use setLocaleAndReload which reliably triggers the same code path
-    // as the language selector (setLocale → localStorage → reload)
-    await setLocaleAndReload(page, 'ko');
-    await waitForAppReady(page);
+    const root = page.locator('html');
+    const selector = page.getByRole('combobox', { name: 'Select language', exact: true });
+    const webp = page.getByRole('radio', { name: 'WebP', exact: true });
+    await webp.check();
+    let documentNavigations = 0;
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame()) documentNavigations += 1;
+    });
 
-    // Verify the language selector now shows Korean selected
-    const selector = page.locator('[data-testid="language-selector"]');
-    const value = await selector.inputValue();
-    expect(value).toBe('ko');
+    await selector.selectOption('ko');
+    await expect(page.getByText(KO.subtitle, { exact: true })).toBeVisible();
+    await expect(root).toHaveAttribute('lang', 'ko');
+    await expect(root).toHaveAttribute('dir', 'ltr');
+    await expect(webp).toBeChecked();
+    await expect(webp).toHaveValue('webp');
 
-    // Verify Korean text is visible
-    await expect(page.getByText(KO.subtitle)).toBeVisible();
+    await page.getByRole('combobox', { name: '언어 선택', exact: true }).selectOption('ar');
+    await expect(page.getByText(AR_SUBTITLE, { exact: true })).toBeVisible();
+    await expect(root).toHaveAttribute('lang', 'ar');
+    await expect(root).toHaveAttribute('dir', 'rtl');
+    await expect(webp).toBeChecked();
+    await expect(webp).toHaveValue('webp');
+    expect(documentNavigations).toBe(0);
+
+    await page.reload();
+    await expect(page.getByText(AR_SUBTITLE, { exact: true })).toBeVisible();
+    await expect(root).toHaveAttribute('lang', 'ar');
+    await expect(root).toHaveAttribute('dir', 'rtl');
+    await expect(page.getByRole('combobox', { name: 'اختر اللغة', exact: true })).toHaveValue('ar');
   });
 });
 
@@ -246,36 +267,34 @@ test.describe('i18n: All UI elements translated', () => {
 // ══════════════════════════════════════════════════════════════════
 
 test.describe('i18n: Error messages in selected language', () => {
-  test('error display uses Korean when locale is ko', async ({ page }, testInfo) => {
+  test('error display uses Korean when locale is ko', async ({ page }) => {
     await page.goto('/');
     await waitForAppReady(page);
     await setLocaleAndReload(page, 'ko');
     await waitForAppReady(page);
 
-    // Inject an invalid file to trigger an error
-    const fs = await import('node:fs');
-    const tmpFile = testInfo.outputPath('test-i18n-invalid.txt');
-    fs.writeFileSync(tmpFile, 'not a video');
-
     const fileInput = page.locator('input[type="file"]').first();
-    await fileInput.setInputFiles(tmpFile);
-    await page.waitForTimeout(2000);
+    await fileInput.setInputFiles({
+      name: 'invalid.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('not a video'),
+    });
 
-    // The error display should be visible or the convert button should be disabled
-    // (We verify the error panel uses Korean if it appears)
-    const errorDisplay = page.locator('[data-testid="error-display"]');
-    const isErrorVisible = await errorDisplay.isVisible({ timeout: 5000 }).catch(() => false);
-
-    if (isErrorVisible) {
-      // Error dismiss button uses aria-label for accessibility (SVG icon, no text)
-      const dismissBtn = page.locator('[data-testid="error-dismiss-button"]');
-      const isBtnVisible = await dismissBtn.isVisible().catch(() => false);
-      if (isBtnVisible) {
-        const ariaLabel = await dismissBtn.getAttribute('aria-label');
-        // Korean dismiss text: "오류 메시지 닫기", or English fallback
-        expect(ariaLabel).toBeTruthy();
-      }
-    }
+    const errorDisplay = page.getByTestId('error-display');
+    await expect(errorDisplay).toBeVisible();
+    await expect(
+      errorDisplay.getByRole('heading', { name: '변환 실패', exact: true })
+    ).toBeVisible();
+    await errorDisplay.getByText('기술 세부 정보', { exact: true }).click();
+    await expect(
+      errorDisplay.getByText(
+        '지원되지 않는 형식입니다. 일반적인 비디오 형식(MP4, MOV, WebM, MKV, AVI) 또는 비디오 확장자를 가진 파일을 선택하세요.',
+        { exact: true }
+      )
+    ).toBeVisible();
+    const dismiss = errorDisplay.getByRole('button', { name: '오류 메시지 닫기', exact: true });
+    await dismiss.click();
+    await expect(errorDisplay).toBeHidden();
   });
 });
 
