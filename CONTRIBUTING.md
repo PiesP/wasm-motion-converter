@@ -694,13 +694,10 @@ importing the alias map does not load the production source or service-worker li
 The browser-app preset lazily imports and creates Solid and Tailwind plugins for
 Vite execution, keeping metadata-only lint, format, check and task lookup lightweight.
 
-The Vite alias reports Vite+ `1.6.0` and bundles Vite `8.3.7`. Strict peer
-validation stays enabled. `pnpm-workspace.yaml` permits only that exact alias
-for the reviewed Vitest, mocker, Tailwind, Solid plugin and vitefu versions,
-whose declared Vite ranges include 8.3.7. Recheck callers, their original
-ranges and both versions together on updates; never widen this to `allowAny`.
-Validate a fresh dependency resolution as well as the frozen install, since
-a migration lockfile can otherwise hide peer metadata conflicts.
+The [workspace catalog](pnpm-workspace.yaml) owns the Vite alias and reviewed
+peer allowances. On upgrades, check each caller's declared range against the
+bundled Vite version. Validate fresh resolution as well as frozen install
+because a migration lockfile can hide peer metadata conflicts.
 
 The maintained scope covers browser source, Node scripts, tests and helpers,
 Vite tooling, raw Windows validation modules, root TypeScript/JSON/HTML
@@ -747,7 +744,7 @@ before committing.
   these controls. `new URL('./worker.ts', import.meta.url)` and asset URLs
   are resource contracts, outside module-import restrictions.
 - Node-executed scripts retain relative imports with explicit runtime file
-  extensions, NodeNext resolution, and type-stripping-compatible syntax. Raw
+  extensions, NodeNext resolution, and type-stripping-compatible syntax.
   The small Git-hook Bash adapters keep their documented execution exception.
   Browser aliases do not apply to these entrypoints.
 - Prefer named exports for ordinary functions and types. Preserve component

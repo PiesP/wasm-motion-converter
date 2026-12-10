@@ -31,18 +31,9 @@ require FFmpeg on `PATH` to generate their deterministic H.264 fixtures.
 
 ## Commands
 
-| Command | Purpose |
-| --- | --- |
-| `vp run test` | Run both the Node and Chromium Browser Mode unit projects once |
-| `vp test run --project unit path/to/file.test.ts` | Run a focused Node unit file |
-| `vp test run --project browser path/to/file.browser.test.tsx` | Run a focused Chromium Browser Mode file |
-| `vp run test:watch` | Watch both unit projects and rerun changed files |
-| `vp run test:cov` | Run Vitest with coverage thresholds |
-| `vp run test:e2e:ci` | Generate the CI fixture and run the CI Playwright profile |
-| `vp run test:e2e:resource` | Generate fixtures and run the opt-in Linux Chromium resource profile (requires FFmpeg) |
-| `vp run test:e2e` | Run the local Playwright profile |
-| `vp exec playwright test test/e2e/smoke.spec.ts` | Run one browser test file |
-| `vp run verify:full` | Run quality, build, coverage, and browser validation |
+The [package scripts](../package.json) and [Vite+ task graph](../vite.config.ts)
+define the local, CI and resource lanes. For a focused test, pass the file and
+its project from [Vitest configuration](../vitest.config.ts) to `vp test run`.
 
 The Playwright configuration starts a local Vite server unless
 `SKIP_WEB_SERVER` is set. Use `PLAYWRIGHT_TEST_PROFILE=ci` or `deploy` only when
@@ -121,16 +112,8 @@ For an optional local input inspection, use the [media diagnosis procedure](../C
 
 ## CI coverage
 
-Fast CI runs the quality gate, unit coverage, the repository-backed E2E profile
-(including deterministic output contracts), the production build, and
-the retained quality checks. The workflow files in `.github/workflows/` are
-authoritative when this summary changes.
-
-`quality` retains `test:ci` locally and owns that policy suite in CI when selected.
-For unit-only routing, unit runs `test:ci`, installs Chromium, then runs its
-independent `test:cov` step across both unit projects;
-uncertain classification enables every gate. The policy suite is only part of
-unit validation, and `verify` does not run full product coverage or browser E2E.
+Inspect the [CI workflow](../.github/workflows/ci.yaml) for the selected jobs and
+fixture prerequisites. Use the exact run's results when reporting scope.
 
 ## Common pitfalls
 
