@@ -58,7 +58,7 @@ jobs:
         id: routing_runtime
         if: ${{ steps.routing_checkout.outcome == 'success' }}
         continue-on-error: true
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
         with:
           install-dependencies: 'false'
 
@@ -138,7 +138,7 @@ jobs:
 
       - name: 📦 Setup project
         if: ${{ needs.changes.outputs.quality == 'true' }}
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
 
       - name: ✅ Run quality gate
         if: ${{ needs.changes.outputs.quality == 'true' }}
@@ -165,7 +165,7 @@ jobs:
 
       - name: 📦 Setup project
         if: ${{ needs.changes.outputs.unit == 'true' }}
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
 
       - name: 🦀 Prepare pinned owned WASM compiler
         if: ${{ needs.changes.outputs.unit == 'true' }}
@@ -246,7 +246,7 @@ jobs:
 
       - name: 📦 Setup project
         if: ${{ needs.changes.outputs.e2e == 'true' }}
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
 
       - name: 🦀 Prepare pinned owned WASM compiler
         if: ${{ needs.changes.outputs.e2e == 'true' }}
@@ -317,7 +317,7 @@ jobs:
 
       - name: 📦 Setup project
         if: ${{ needs.changes.outputs.build == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
 
       - name: 🦀 Prepare pinned owned WASM compiler
         if: ${{ needs.changes.outputs.build == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}

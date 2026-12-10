@@ -799,7 +799,7 @@ describe('Workflow change routing', () => {
       expect(changes).toContain("steps.routing_runtime.outcome == 'success'");
       expect(changes).toContain("install-dependencies: 'false'");
       expect(changes).toContain(
-        'uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc'
+        'uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e'
       );
       expect(changes.indexOf('id: routing_runtime')).toBeLessThan(changes.indexOf('id: classify'));
       expect(changes).toContain('if: ${{ always() }}');
