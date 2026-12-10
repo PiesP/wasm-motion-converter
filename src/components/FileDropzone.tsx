@@ -4,7 +4,15 @@
 
 import { useLocale } from '@hooks/use-locale';
 import type { Component } from 'solid-js';
-import { createEffect, createMemo, createSignal, onCleanup, Show, splitProps } from 'solid-js';
+import {
+  createEffect,
+  createMemo,
+  createRenderEffect,
+  createSignal,
+  onCleanup,
+  Show,
+  splitProps,
+} from 'solid-js';
 
 import ProgressBar from './ProgressBar';
 import TrimSelector from './TrimSelector';
@@ -107,6 +115,19 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
   const stopSelectionPreview = (): void => {
     endSelectionPreview();
     previewVideoElement?.pause();
+  };
+
+  const bindPreviewSource = (video: HTMLVideoElement): void => {
+    createRenderEffect(() => {
+      const url = local.previewUrl;
+      if (!url) return;
+      video.src = url;
+      onCleanup(() => {
+        video.removeAttribute('src');
+        // Dropping a video from the DOM can leave its media load active.
+        video.load();
+      });
+    });
   };
 
   const seekPreview = (seconds: number): void => {
@@ -379,7 +400,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
             <Show when={hasFile() && local.previewUrl}>
               <div class="relative mx-auto w-full max-w-xs overflow-hidden rounded-lg bg-black">
                 <video
-                  src={local.previewUrl!}
+                  ref={bindPreviewSource}
                   class="w-full aspect-video object-contain opacity-60"
                   muted
                   playsinline
@@ -469,9 +490,9 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
                   <video
                     ref={(element) => {
                       previewVideoElement = element;
+                      bindPreviewSource(element);
                     }}
                     id="selection-preview-video"
-                    src={local.previewUrl!}
                     class="block w-full aspect-video bg-black"
                     muted
                     playsinline

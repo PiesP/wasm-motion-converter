@@ -42,7 +42,6 @@ import {
   setVideoPreviewUrl,
   transitionToState,
   videoMetadata,
-  videoPreviewUrl,
 } from '@stores/conversion-store';
 import type {
   ConversionProgress,
@@ -666,10 +665,6 @@ export function handleReset(runtime: ConversionRuntimeController): void {
 
   setInputFile(null);
 
-  const previousPreviewUrl = videoPreviewUrl();
-  if (previousPreviewUrl) {
-    URL.revokeObjectURL(previousPreviewUrl);
-  }
   setVideoPreviewUrl(null);
 
   batch(() => {
@@ -720,13 +715,7 @@ export function handleDismissError(): void {
     setErrorMessage(null);
     setErrorContext(null);
 
-    const previousPreviewUrl = videoPreviewUrl();
-    if (previousPreviewUrl) {
-      URL.revokeObjectURL(previousPreviewUrl);
-    }
     setVideoPreviewUrl(null);
-    // Clear inputFile too — revoking the preview URL without clearing the file
-    // creates orphaned state where inputFile is set but videoPreviewUrl is null.
     setInputFile(null);
     setVideoMetadata(null);
 

@@ -27,7 +27,6 @@ const mocks = vi.hoisted(() => ({
     trimStart: 7,
     trimEnd: 12,
   },
-  previewUrl: null as string | null,
 }));
 
 vi.mock('@services/video-metadata', () => ({
@@ -53,7 +52,6 @@ vi.mock('@stores/conversion-store', () => ({
   setVideoMetadata: mocks.setVideoMetadata,
   setVideoPreviewUrl: mocks.setVideoPreviewUrl,
   transitionToState: mocks.transitionToState,
-  videoPreviewUrl: () => mocks.previewUrl,
 }));
 vi.mock('@utils/file-validation', () => ({
   validateVideoFile: mocks.validateVideoFile,
@@ -104,7 +102,6 @@ async function freshHandleFileSelected(): Promise<typeof handleFileSelected> {
 describe('handleFileSelected conversion settings', () => {
   beforeEach(() => {
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test-preview');
-    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
     mocks.checkVideoDecoderSupport.mockReset().mockResolvedValue(true);
     mocks.focusPrimaryErrorAction.mockReset();
     mocks.focusElementUnlessUserIsEditing.mockReset();
@@ -116,7 +113,6 @@ describe('handleFileSelected conversion settings', () => {
     mocks.setVideoMetadata.mockReset();
     mocks.setConversionSettings.mockReset();
     mocks.transitionToState.mockReset();
-    mocks.previewUrl = null;
     mocks.validateVideoFile.mockReset().mockResolvedValue({ valid: true });
     mocks.extractVideoMetadata.mockReset().mockResolvedValue({
       config: { codec: 'vp09.00.10.08', codedWidth: 16, codedHeight: 16 },
@@ -306,7 +302,6 @@ describe('handleFileSelected conversion settings', () => {
   });
 
   it('clears the previous selection before reporting a new file validation error', async () => {
-    mocks.previewUrl = 'blob:previous-preview';
     mocks.validateVideoFile.mockResolvedValueOnce({
       valid: false,
       error: new Error('invalid file'),
@@ -325,7 +320,6 @@ describe('handleFileSelected conversion settings', () => {
 
     expect(mocks.setInputFile).toHaveBeenCalledWith(null);
     expect(mocks.setVideoPreviewUrl).toHaveBeenCalledWith(null);
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:previous-preview');
     expect(mocks.extractVideoMetadata).not.toHaveBeenCalled();
     expect(mocks.transitionToState).toHaveBeenLastCalledWith('error');
   });
