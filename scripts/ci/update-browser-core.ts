@@ -2,6 +2,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
+import { setTimeout as wait } from 'node:timers/promises';
 
 const shaPattern = /^[0-9a-f]{40}$/;
 const branch = 'automation/update-browser-core';
@@ -12,8 +13,8 @@ function required(name: string): string {
   return value;
 }
 
-function run(file: string, args: string[]): string {
-  return execFileSync(file, args, { encoding: 'utf8' }).trim();
+function run(file: string, args: string[], timeout?: number): string {
+  return execFileSync(file, args, { encoding: 'utf8', timeout }).trim();
 }
 
 function succeeds(file: string, args: string[]): boolean {
@@ -166,7 +167,82 @@ function closeStale(pr: string, dryRun: boolean, comment: string): void {
   else run('gh', ['pr', 'close', pr, '--comment', comment]);
 }
 
-function publish(): void {
+async function verifyPublication(
+  repository: string,
+  prNumber: string,
+  expectedHead: string,
+  expectedBase: string,
+  previousHead: string
+): Promise<void> {
+  const baseRef = 'refs/heads/master';
+  const headRef = `refs/heads/${branch}`;
+  const readTimeoutMs = 10_000;
+
+  for (const retryDelay of [250, 500, 1_000, undefined]) {
+    const view = JSON.parse(
+      run(
+        'gh',
+        [
+          'pr',
+          'view',
+          prNumber,
+          '--repo',
+          repository,
+          '--json',
+          'headRefOid,headRefName,headRepository,isCrossRepository,baseRefName,baseRefOid,state',
+        ],
+        readTimeoutMs
+      )
+    ) as {
+      headRefOid?: unknown;
+      headRefName?: unknown;
+      headRepository?: { nameWithOwner?: unknown };
+      isCrossRepository?: unknown;
+      baseRefName?: unknown;
+      baseRefOid?: unknown;
+      state?: unknown;
+    };
+    if (
+      view.state !== 'OPEN' ||
+      view.isCrossRepository !== false ||
+      view.headRepository?.nameWithOwner !== repository ||
+      view.headRefName !== branch ||
+      view.baseRefName !== 'master' ||
+      view.baseRefOid !== expectedBase
+    ) {
+      throw new Error(`PR identity or base changed before handoff for #${prNumber}`);
+    }
+    const head = view.headRefOid;
+    if (head !== expectedHead && (!previousHead || head !== previousHead)) {
+      throw new Error(
+        `PR head changed before handoff: expected ${expectedHead}, found ${String(head)}`
+      );
+    }
+    const refs = run(
+      'git',
+      ['ls-remote', '--heads', 'origin', baseRef, headRef],
+      readTimeoutMs
+    ).split('\n');
+    if (
+      refs.length !== 2 ||
+      !refs.includes(`${expectedBase}\t${baseRef}`) ||
+      !refs.includes(`${expectedHead}\t${headRef}`)
+    ) {
+      throw new Error(`Remote refs changed before handoff for #${prNumber}`);
+    }
+    if (head === expectedHead) return;
+    if (retryDelay === undefined) {
+      throw new Error(
+        `PR head did not converge before handoff: expected ${expectedHead}, still found ${previousHead}`
+      );
+    }
+    // Git confirms the published tip while the PR still reports the replaced one.
+    // Retry these reads only. The push and PR edit have already run once.
+    await wait(retryDelay);
+  }
+}
+
+async function publish(): Promise<void> {
   const coreSha = sha(required('CORE_SHA'), 'target core');
   const currentCoreSha = sha(required('CURRENT_CORE_SHA'), 'current gitlink');
   const classifiedBase = process.env.CLASSIFIED_BASE_SHA;
@@ -236,6 +312,7 @@ function publish(): void {
     .filter(Boolean);
   if (changed.length !== 1 || changed[0] !== 'packages/core')
     throw new Error(`Refusing to publish non-gitlink changes: ${changed.join(', ')}`);
+  const expectedBase = sha(run('git', ['rev-parse', 'origin/master']), 'generated base');
   // Credentials are resolved only for this push; checkout retains no token.
   run('git', [
     '-c',
@@ -272,13 +349,13 @@ function publish(): void {
     if (!/^[1-9][0-9]*$/.test(prNumber)) throw new Error(`Invalid created PR URL: ${url}`);
     console.log(`Created browser-core update PR #${prNumber}.`);
   }
-  const view = JSON.parse(
-    run('gh', ['pr', 'view', prNumber, '--repo', repository, '--json', 'headRefOid'])
-  ) as { headRefOid?: unknown };
-  if (view.headRefOid !== expectedHead)
-    throw new Error(
-      `PR head changed before handoff: expected ${expectedHead}, found ${String(view.headRefOid)}`
-    );
+  await verifyPublication(
+    repository,
+    prNumber,
+    expectedHead,
+    expectedBase,
+    openPr ? remoteBranchSha : ''
+  );
   if (process.env.PREFLIGHT === 'true') {
     for (const workflow of ['🏗️ CI', '🔒 Security Scanning']) {
       if (!succeeds('gh', ['workflow', 'run', workflow, '--repo', repository, '--ref', branch]))
@@ -290,13 +367,13 @@ function publish(): void {
   );
 }
 
-function main(): void {
+async function main(): Promise<void> {
   switch (process.argv[2]) {
     case 'prepare':
       prepare();
       break;
     case 'publish':
-      publish();
+      await publish();
       break;
     default:
       throw new Error('Expected prepare or publish');
@@ -305,7 +382,7 @@ function main(): void {
 
 if (import.meta.main) {
   try {
-    main();
+    await main();
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     const failure = error as { status?: number; signal?: string };
