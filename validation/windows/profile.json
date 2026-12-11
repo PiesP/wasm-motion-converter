@@ -509,6 +509,7 @@
         "required_inputs": [
           "dist",
           "test/fixtures/owned-demux",
+          "test/helpers/owned-demux-fixture-clock.ts",
           "validation/windows/inputs/owned-demux-product.json"
         ],
         "generated_assets": ["dist"],
@@ -573,8 +574,8 @@
     "scripts/test/regular-file.ts",
     "scripts/test/retired-webp-assets.ts",
     "scripts/test/retired-webp-worker.ts",
-    "node_modules/.pnpm/@babel+parser@7.29.14/node_modules/@babel/parser/package.json",
-    "node_modules/.pnpm/@babel+parser@7.29.14/node_modules/@babel/parser/lib/index.js",
+    "node_modules/.pnpm/@babel+parser@7.29.15/node_modules/@babel/parser/package.json",
+    "node_modules/.pnpm/@babel+parser@7.29.15/node_modules/@babel/parser/lib/index.js",
     "public/test-video-contract-short-tail.mp4",
     "public/test-video-contract-integer-vfr.mp4",
     "public/test-video-contract-pressure-21fps.mp4",
@@ -602,6 +603,7 @@
     "validation/windows/vp8-timing-probe.ts",
     "validation/windows/helpers/vp8-windows-environment.ts",
     "validation/windows/helpers/owned-demux-product.ts",
+    "test/helpers/owned-demux-fixture-clock.ts",
     "validation/windows/helpers/owned-demux-measurement.ts",
     "test/fixtures/owned-demux"
   ]

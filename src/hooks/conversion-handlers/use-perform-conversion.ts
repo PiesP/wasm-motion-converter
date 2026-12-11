@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 PiesP
 
+import type { ConvertTabGif } from '@hooks/use-tab-gif-result';
 import { getErrorMessage, isCancellationError } from '@piesp/browser-core/error';
 import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
 import { buildConversionRequest } from '@services/conversion-worker/build-conversion-request';
@@ -16,6 +17,8 @@ import type {
 } from '@services/conversion-worker/types';
 import { validateOutput } from '@services/error-recovery';
 import { planHalfScaleGifSource, resolveConversionDimensions } from '@services/frame-utils';
+import { StoredGifResultLostError } from '@services/gif-document-result';
+import { GifStorageQuotaError } from '@services/gif-storage-quota-error';
 import { clearOwnedInputSelection } from '@services/owned-input-index-cache';
 import {
   ownedVp8FailureKind,
@@ -39,7 +42,6 @@ import {
   setVideoPreviewUrl,
   transitionToState,
   videoMetadata,
-  videoPreviewUrl,
 } from '@stores/conversion-store';
 import type {
   ConversionProgress,
@@ -97,8 +99,10 @@ function findKnownConversionFailure(error: unknown): KnownConversionFailure | un
   let current = error;
   for (let depth = 0; depth < 16 && current instanceof Error && !seen.has(current); depth++) {
     seen.add(current);
+    if (current instanceof StoredGifResultLostError) return { code: 'STORED_RESULT_LOST' };
     if (
       current instanceof ConversionMemoryLimitError ||
+      current instanceof GifStorageQuotaError ||
       current instanceof WorkerMemoryLimitError ||
       current instanceof WorkerTimeoutError
     ) {
@@ -132,7 +136,8 @@ function finishConversionRun(runtime: ConversionRuntimeController, intent: Conve
 
 export async function handleConvert(
   runtime: ConversionRuntimeController,
-  t: TFunction
+  t: TFunction,
+  convertTabGif?: ConvertTabGif
 ): Promise<void> {
   const file = inputFile();
   if (!file) {
@@ -199,7 +204,8 @@ export async function handleConvert(
               runtime,
               t,
               intent,
-              durationValidation.duration
+              durationValidation.duration,
+              convertTabGif
             )
               .catch((error) => {
                 logger.error('conversion', 'Post-confirmation conversion failed', {
@@ -240,14 +246,15 @@ export async function handleConvert(
       runtime,
       t,
       intent,
-      durationValidation.duration
+      durationValidation.duration,
+      convertTabGif
     );
   } catch (validationError) {
     if (!intent.isActive() || isCancellationError(validationError)) return;
     logger.warn('conversion', 'Duration validation failed, proceeding anyway', {
       error: getErrorMessage(validationError),
     });
-    await performConversion(file, settings, metadata, runtime, t, intent);
+    await performConversion(file, settings, metadata, runtime, t, intent, undefined, convertTabGif);
   } finally {
     finishConversionRun(runtime, intent);
   }
@@ -260,7 +267,8 @@ async function performConversion(
   runtime: ConversionRuntimeController,
   t: TFunction,
   intent: ConversionIntent,
-  videoDurationMs?: number
+  videoDurationMs?: number,
+  convertTabGif?: ConvertTabGif
 ): Promise<void> {
   const { isActive, runId, signal } = intent;
 
@@ -318,6 +326,27 @@ async function performConversion(
       width: Math.max(1, Math.floor(sourceDimensions.width * serializedOptions.scale)),
       height: Math.max(1, Math.floor(sourceDimensions.height * serializedOptions.scale)),
     };
+
+    if (convertTabGif && serializedOptions.format === 'gif') {
+      if (!serializedConfig) throw new Error('Video decoder configuration unavailable');
+      await convertTabGif(
+        file,
+        serializedConfig,
+        serializedOptions,
+        progressCallback,
+        signal,
+        metadata?.duration,
+        metadata?.framerate
+      );
+      if (isActive()) {
+        batch(() => {
+          runtime.resetRuntimeState();
+          setConversionStatusMessage('');
+          transitionToState('done');
+        });
+      }
+      return;
+    }
 
     const output = await executePipeline(
       serializedConfig,
@@ -643,10 +672,6 @@ export function handleReset(runtime: ConversionRuntimeController): void {
 
   setInputFile(null);
 
-  const previousPreviewUrl = videoPreviewUrl();
-  if (previousPreviewUrl) {
-    URL.revokeObjectURL(previousPreviewUrl);
-  }
   setVideoPreviewUrl(null);
 
   batch(() => {
@@ -658,7 +683,11 @@ export function handleReset(runtime: ConversionRuntimeController): void {
   });
 }
 
-export function handleRetry(runtime: ConversionRuntimeController, t: TFunction): void {
+export function handleRetry(
+  runtime: ConversionRuntimeController,
+  t: TFunction,
+  convertTabGif?: ConvertTabGif
+): void {
   const file = inputFile();
   if (file && appState() === 'error') {
     // Clear previous results immediately to avoid flash of stale content
@@ -672,7 +701,7 @@ export function handleRetry(runtime: ConversionRuntimeController, t: TFunction):
       const settings = conversionSettings();
       const intent = runtime.beginConversionIntent();
       if (!intent) return;
-      void performConversion(file, settings, metadata, runtime, t, intent)
+      void performConversion(file, settings, metadata, runtime, t, intent, undefined, convertTabGif)
         .catch((error) =>
           logger.error('conversion', 'Retry conversion failed', { error: getErrorMessage(error) })
         )
@@ -693,13 +722,7 @@ export function handleDismissError(): void {
     setErrorMessage(null);
     setErrorContext(null);
 
-    const previousPreviewUrl = videoPreviewUrl();
-    if (previousPreviewUrl) {
-      URL.revokeObjectURL(previousPreviewUrl);
-    }
     setVideoPreviewUrl(null);
-    // Clear inputFile too — revoking the preview URL without clearing the file
-    // creates orphaned state where inputFile is set but videoPreviewUrl is null.
     setInputFile(null);
     setVideoMetadata(null);
 

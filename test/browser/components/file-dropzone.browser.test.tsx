@@ -2,7 +2,8 @@
 // Copyright (c) 2026 PiesP
 
 import FileDropzone from '@components/FileDropzone';
-import { createSignal } from 'solid-js';
+import { setVideoPreviewUrl, videoPreviewUrl } from '@stores/conversion-store';
+import { batch, createSignal } from 'solid-js';
 import { render } from 'solid-js/web';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -74,6 +75,55 @@ describe('FileDropzone', () => {
     document.body.innerHTML = '';
   });
 
+  it('unloads interactive and busy videos before revoking the replaced input preview', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const oldUrl = 'blob:previous-input';
+    const newUrl = 'blob:replacement-input';
+    const [busy, setBusy] = createSignal(false);
+    const unloaded: HTMLMediaElement[] = [];
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(function (
+      this: HTMLMediaElement
+    ) {
+      if (!this.hasAttribute('src')) unloaded.push(this);
+    });
+    const revocation = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    setVideoPreviewUrl(oldUrl);
+    const dispose = render(
+      () => <FileDropzone onFileSelected={() => {}} previewUrl={videoPreviewUrl()} busy={busy()} />,
+      container
+    );
+    try {
+      const interactive = container.querySelector<HTMLVideoElement>('video')!;
+      expect(interactive.getAttribute('src')).toBe(oldUrl);
+
+      setBusy(true);
+      const compact = container.querySelector<HTMLVideoElement>('video')!;
+      expect(compact).not.toBe(interactive);
+      expect(compact.getAttribute('src')).toBe(oldUrl);
+      expect(interactive.getAttribute('src')).toBeNull();
+      expect(unloaded).toContain(interactive);
+      expect(revocation).not.toHaveBeenCalled();
+
+      revocation.mockImplementation((url) => {
+        if (url !== oldUrl) return;
+        expect(compact.getAttribute('src')).toBeNull();
+        expect(unloaded).toContain(compact);
+      });
+      batch(() => {
+        setVideoPreviewUrl(newUrl);
+        setBusy(false);
+      });
+      await Promise.resolve();
+      expect(revocation).toHaveBeenCalledExactlyOnceWith(oldUrl);
+      expect(container.querySelector('video')?.getAttribute('src')).toBe(newUrl);
+    } finally {
+      dispose();
+      setVideoPreviewUrl(null);
+      await Promise.resolve();
+    }
+  });
+
   it('retires only the previous selection video when a busy conversion suppresses preview', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -95,24 +145,31 @@ describe('FileDropzone', () => {
 
     const ordinary = preview();
     setBusy(true);
-    expect(ordinary?.getAttribute('src')).toBe('blob:selected');
-    expect(load).not.toHaveBeenCalled();
-    setBusy(false);
+    const compact = container.querySelector('video');
+    expect(compact).not.toBe(ordinary);
+    expect(compact?.getAttribute('src')).toBe('blob:selected');
+    expect(ordinary?.hasAttribute('src')).toBe(false);
+    expect(load.mock.instances).toEqual([ordinary]);
 
+    setBusy(false);
     const retiring = preview();
     expect(retiring).not.toBe(ordinary);
-    setSuppress(true);
-    expect(load).not.toHaveBeenCalled();
-    setBusy(true);
+    expect(load.mock.instances).toEqual([ordinary, compact]);
+    batch(() => {
+      setSuppress(true);
+      setBusy(true);
+    });
     expect(retiring?.hasAttribute('src')).toBe(false);
-    expect(load.mock.instances).toEqual([retiring]);
+    expect(load.mock.instances).toEqual([ordinary, compact, retiring]);
     expect(container.querySelector('video')).toBeNull();
 
-    setSuppress(false);
-    setBusy(false);
+    batch(() => {
+      setSuppress(false);
+      setBusy(false);
+    });
     expect(preview()).not.toBe(retiring);
     expect(preview()?.getAttribute('src')).toBe('blob:selected');
-    expect(load).toHaveBeenCalledOnce();
+    expect(load.mock.instances).toEqual([ordinary, compact, retiring]);
     dispose();
   });
 

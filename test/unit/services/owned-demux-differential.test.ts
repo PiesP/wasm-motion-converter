@@ -2,7 +2,7 @@
 // Copyright (c) 2026 PiesP
 
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { ownedDecoderConfig, ownedTimestampUs } from '@services/owned-demux-config';
@@ -73,6 +73,13 @@ async function normalizedPacket(
 }
 
 describe('actual compiled owned demux versus pinned patched development oracle', () => {
+  it('lists every frozen input exactly once in the oracle', () => {
+    const frozenFiles = readdirSync(fixtureRoot)
+      .filter((filename) => filename.endsWith('.base64'))
+      .sort();
+    expect(fixtureSet.fixtures.map(({ id }) => `${id}.base64`).sort()).toEqual(frozenFiles);
+  });
+
   for (const fixture of fixtureSet.fixtures) {
     it(`preserves full decoder configuration, packet order and verified seeks: ${fixture.id}`, async () => {
       const bytes = Buffer.from(

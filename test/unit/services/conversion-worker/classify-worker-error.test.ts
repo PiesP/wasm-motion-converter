@@ -4,6 +4,13 @@
 import { classifyWorkerError } from '@services/conversion-worker/classify-worker-error';
 
 describe('classifyWorkerError', () => {
+  it('distinguishes decoder frame dimensions from memory exhaustion', () => {
+    expect(classifyWorkerError('Decoded frame dimensions exceed the per-frame memory limit')).toBe(
+      'FRAME_DIMENSION_LIMIT'
+    );
+    expect(classifyWorkerError('Worker ran out of memory')).toBe('OUT_OF_MEMORY');
+  });
+
   it('classifies output budget failures as memory limits', () => {
     expect(classifyWorkerError('GIF output byte limit exceeded (268435456)')).toBe('OUT_OF_MEMORY');
     expect(classifyWorkerError('WebP output frame limit exceeded (9000)')).toBe('OUT_OF_MEMORY');

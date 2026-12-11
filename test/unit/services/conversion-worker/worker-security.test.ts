@@ -8,6 +8,13 @@ vi.mock('@services/conversion-worker/pipeline-worker', () => ({
   runWorkerPipeline: vi.fn(),
 }));
 
+vi.mock('@services/gif-chunk-store', () => ({
+  openGifChunkStore: async () => ({
+    attachWriter: async () => ({}),
+    close: () => {},
+  }),
+}));
+
 interface WorkerScopeStub {
   onmessage: ((event: MessageEvent) => Promise<void> | void) | null;
   postMessage: ReturnType<typeof vi.fn>;
@@ -56,6 +63,58 @@ describe('conversion worker message security', () => {
         code: 'OUT_OF_MEMORY',
         message: 'Diagnostic wording changed',
       },
+      []
+    );
+  });
+
+  it.each([
+    ['owned write', 'STORAGE_QUOTA_EXCEEDED'],
+    ['unrelated failure', 'UNKNOWN'],
+    ['active cancellation', 'CANCELLED'],
+  ] as const)('classifies a wrapped stored GIF failure for %s', async (scenario, code) => {
+    const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
+    vi.stubGlobal('self', workerScope);
+    const { runWorkerPipeline } = await import('@services/conversion-worker/pipeline-worker');
+    const { GifStorageQuotaError } = await import('@services/gif-storage-quota-error');
+    const native = new DOMException('', 'QuotaExceededError');
+    const message = 'Frame processing failed';
+    const failure = new Error(message, {
+      cause: scenario === 'unrelated failure' ? native : new GifStorageQuotaError(native),
+    });
+    const settle = Promise.withResolvers<never>();
+    vi.mocked(runWorkerPipeline).mockClear().mockReturnValueOnce(settle.promise);
+    await import('@services/conversion-worker/worker');
+    workerScope.postMessage.mockClear();
+
+    const onMessage = (data: unknown) =>
+      workerScope.onmessage?.({ source: null, data } as MessageEvent);
+    const requestId = 'stored-gif-quota';
+    const run = onMessage({
+      type: 'start',
+      requestId,
+      inputBlob: new Blob(['video']),
+      documentGif: {
+        operation: '00000000-0000-4000-8000-000000000000',
+        generation: '00000000-0000-4000-8000-000000000001',
+      },
+      config: { codec: 'vp09', codedHeight: 16, codedWidth: 16 },
+      options: {
+        format: 'gif',
+        fps: 30,
+        maxFrames: 1,
+        maxOutputBytes: 1024,
+        quality: 'medium',
+        scale: 1,
+        trimEnd: 0,
+        trimStart: 0,
+      },
+    });
+    await vi.waitFor(() => expect(runWorkerPipeline).toHaveBeenCalledOnce());
+    if (scenario === 'active cancellation') await onMessage({ type: 'abort', requestId });
+    settle.reject(failure);
+    await run;
+    expect(workerScope.postMessage).toHaveBeenCalledExactlyOnceWith(
+      { type: 'error', requestId, code, message },
       []
     );
   });

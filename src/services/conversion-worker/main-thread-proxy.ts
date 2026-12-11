@@ -23,6 +23,12 @@ import {
   setLastConversionProfileReport,
 } from '@services/conversion-profile-store';
 import { resolveConversionDimensions } from '@services/frame-utils';
+import type { GifJobIdentity } from '@services/gif-chunk-store';
+import {
+  createModuleWorker,
+  getNativeScriptURLPolicyFactory,
+  type ScriptURLPolicy,
+} from '@services/native-script-url';
 import { copyOwnedInputIndex } from '@services/owned-input-index-cache';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import type { OwnedVp8FailureKind } from '@services/owned-vp8-errors';
@@ -39,6 +45,26 @@ import type {
   SerializedDecoderConfig,
   WorkerRequest,
 } from './types';
+// eslint-disable-next-line import/default -- Vite generates the URL module's default export.
+import conversionWorkerAsset from './worker.ts?worker&url';
+
+let conversionWorkerPolicy: ScriptURLPolicy | undefined;
+
+function createConversionWorker(): Worker {
+  const url = new URL(conversionWorkerAsset, import.meta.url);
+  const factory = getNativeScriptURLPolicyFactory();
+  if (!factory) return createModuleWorker(url);
+  if (url.origin !== location.origin) throw new TypeError('Unexpected conversion worker origin');
+
+  const expected = url.href;
+  conversionWorkerPolicy ??= factory.createPolicy('dropconvert-conversion-worker', {
+    createScriptURL(input) {
+      if (input !== expected) throw new TypeError('Unexpected conversion worker URL');
+      return input;
+    },
+  });
+  return createModuleWorker(conversionWorkerPolicy.createScriptURL(expected));
+}
 
 /**
  * Error thrown when a worker operation exceeds the timeout.
@@ -95,7 +121,7 @@ export class WorkerPipelineError extends Error {
  * @param signal - Abort signal for cancellation
  * @returns Promise resolving to the output GIF Blob or owned ArrayBuffer
  */
-export async function runPipelineViaWorker(
+export function runPipelineViaWorker(
   input: ArrayBuffer | Blob,
   config: SerializedDecoderConfig,
   options: SerializedConversionOptions,
@@ -103,7 +129,27 @@ export async function runPipelineViaWorker(
   signal?: AbortSignal,
   duration?: number,
   framerate?: number
-): Promise<ArrayBuffer | Blob> {
+): Promise<ArrayBuffer | Blob>;
+export function runPipelineViaWorker(
+  input: ArrayBuffer | Blob,
+  config: SerializedDecoderConfig,
+  options: SerializedConversionOptions,
+  onProgress: ProgressCallback,
+  signal: AbortSignal | undefined,
+  duration: number | undefined,
+  framerate: number | undefined,
+  documentGif: GifJobIdentity
+): Promise<number>;
+export async function runPipelineViaWorker(
+  input: ArrayBuffer | Blob,
+  config: SerializedDecoderConfig,
+  options: SerializedConversionOptions,
+  onProgress: ProgressCallback,
+  signal?: AbortSignal,
+  duration?: number,
+  framerate?: number,
+  documentGif?: GifJobIdentity
+): Promise<ArrayBuffer | Blob | number> {
   clearLastConversionProfileReport();
   if (!isBoundedCodecDescription(config.description)) {
     throw new Error('Invalid worker codec description');
@@ -120,13 +166,13 @@ export async function runPipelineViaWorker(
   signal?.throwIfAborted();
   discardOwnedVp8Module();
 
-  return new Promise<ArrayBuffer | Blob>((resolve, reject) => {
+  return new Promise<ArrayBuffer | Blob | number>((resolve, reject) => {
     const requestId = crypto.randomUUID();
 
     // Classify synchronous Worker construction failures as unavailability.
     let worker: Worker;
     try {
-      worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+      worker = createConversionWorker();
     } catch (error) {
       reject(new WorkerUnavailableError(getErrorMessage(error), { cause: error }));
       return;
@@ -257,6 +303,15 @@ export async function runPipelineViaWorker(
           break;
         }
 
+        case 'persisted': {
+          settled = true;
+          cleanup();
+          worker.terminate();
+          if (documentGif) resolve(response.bytes);
+          else
+            reject(new WorkerPipelineError('INVALID_RESPONSE', 'Unexpected stored GIF response'));
+          break;
+        }
         case 'complete': {
           settled = true;
           cleanup();
@@ -266,7 +321,9 @@ export async function runPipelineViaWorker(
           // Terminate immediately — transfer is complete once message received.
           // Deferring with queueMicrotask can race with consumer .then() handlers.
           worker.terminate();
-          resolve(response.outputBuffer);
+          if (documentGif)
+            reject(new WorkerPipelineError('INVALID_RESPONSE', 'Missing stored GIF receipt'));
+          else resolve(response.outputBuffer);
           break;
         }
 
@@ -311,8 +368,7 @@ export async function runPipelineViaWorker(
 
         default: {
           // Exhaustive check
-          const _exhaustiveCheck: never = response;
-          void _exhaustiveCheck;
+          response satisfies never;
           break;
         }
       }
@@ -357,6 +413,7 @@ export async function runPipelineViaWorker(
       ...(duration !== undefined ? { duration } : {}),
       ...(framerate !== undefined ? { framerate } : {}),
       ...(indexSnapshot ? { indexSnapshot } : {}),
+      ...(documentGif ? { documentGif } : {}),
     };
     try {
       worker.postMessage(startMsg, [

@@ -58,7 +58,7 @@ jobs:
         id: routing_runtime
         if: ${{ steps.routing_checkout.outcome == 'success' }}
         continue-on-error: true
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
         with:
           install-dependencies: 'false'
 
@@ -138,7 +138,7 @@ jobs:
 
       - name: 📦 Setup project
         if: ${{ needs.changes.outputs.quality == 'true' }}
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
 
       - name: ✅ Run quality gate
         if: ${{ needs.changes.outputs.quality == 'true' }}
@@ -165,13 +165,13 @@ jobs:
 
       - name: 📦 Setup project
         if: ${{ needs.changes.outputs.unit == 'true' }}
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
 
       - name: 🦀 Prepare pinned owned WASM compiler
         if: ${{ needs.changes.outputs.unit == 'true' }}
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup target add wasm32-unknown-unknown --toolchain 1.100.1
 
       - name: 🔒 Rebuild and compare owned WASM
         if: ${{ needs.changes.outputs.unit == 'true' }}
@@ -180,13 +180,13 @@ jobs:
       - name: 🦀 Verify the owned VP8 encoder and compiled WASM
         if: ${{ needs.changes.outputs.unit == 'true' }}
         run: |
-          rustup component add clippy rustfmt --toolchain 1.100.0
+          rustup component add clippy rustfmt --toolchain 1.100.1
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends ffmpeg
-          cargo +1.100.0 fmt --manifest-path crates/owned-vp8/Cargo.toml --check
-          cargo +1.100.0 clippy --manifest-path crates/owned-vp8/Cargo.toml --locked --offline --all-targets --features activity-allocation -- -D warnings
-          cargo +1.100.0 test --manifest-path crates/owned-vp8/Cargo.toml --locked --offline --lib
-          cargo +1.100.0 test --manifest-path crates/owned-vp8/Cargo.toml --locked --offline --features activity-allocation -- --include-ignored
+          cargo +1.100.1 fmt --manifest-path crates/owned-vp8/Cargo.toml --check
+          cargo +1.100.1 clippy --manifest-path crates/owned-vp8/Cargo.toml --locked --offline --all-targets --features activity-allocation -- -D warnings
+          cargo +1.100.1 test --manifest-path crates/owned-vp8/Cargo.toml --locked --offline --lib
+          cargo +1.100.1 test --manifest-path crates/owned-vp8/Cargo.toml --locked --offline --features activity-allocation -- --include-ignored
           node --experimental-strip-types scripts/build/build-owned-vp8-wasm.ts --check
           node --experimental-strip-types scripts/test/owned-vp8-compiled.ts
 
@@ -246,13 +246,13 @@ jobs:
 
       - name: 📦 Setup project
         if: ${{ needs.changes.outputs.e2e == 'true' }}
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
 
       - name: 🦀 Prepare pinned owned WASM compiler
         if: ${{ needs.changes.outputs.e2e == 'true' }}
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup target add wasm32-unknown-unknown --toolchain 1.100.1
 
       - name: 🔒 Rebuild and compare owned WASM
         if: ${{ needs.changes.outputs.e2e == 'true' }}
@@ -317,13 +317,13 @@ jobs:
 
       - name: 📦 Setup project
         if: ${{ needs.changes.outputs.build == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
-        uses: PiesP/browser-core/automation/actions/setup-project@38cd1cb18c9c37e57e8b53a98e811450bb1a18fc
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
 
       - name: 🦀 Prepare pinned owned WASM compiler
         if: ${{ needs.changes.outputs.build == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup target add wasm32-unknown-unknown --toolchain 1.100.1
 
       - name: 🔒 Rebuild and compare owned WASM
         if: ${{ needs.changes.outputs.build == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}

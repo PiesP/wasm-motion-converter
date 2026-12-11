@@ -11,7 +11,7 @@ const metadata = JSON.parse(metadataBytes.toString('utf8')) as {
   semgrep: { version: string; image: string };
 };
 const security = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
-const reviewedConsumerSha = '6e79420a94a8b4663d16a9b7419a79647d4d8a95';
+const reviewedConsumerSha = '5c84fba89cc6de9653dbf97674e4b19accc0f3f8';
 const reviewedProviderSha = '4a5b22d012896fda0541b54104288da8d4a1bd75';
 const action = `uses: PiesP/browser-core/automation/actions/prepare-scanner-pins@${reviewedProviderSha}`;
 
@@ -26,7 +26,7 @@ function job(name: string): string {
 describe('scanner pin workflow contracts', () => {
   it('retains the consumer-owned scanner data byte-for-byte', () => {
     expect(createHash('sha256').update(metadataBytes).digest('hex')).toBe(
-      '65aa3be10be4e488fe36999b861a410b4901c5ea7c0929ec8edd3d0996dcfc15'
+      '862a5e826beff342cee26a76f663f072ed23eb9bfce62004c50bd8f743bff555'
     );
     expect(metadata.osv.version).toMatch(/^\d+\.\d+\.\d+$/u);
     expect(metadata.osv.image).toMatch(

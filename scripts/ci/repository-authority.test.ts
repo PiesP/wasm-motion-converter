@@ -234,20 +234,53 @@ test('prepare rejects an unreachable target before publishing outputs', () => {
   assert.equal(readFileSync(f.envFile, 'utf8'), '');
 });
 
-test('publish leases the branch and verifies the generated PR head before diagnostics', () => {
+const previousHead = 'c'.repeat(40);
+const expectedBase = 'd'.repeat(40);
+const automationBranch = 'automation/update-browser-core';
+const masterRef = 'refs/heads/master';
+const automationRef = 'refs/heads/' + automationBranch;
+const remoteRead = `git ls-remote --heads origin ${masterRef} ${automationRef}`;
+const pushCommand =
+  'git -c credential.helper= -c credential.https://github.com.helper=!gh auth git-credential push';
+
+function prView(headRefOid: string, overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    baseRefName: 'master',
+    baseRefOid: expectedBase,
+    headRefName: automationBranch,
+    headRefOid,
+    headRepository: { nameWithOwner: repository },
+    isCrossRepository: false,
+    state: 'OPEN',
+    ...overrides,
+  });
+}
+
+function refs(headOid = other, baseOid = expectedBase): string {
+  return `${baseOid}\t${masterRef}\n${headOid}\t${automationRef}`;
+}
+
+function publishWithReadbacks(
+  views: string[],
+  refsRead: string[] = [refs()],
+  { pushCode = 0, editCode = 0, openPr = '12' } = {}
+) {
   const f = fixture([
     { match: `git -C packages/core checkout --detach ${head}`, result: '' },
     { match: 'git diff --quiet -- packages/core', code: 1 },
     { match: 'git add packages/core', result: '' },
     { match: 'git commit -m', result: '' },
     { match: 'git rev-parse HEAD', result: other },
+    { match: 'git rev-parse origin/master', result: expectedBase },
     { match: 'git diff --name-only origin/master...HEAD', result: 'packages/core' },
+    { match: pushCommand, code: pushCode },
+    { match: 'gh pr edit 12', code: editCode },
     {
-      match: `git -c credential.helper= -c credential.https://github.com.helper=!gh auth git-credential push --set-upstream origin automation/update-browser-core --force-with-lease=refs/heads/automation/update-browser-core:${other}`,
-      result: '',
+      match: 'gh pr create',
+      result: `https://github.com/${repository}/pull/12`,
     },
-    { match: 'gh pr edit 12', result: '' },
-    { match: 'gh pr view 12', result: JSON.stringify({ headRefOid: other }) },
+    { match: 'gh pr view 12', results: views },
+    { match: remoteRead, results: refsRead },
     { match: 'gh workflow run', result: '' },
   ]);
   const result = cli('update-browser-core.ts', 'publish', {
@@ -256,57 +289,140 @@ test('publish leases the branch and verifies the generated PR head before diagno
     CURRENT_CORE_SHA: other,
     CLASSIFIED_BASE_SHA: other,
     CLASSIFIED_CORE_SHA: head,
-    REMOTE_BRANCH_SHA: other,
-    OPEN_PR: '12',
+    REMOTE_BRANCH_SHA: previousHead,
+    OPEN_PR: openPr,
     CONSUMER_IMPACT: 'true',
     PREFLIGHT: 'true',
   });
+  return { result, calls: f.calls() };
+}
+
+function verifyOnePublication(calls: string[]): void {
+  const writesBeforeHandoff = calls.filter(
+    (call) => call.startsWith(pushCommand) || call.startsWith('gh pr edit')
+  );
+  assert.equal(writesBeforeHandoff.length, 2);
+  assert(writesBeforeHandoff[0]?.endsWith(`--force-with-lease=${automationRef}:${previousHead}`));
+  assert(writesBeforeHandoff[1]?.startsWith('gh pr edit 12'));
+}
+
+function expectNoPreflight(calls: string[]): void {
+  assert.equal(
+    calls.some((call) => call.startsWith('gh workflow run')),
+    false
+  );
+}
+
+test('publish leases the branch and verifies the generated PR head before diagnostics', () => {
+  const { result, calls } = publishWithReadbacks([prView(other)]);
   assert.equal(result.status, 0, result.stderr);
-  const calls = f.calls();
-  const pushIndex = calls.findIndex((call) =>
-    call.includes(
-      'git -c credential.helper= -c credential.https://github.com.helper=!gh auth git-credential push'
+  verifyOnePublication(calls);
+  const edit = calls.findIndex((call) => call.startsWith('gh pr edit'));
+  const view = calls.findIndex((call) => call.startsWith('gh pr view'));
+  const remote = calls.indexOf(remoteRead);
+  const diagnostic = calls.findIndex((call) => call.startsWith('gh workflow run'));
+  assert(edit >= 0 && edit < view && view < remote && remote < diagnostic);
+  assert.equal(calls.filter((call) => call.startsWith('gh workflow run')).length, 2);
+});
+
+test('publish waits for a known predecessor readback on the unchanged remote refs', () => {
+  const { result, calls } = publishWithReadbacks([prView(previousHead), prView(other)]);
+  assert.equal(result.status, 0, result.stderr);
+  verifyOnePublication(calls);
+  const tail = calls
+    .filter(
+      (call) =>
+        call.startsWith('gh pr view') || call === remoteRead || call.startsWith('gh workflow run')
     )
-  );
-  const editIndex = calls.findIndex((call) => call.includes('gh pr edit'));
-  const viewIndex = calls.findIndex((call) => call.includes('gh pr view'));
-  const diagnosticIndex = calls.findIndex((call) => call.includes('gh workflow run'));
-  assert.ok(
-    pushIndex >= 0 && pushIndex < editIndex && editIndex < viewIndex && viewIndex < diagnosticIndex
-  );
-  assert.equal(calls.filter((call) => call.includes('gh workflow run')).length, 2);
+    .map((call) => (call === remoteRead ? 'refs' : call.split(' ').slice(0, 3).join(' ')));
+  assert.deepEqual(tail, [
+    'gh pr view',
+    'refs',
+    'gh pr view',
+    'refs',
+    'gh workflow run',
+    'gh workflow run',
+  ]);
 });
 
 test('publish fails closed when a PR head changes after the push', () => {
-  const f = fixture([
-    { match: `git -C packages/core checkout --detach ${head}`, result: '' },
-    { match: 'git diff --quiet -- packages/core', code: 1 },
-    { match: 'git add packages/core', result: '' },
-    { match: 'git commit -m', result: '' },
-    { match: 'git rev-parse HEAD', result: other },
-    { match: 'git diff --name-only origin/master...HEAD', result: 'packages/core' },
-    {
-      match:
-        'git -c credential.helper= -c credential.https://github.com.helper=!gh auth git-credential push',
-      result: '',
-    },
-    { match: 'gh pr edit 12', result: '' },
-    { match: 'gh pr view 12', result: JSON.stringify({ headRefOid: head }) },
-  ]);
-  const result = cli('update-browser-core.ts', 'publish', {
-    ...f.env,
-    CORE_SHA: head,
-    CURRENT_CORE_SHA: other,
-    OPEN_PR: '12',
-    CONSUMER_IMPACT: 'true',
-    PREFLIGHT: 'true',
+  const { result, calls } = publishWithReadbacks([prView(head), prView(other)]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /PR head changed/);
+  verifyOnePublication(calls);
+  assert.equal(calls.filter((call) => call.startsWith('gh pr view')).length, 1);
+  expectNoPreflight(calls);
+});
+
+test('publish fails closed on an unexpected PR base or identity', () => {
+  for (const override of [
+    { baseRefName: 'next' },
+    { baseRefOid: head },
+    { state: 'CLOSED' },
+    { headRefName: 'another-head' },
+    { headRepository: { nameWithOwner: 'fork/repo' }, isCrossRepository: true },
+  ]) {
+    const { result, calls } = publishWithReadbacks([prView(previousHead, override), prView(other)]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /PR identity or base changed/);
+    verifyOnePublication(calls);
+    assert.equal(calls.filter((call) => call.startsWith('gh pr view')).length, 1);
+    expectNoPreflight(calls);
+  }
+});
+
+test('publish stops when a read never confirms the published ref or either ref moves', () => {
+  const remoteCases = [[refs(previousHead)], [refs(), refs(head)], [refs(), refs(other, head)]];
+  for (const samples of remoteCases) {
+    const { result, calls } = publishWithReadbacks([prView(previousHead), prView(other)], samples);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Remote refs changed before handoff/);
+    verifyOnePublication(calls);
+    assert.equal(calls.filter((call) => call === remoteRead).length, samples.length);
+    assert.equal(calls.filter((call) => call.startsWith('gh pr view')).length, samples.length);
+    expectNoPreflight(calls);
+  }
+});
+
+test('publish exhausts bounded stale readbacks without a write retry or preflight', () => {
+  const { result, calls } = publishWithReadbacks([prView(previousHead)]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /PR head did not converge/);
+  verifyOnePublication(calls);
+  assert.equal(calls.filter((call) => call.startsWith('gh pr view')).length, 4);
+  assert.equal(calls.filter((call) => call === remoteRead).length, 4);
+  expectNoPreflight(calls);
+});
+
+test('publish does not retry an unexpected predecessor on a newly created PR', () => {
+  const { result, calls } = publishWithReadbacks([prView(previousHead), prView(other)], [refs()], {
+    openPr: '',
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /PR head changed/);
-  assert.equal(
-    f.calls().some((call) => call.includes('gh workflow run')),
-    false
-  );
+  assert.equal(calls.filter((call) => call.startsWith('gh pr create')).length, 1);
+  assert.equal(calls.filter((call) => call.startsWith('gh pr view')).length, 1);
+  expectNoPreflight(calls);
+});
+
+test('publish preserves a failed write and does not repeat or perform handoff reads', () => {
+  for (const [pushCode, editCode] of [
+    [7, 0],
+    [0, 9],
+  ] as const) {
+    const { result, calls } = publishWithReadbacks([prView(other)], [refs()], {
+      pushCode,
+      editCode,
+    });
+    assert.equal(result.status, pushCode || editCode);
+    assert.equal(calls.filter((call) => call.startsWith(pushCommand)).length, 1);
+    assert.equal(calls.filter((call) => call.startsWith('gh pr edit')).length, pushCode ? 0 : 1);
+    assert.equal(
+      calls.some((call) => call.startsWith('gh pr view') || call === remoteRead),
+      false
+    );
+    expectNoPreflight(calls);
+  }
 });
 
 test('prepare stops on a signaled Git operation without publishing a ready result', () => {

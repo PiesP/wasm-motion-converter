@@ -62,4 +62,14 @@ export const [conversionResults, setConversionResults] = createSignal<Conversion
 export const [inputFile, setInputFile] = createSignal<File | null>(null);
 
 export const [videoMetadata, setVideoMetadata] = createSignal<VideoMetadata | null>(null);
-export const [videoPreviewUrl, setVideoPreviewUrl] = createSignal<string | null>(null);
+const [videoPreviewUrl, updateVideoPreviewUrl] = createSignal<string | null>(null);
+export { videoPreviewUrl };
+
+export function setVideoPreviewUrl(url: string | null): void {
+  const previous = videoPreviewUrl();
+  if (previous === url) return;
+  updateVideoPreviewUrl(url);
+  // Preview elements clear their media source in Solid cleanup. The caller
+  // may still be in a batch, so revoke after its reactive updates finish.
+  if (previous) queueMicrotask(() => URL.revokeObjectURL(previous));
+}

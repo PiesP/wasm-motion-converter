@@ -159,7 +159,7 @@ peak. A selected input retains at most8MiB of logical index, no codec instance.
 Each job uses an independent checked snapshot copy where prospective admission
 allows it; otherwise it evicts the cache before copying and parses once.
 
-Patched MediaBunny 1.66.2 remains a development-only metadata/demux oracle in
+Patched MediaBunny 1.66.5 remains a development-only metadata/demux oracle in
 `test/helpers/mediabunny-oracle.ts`; its patch and notices remain intentional.
 Historical scalar/timing/presentation/fragment accounting units in that patch
 (16/96/128/304 policy bytes) describe oracle JavaScript objects, not the owned
@@ -274,9 +274,9 @@ command `node --experimental-strip-types scripts/build/pages-build.ts`, and
 installs the frozen lockfile with build dependencies,
 then runs `vp run build`. Its quality, license and postbuild lifecycle stays a
 deployment prerequisite. At the end of the build, `build-date.json` records its UTC
-calendar date and source commit. The footer shows this date in the selected language.
-CI and Pages validate their own date against the source commit. The deployment
-manifest and inventoried files remain byte-identical across build dates. Read the provider log
+completion time to the minute and source commit. The footer shows this value in the
+selected language. CI and Pages validate their own timestamp against the source commit.
+The deployment manifest and inventoried files remain byte-identical across build times. Read the provider log
 for effective tools and core SHA. Declare `SKIP_DEPENDENCY_INSTALL = "1"` in
 Wrangler `[vars]` as well as
 the project settings: Pages projects using a Wrangler file read its variables
@@ -288,17 +288,18 @@ from an immutable installer source with a checked SHA-256 when absent, then veri
 Vite+ selects the exact Node and pnpm pins. Confirm those identities in the provider log.
 
 The exact Node definitions under `scripts/build/node-build-definitions` include
-the selected 26.13.1 binary and retain the historical 26.13.0 and 26.12.1 definitions.
-The 26.13.1 Linux x64 archive digest is from Node's
-[signed release checksums](https://nodejs.org/dist/v26.13.1/SHASUMS256.txt.asc).
+the selected 26.15.0 binary and retain the historical 26.13.1, 26.13.0, and
+26.12.1 definitions.
+The 26.15.0 Linux x64 archive digest is from Node's
+[signed release checksums](https://nodejs.org/dist/v26.15.0/SHASUMS256.txt.asc).
 Keep the project definition path even if a newer upstream node-build catalog
-lists 26.13.1: the Pages build image may use a different catalog revision. Declare
+lists 26.15.0: the Pages build image may use a different catalog revision. Declare
 `NODE_BUILD_DEFINITIONS` in tracked Wrangler `[vars]`, pointing to
 `/opt/buildhome/repo/scripts/build/node-build-definitions`. The clone phase uses
 `/opt/buildhome/clone`, but Pages moves that checkout to `/opt/buildhome/repo`
 before installing tools. A prior 26.12.1 production deployment confirmed the
 tracked Wrangler variable was sufficient with the project-only variable absent;
-verify the current provider log shows Node 26.13.1 installed before the build proceeds.
+verify the current provider log shows Node 26.15.0 installed before the build proceeds.
 The definition admits only Linux x64, verifies the official binary SHA-256, and
 rejects compile mode or tarball overrides; it has no source-build fallback. Keep
 the exact manifest and `.node-version` checks. A changed provider clone layout
@@ -355,12 +356,38 @@ inline scripts or load external runtime code. Legacy provider CSP hashes are
 retained until their original script is identified and removal is separately
 validated; they do not authorize analytics or external script loading.
 
+
+### Compiled Solid templates
+
+Converter builds run the native DOM template transform immediately after Solid's
+JSX transform. It accepts calls through the compiler's standalone template
+import only from its top-level variable initializers. Every accepted call
+contains static markup and recognized literal flags. Build-time HTML parsing
+keeps browser fragment rules for tables, selects, template content and SVG.
+The runtime lazily creates one prototype in the browser's inert template
+document and clones or imports it using the original Solid factory contract.
+Dynamic bindings and delegated events continue to use Solid's own runtime.
+
+Builds fail on new compiler modes, nonliteral inputs, escaping bindings and
+unreviewed template elements or attributes. Cover any proposed expansion
+against the original browser parser before admitting it. Postbuild scans every
+shipped JavaScript file for explicit HTML API uses before recording distribution
+hashes. The check covers direct property and method syntax, static computed
+keys, literal keys passed to generic setters, static Solid spread directives
+for HTML properties and `srcdoc`, and direct document-write destructuring.
+It also reports use of the sanitizing `setHTML()` method as a
+separate review decision. The scanner does not resolve aliases, computed keys
+that require evaluation, or data flow through dynamic setters. Trusted Types
+enforcement independently uses the Pages response headers and executable URL
+policies.
+
 `deployment-state.json` records source/tree/core identity and hashes of the
 postprocessed public distribution. The source SHA distinguishes revisions built
-on the same date. After every successful `master` CI run, Production verification
-downloads that exact run's build artifact, waits at most eight source checks
-for Pages, compares the complete runtime inventory, and executes the maintained
-deploy profile. It has read permissions and no production secrets. Superseded
+on the same date. The [Production verification workflow](.github/workflows/deployment-verification.yaml)
+runs its public verification job after successful CI for a push to this
+repository's `master` branch. The job downloads that exact run's build artifact,
+waits at most eight source checks for Pages, compares the complete runtime
+inventory, and executes the maintained deploy profile. It has read permissions and no production secrets. Superseded
 sources fail explicitly as incomplete verification; unavailable expected metadata fails with a
 provider pending/failed/skipped diagnostic instead of accepting old production.
 The provider deployment ID, terminal result and source still need account
@@ -667,13 +694,11 @@ importing the alias map does not load the production source or service-worker li
 The browser-app preset lazily imports and creates Solid and Tailwind plugins for
 Vite execution, keeping metadata-only lint, format, check and task lookup lightweight.
 
-The Vite alias reports Vite+ `1.6.0` and bundles Vite `8.3.7`. Strict peer
-validation stays enabled. `pnpm-workspace.yaml` permits only that exact alias
-for the reviewed Vitest, mocker, Tailwind, Solid plugin and vitefu versions,
-whose declared Vite ranges include 8.3.7. Recheck callers, their original
-ranges and both versions together on updates; never widen this to `allowAny`.
-Validate a fresh dependency resolution as well as the frozen install, since
-a migration lockfile can otherwise hide peer metadata conflicts.
+The [workspace catalog](pnpm-workspace.yaml) pins the Vite+ CLI and its managed
+Vite package separately. On upgrades, check each caller's declared range
+against the bundled Vite version and keep strict peer validation enabled.
+Validate fresh resolution as well as frozen install
+because a migration lockfile can hide peer metadata conflicts.
 
 The maintained scope covers browser source, Node scripts, tests and helpers,
 Vite tooling, raw Windows validation modules, root TypeScript/JSON/HTML
@@ -720,7 +745,7 @@ before committing.
   these controls. `new URL('./worker.ts', import.meta.url)` and asset URLs
   are resource contracts, outside module-import restrictions.
 - Node-executed scripts retain relative imports with explicit runtime file
-  extensions, NodeNext resolution, and type-stripping-compatible syntax. Raw
+  extensions, NodeNext resolution, and type-stripping-compatible syntax.
   The small Git-hook Bash adapters keep their documented execution exception.
   Browser aliases do not apply to these entrypoints.
 - Prefer named exports for ordinary functions and types. Preserve component
@@ -788,8 +813,8 @@ Vite+ owns the Vite, Vitest, coverage, and core-tool versions. Dependabot keeps
 `vite`, `vitest`, `@vitest/*`, and `@voidzero-dev/vite-plus-core`. Security updates
 and alerts remain visible. For a Vite+ update, select an exact stable release
 published at least 24 hours earlier and set `VERSION` to that release. Review
-the managed Vite alias, Vitest and coverage catalog entries, and exact
-peer-compatibility selectors against the bundled versions first. Perform a fresh
+the managed Vite alias, Vitest and coverage catalog entries, and existing
+targeted overrides against the bundled versions first. Perform a fresh
 strict dependency resolution and audit the full graph before running the pinned
 migrator, whose automatic install may rewrite the lockfile and workspace policy.
 Follow the [project upgrade guide](https://viteplus.dev/guide/upgrade-project): run
@@ -823,3 +848,34 @@ By contributing, you agree that your changes are licensed under the
 [project license](./LICENSE).
 
 Duplication is reviewed in context. Consolidate code only when responsibility, lifecycle, and reasons for change are compatible.
+
+### Trusted Types deployment qualification
+
+The production CSP admits the named conversion, encoder and service worker
+policies. Preview enforces the same Trusted Types directives. Pages keeps the
+two reviewed legacy inline-script hashes for older documents; local preview
+serves the current external module. Development HMR uses its existing policy.
+
+Before authorizing a Pages rollout, stage the exact candidate and the last
+verified production deployment, including their manifests, headers and service
+workers. Exercise Report-Only on the candidate first, then the actual enforcing
+headers, with saved GIF/WebP output in fresh and retained documents. Verify
+offline conversion after the origin is unavailable, interrupted updates,
+activation and the transition back to the previous verified generation. Keep
+the original asset URLs and digests for the entire transition.
+
+Merging to master starts deployment. Record the authorized source and previous
+Pages deployment ID before merging. Keep the staged hashes with the pre-merge
+qualification record.
+
+[Production verification](./.github/workflows/deployment-verification.yaml)
+uses `build-<SHA>` from the successful CI run triggered by the push of the
+landed commit to `master`. The workflow checks out that same commit and passes
+its SHA as `EXPECTED_SOURCE_SHA` to `vp run verify:deploy`. The verifier uses
+the artifact's `deployment-state.json` and file hashes to check the served
+manifest and assets, including the service worker and both Worker bundles. It
+also checks the production response headers. Preserve this result with the
+landed SHA and Pages deployment ID. A failed startup, policy refusal for an
+intended resource or failed saved-output oracle holds promotion.
+A separately authorized rollback restores the verified previous Pages deployment;
+repeat the identity, cache handoff and physical-download checks after rollback.

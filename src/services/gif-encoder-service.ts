@@ -21,6 +21,7 @@
 
 import { schedulerYield as yieldToMain } from '@piesp/browser-core/util';
 import {
+  BYTES_PER_MB,
   GIF_LZW_RATIO,
   GIF_MAX_BUFFER_BYTES,
   GIF_MAX_FRAME_DELAY_CS,
@@ -60,6 +61,11 @@ const QUALITY_DITHER_STRENGTH: Record<BaseEncoderOptions['quality'], number> = {
 const GIF_PALETTE_COMPARISON_BYTES = 32 * 1024;
 /** Ordered number[][] conversion and retained GIF palettes (at most 256 colors). */
 const GIF_SCALAR_PALETTE_BYTES = 32 * 1024;
+
+export interface GifChunkSink {
+  append(chunk: Blob, offset: number, signal?: AbortSignal): Promise<void>;
+  publish(totalBytes: number, signal?: AbortSignal): Promise<void>;
+}
 
 interface GifEncoderOptions extends BaseEncoderOptions {
   /** Assert the aggregate Worker budget using the GIF stream's live peak bytes. */
@@ -178,12 +184,18 @@ export function encodeGif(
   signal: AbortSignal | undefined,
   output: 'blob'
 ): Promise<Blob>;
+export function encodeGif(
+  demux: DemuxResult,
+  opts: GifEncoderOptions,
+  signal: AbortSignal | undefined,
+  output: 'blob' | GifChunkSink
+): Promise<Blob | number>;
 export async function encodeGif(
   demux: DemuxResult,
   opts: GifEncoderOptions,
   signal?: AbortSignal,
-  output?: 'blob'
-): Promise<Uint8Array | Blob> {
+  output?: 'blob' | GifChunkSink
+): Promise<Uint8Array | Blob | number> {
   const srcW = opts.width;
   const srcH = opts.height;
   const w = Math.max(1, Math.floor(srcW * opts.scale));
@@ -211,9 +223,14 @@ export async function encodeGif(
   ) {
     initialCapacity *= 2;
   }
-  const maxOutputBytes = outputLimits.maxOutputBytes;
+  const sink = typeof output === 'object' ? output : undefined;
+  // In persistent mode the writer owns at most one frame of sealed segments and its staging
+  // buffer. The separately capped logical output outlives the worker.
+  const maxOutputBytes = sink
+    ? Math.min(16 * BYTES_PER_MB, outputLimits.maxOutputBytes)
+    : outputLimits.maxOutputBytes;
   const initialStreamCapacity =
-    output === 'blob'
+    output !== undefined
       ? Math.min(initialCapacity, 1024 * 1024, Math.max(1, Math.floor(maxOutputBytes / 8)))
       : Math.min(maxOutputBytes, initialCapacity);
   opts.assertAdditionalMemoryBytes?.(initialStreamCapacity);
@@ -254,12 +271,21 @@ export async function encodeGif(
 
   const encoder = new OwnedGifWriter(
     initialStreamCapacity,
-    outputLimits.maxOutputBytes,
+    maxOutputBytes,
     (peak) => assertGifWorkingMemory(peak),
     (indices, depth) => quantizePalette.compress(indices, depth),
     opts.playCount,
-    output === 'blob'
+    output !== undefined
   );
+  let persistedBytes = 0;
+  async function persistChunk(chunk: Blob): Promise<void> {
+    signal?.throwIfAborted();
+    if (opts.maxOutputBytes !== undefined && persistedBytes + chunk.size > opts.maxOutputBytes)
+      throw new OutputLimitError('gif', 'byte', opts.maxOutputBytes);
+    await sink!.append(chunk, persistedBytes, signal);
+    persistedBytes += chunk.size;
+  }
+
   const quantizePalette = await createGifScalarQuantizer(
     (oldBytes, newBytes) =>
       assertGifWorkingMemory(
@@ -416,6 +442,7 @@ export async function encodeGif(
       let chunkCs = Math.min(remainingCs, GIF_MAX_FRAME_DELAY_CS);
       if (remainingCs - chunkCs === 1) chunkCs--;
       writeIndexedFrame(lastIndexedData, chunkCs * 10, lastPalette, useGlobalPalette);
+      if (sink && encoder.hasSealedSegments) await encoder.drainSegments(persistChunk);
       outputTotalDelay += chunkCs;
       // Only the first source image establishes the global table. A later
       // image that failed remapping needs its local table on every record.
@@ -703,9 +730,17 @@ export async function encodeGif(
           : {
               paddedGifSource: {
                 bytes: reservedSource.sourceBytes,
+                maxCodedWidth: reservedSource.maxCodedWidth,
                 configuredAboveCap: reservedSource.configuredAboveCap,
-                reserve() {
-                  paddedDecodeBytes = reservedSource.frameBytes;
+                wider: reservedSource.wider && {
+                  bytes: reservedSource.wider.sourceBytes,
+                  maxCodedWidth: reservedSource.wider.maxCodedWidth,
+                },
+                reserve(bytes) {
+                  paddedDecodeBytes =
+                    bytes === reservedSource.wider?.sourceBytes
+                      ? reservedSource.wider.frameBytes
+                      : reservedSource.frameBytes;
                   assertGifWorkingMemory(encoder.retainedBytes);
                 },
               },
@@ -787,8 +822,14 @@ export async function encodeGif(
     comparisonWorkingBytes = 0;
     const finalizationStart = opts.profileOperation ? performance.now() : null;
     encoder.finish();
-    let result: Uint8Array | Blob;
-    if (output === 'blob') {
+    let result: Uint8Array | Blob | number;
+    if (sink) {
+      await encoder.drainSegments(persistChunk);
+      signal?.throwIfAborted();
+      assertGifWorkingMemory(encoder.retainedBytes + 2 * BYTES_PER_MB);
+      await sink.publish(persistedBytes, signal);
+      result = persistedBytes;
+    } else if (output === 'blob') {
       result = encoder.takeBlob();
       if (finalizationStart !== null)
         opts.profileOperation?.('muxFinalization', performance.now() - finalizationStart);
@@ -807,7 +848,12 @@ export async function encodeGif(
       result = encoder.bytes();
       if (copyStart !== null) opts.profileOperation?.('outputCopy', performance.now() - copyStart);
     }
-    const outputBytes = result instanceof Blob ? result.size : result.byteLength;
+    const outputBytes =
+      typeof result === 'number'
+        ? result
+        : result instanceof Blob
+          ? result.size
+          : result.byteLength;
     const totalElapsed = (performance.now() - startTime) / 1000;
     opts.onEncodingComplete?.({
       consumedChunks,

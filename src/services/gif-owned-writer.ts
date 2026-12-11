@@ -251,6 +251,24 @@ export class OwnedGifWriter {
     this.finished = true;
   }
 
+  /** Borrow one immutable segment until its persistence transaction completes. */
+  async drainSegments(commit: (segment: Blob) => Promise<void>): Promise<void> {
+    if (!this.segments) throw new RangeError('GIF writer has contiguous storage');
+    if (this.finished && this.cursor) this.sealSegment();
+    while (this.segments.length) {
+      const segment = this.segments[0]!;
+      // Charge the asynchronous digest read and the transaction's payload separately.
+      this.assertPeak(this.retainedBytes + 2 * segment.size);
+      await commit(segment);
+      this.segments.shift();
+      this.sealedBytes -= segment.size;
+    }
+  }
+
+  get hasSealedSegments(): boolean {
+    return (this.segments?.length ?? 0) > 0;
+  }
+
   takeBlob(): Blob {
     if (!this.finished || !this.segments || (!this.segments.length && !this.cursor)) {
       throw new RangeError('Invalid owned GIF Blob finalization');

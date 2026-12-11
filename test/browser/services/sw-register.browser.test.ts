@@ -12,6 +12,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
+declare const trustedTypes: { isScriptURL(value: unknown): boolean };
+
 // ---------------------------------------------------------------------------
 // ServiceWorker mocks
 // ---------------------------------------------------------------------------
@@ -80,9 +82,12 @@ describe('registerServiceWorker', () => {
     const { registerServiceWorker } = await import('@/sw-register');
     await registerServiceWorker();
 
-    expect(navigator.serviceWorker!.register).toHaveBeenCalledWith('/service-worker.js', {
-      type: 'module',
-    });
+    const register = vi.mocked(navigator.serviceWorker.register);
+    expect(register).toHaveBeenCalledTimes(1);
+    const [url, options] = register.mock.calls[0]!;
+    expect(trustedTypes.isScriptURL(url)).toBe(true);
+    expect(String(url)).toBe(new URL('/service-worker.js', location.origin).href);
+    expect(options).toEqual({ type: 'module' });
   });
 
   it('returns {supported: true, registered: true} on successful registration', async () => {

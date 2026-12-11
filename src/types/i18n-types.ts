@@ -266,12 +266,29 @@ export interface TranslationKeys {
   'result.aria.previewAlt': string;
   'result.aria.sectionLabel': string;
 
+  'tabGif.mode': string;
+  'tabGif.ready': string;
+  'tabGif.partial': string;
+  'tabGif.preparing': string;
+  'tabGif.requested': string;
+  'tabGif.retiring': string;
+  'tabGif.save': string;
+  'tabGif.retry': string;
+  'tabGif.delete': string;
+  'tabGif.confirm': string;
+  'tabGif.keep': string;
+  'tabGif.failed': string;
+  'tabGif.prepare': string;
+
   // Errors
   'error.format': string;
   'error.codec': string;
   'error.codecSuggestion': string;
   'error.timeout': string;
   'error.memory': string;
+  'error.resolution': string;
+  'error.storage': string;
+  'error.storageQuota': string;
   'error.unknown': string;
   'error.conversionFailed': string;
   'error.dismiss': string;

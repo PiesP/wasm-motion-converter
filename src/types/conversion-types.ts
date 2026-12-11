@@ -176,20 +176,32 @@ export interface ConversionResult {
  * context-specific error messages and suggestions to the user.
  *
  * - `memory`: Out of memory or memory limit reached
+ * - `resolution`: Decoded frame exceeds the dimension limit
  * - `format`: Unsupported video format
  * - `codec`: Unsupported video codec
  * - `general`: Other errors (catch-all)
  */
-export type ConversionErrorType = 'memory' | 'format' | 'codec' | 'timeout' | 'general';
+export type ConversionErrorType =
+  | 'memory'
+  | 'resolution'
+  | 'format'
+  | 'codec'
+  | 'timeout'
+  | 'storage'
+  | 'storageQuota'
+  | 'general';
 
 /** Structured error code for programmatic handling */
 export type ErrorCode =
   | 'CODEC_NOT_SUPPORTED'
   | 'OUT_OF_MEMORY'
+  | 'FRAME_DIMENSION_LIMIT'
   | 'DECODER_ERROR'
   | 'ENCODER_ERROR'
   | 'CANCELLED'
   | 'TIMEOUT'
+  | 'STORED_RESULT_LOST'
+  | 'STORAGE_QUOTA_EXCEEDED'
   | 'CORRUPT_OUTPUT'
   | 'UNKNOWN';
 

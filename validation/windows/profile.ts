@@ -6567,7 +6567,9 @@ export async function run({
           artifacts,
           label: 'short-tail-live-playback',
         });
-        assertGifPlayback(playback, { expectedCycleMs: 120 });
+        const bundle: unknown = JSON.parse(await readFile(join(bundleRoot, 'bundle.json'), 'utf8'));
+        assert(isRecord(bundle) && (bundle.browser === 'chrome' || bundle.browser === 'msedge'));
+        assertGifPlayback(playback, { expectedCycleMs: 120, expectedBrowser: bundle.browser });
         checks.push({ id: 'gif-ordinary-image-playback', status: 'passed', observation: playback });
       }
     }

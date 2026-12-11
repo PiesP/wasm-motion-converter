@@ -27,6 +27,18 @@ describe('isWorkerRequest', () => {
     },
   };
 
+  it('accepts only bounded GIF document writer identities and positive completion receipts', () => {
+    const documentGif = { operation: crypto.randomUUID(), generation: crypto.randomUUID() };
+    const start = { ...validStart, documentGif, options: { ...validStart.options, format: 'gif' } };
+    expect(isWorkerRequest(start)).toBe(true);
+    expect(isWorkerRequest({ ...validStart, documentGif })).toBe(false);
+    expect(isWorkerRequest({ ...start, documentGif: { ...documentGif, operation: '' } })).toBe(
+      false
+    );
+    expect(isWorkerResponse({ type: 'persisted', requestId: 'r', bytes: 1 })).toBe(true);
+    expect(isWorkerResponse({ type: 'persisted', requestId: 'r', bytes: 0 })).toBe(false);
+  });
+
   const validAbort = {
     type: 'abort',
     requestId: 'req-456',

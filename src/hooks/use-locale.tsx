@@ -158,11 +158,11 @@ export const LocaleProvider: Component<LocaleProviderProps> = (props) => {
   ): TranslationKeys[K] => {
     const loaded = translations();
     if (loaded) {
-      let value = loaded[key];
+      const value = loaded[key];
       if (params && typeof value === 'string') {
-        for (const [k, v] of Object.entries(params)) {
-          value = value.replace(`{${k}}`, String(v)) as TranslationKeys[K];
-        }
+        return value.replace(/\{(\w+)\}/g, (match, name: string) =>
+          Object.hasOwn(params, name) ? String(params[name]) : match
+        ) as TranslationKeys[K];
       }
       return value;
     }

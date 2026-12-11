@@ -12,6 +12,8 @@ const STATIC_CACHE = `${CACHE_PREFIX}-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `${CACHE_PREFIX}-dynamic-${CACHE_VERSION}`;
 const DYNAMIC_CACHE_MAX_ENTRIES = 64;
 const NAVIGATION_CACHE_KEY = new URL('/', workerScope.location.origin).href;
+// Importing BUILD_DATE_PATH would split the self-contained worker into a shared chunk.
+const BUILD_DATE_URL = new URL('/build-date.json', workerScope.location.origin).href;
 const PRECACHE_URLS = ['/icon.svg', '/robots.txt', '/sitemap.xml'];
 const STAGED_DOCUMENT = new URL(
   `/.dropconvert-staged-document/${__APP_SOURCE_SHA__}`,
@@ -867,6 +869,15 @@ workerScope.addEventListener('fetch', (event) => {
       event.waitUntil(work.catch(() => {}));
       return;
     }
+  }
+  if (url.href === BUILD_DATE_URL && request.destination === '' && request.mode !== 'navigate') {
+    // Let the page reuse its source-validated date when the optional metadata is offline.
+    event.respondWith(
+      fetch(request).catch(
+        () => new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } })
+      )
+    );
+    return;
   }
   if (isVideoFile(url)) {
     event.respondWith(fetch(request));

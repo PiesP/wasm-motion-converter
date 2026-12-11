@@ -101,6 +101,7 @@ import {
   WorkerPipelineError,
   WorkerTimeoutError,
 } from '@services/conversion-worker/main-thread-proxy';
+import { GifStorageQuotaError } from '@services/gif-storage-quota-error';
 import {
   OwnedVp8AbiError,
   OwnedVp8InitializationAbiError,
@@ -201,6 +202,33 @@ describe('handleConvert conversion ownership', () => {
     await Promise.all([first, second]);
 
     expect(mocks.runPipelineWithFallback).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the explicit GIF producer with the selected file without publishing an ordinary Blob', async () => {
+    const stored = vi.fn().mockResolvedValue({ phase: 'ready', bytes: 256 });
+    mocks.validateVideoDuration.mockResolvedValue({ duration: 1_000, warnings: [] });
+    await handleConvert(createRuntime(), localizedProgressT, stored);
+    expect(stored).toHaveBeenCalledExactlyOnceWith(
+      expect.any(File),
+      expect.objectContaining({ codec: 'vp09.00.10.08' }),
+      expect.objectContaining({ format: 'gif' }),
+      expect.any(Function),
+      expect.any(AbortSignal),
+      1,
+      30
+    );
+    expect(mocks.runPipelineWithFallback).not.toHaveBeenCalled();
+    expect(mocks.setConversionResults.mock.calls).toEqual([[[]]]);
+    expect(mocks.transitionToState).toHaveBeenCalledWith('done');
+  });
+
+  it('reports explicit producer failure without retrying as an ordinary Blob conversion', async () => {
+    const stored = vi.fn().mockRejectedValue(new Error('Stored GIF unavailable'));
+    mocks.validateVideoDuration.mockResolvedValue({ duration: 1_000, warnings: [] });
+    await handleConvert(createRuntime(), localizedProgressT, stored);
+    expect(stored).toHaveBeenCalledOnce();
+    expect(mocks.runPipelineWithFallback).not.toHaveBeenCalled();
+    expect(mocks.transitionToState).toHaveBeenCalledWith('error');
   });
 
   it('does not start a pipeline after cancellation during duration validation', async () => {
@@ -472,6 +500,39 @@ describe('handleConvert conversion ownership', () => {
       expect(runtime.isBusyPreviewSuppressed()).toBe(false);
     }
   );
+
+  it('keeps a near-limit preview suppressed through physical Stop settlement', async () => {
+    mocks.metadata = {
+      ...mocks.metadata,
+      config: { codec: 'vp09.00.10.08', codedHeight: 2504, codedWidth: 4096 },
+    };
+    mocks.settings = { ...mocks.settings, scale: 0.5 };
+    mocks.validateVideoDuration.mockResolvedValue({ duration: 1_000, warnings: [] });
+    const held = Promise.withResolvers<ArrayBuffer>();
+    mocks.runPipelineWithFallback.mockReturnValueOnce(held.promise);
+    const runtime = createRuntime();
+    const conversion = handleConvert(runtime, localizedProgressT);
+
+    try {
+      await vi.waitFor(() => expect(mocks.runPipelineWithFallback).toHaveBeenCalledOnce());
+      expect(runtime.isBusyPreviewSuppressed()).toBe(true);
+      handleCancelConversion(runtime);
+      expect(mocks.appState).toBe('cancelling');
+      expect(runtime.isBusyPreviewSuppressed()).toBe(true);
+      const blockedRestart = handleConvert(runtime, localizedProgressT);
+      expect(mocks.runPipelineWithFallback).toHaveBeenCalledOnce();
+
+      held.resolve(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]).buffer);
+      await Promise.all([conversion, blockedRestart]);
+      expect(mocks.appState).toBe('idle');
+      expect(runtime.isBusyPreviewSuppressed()).toBe(false);
+      expect(mocks.transitionToState).not.toHaveBeenCalledWith('done');
+    } finally {
+      held.resolve(new ArrayBuffer(0));
+      await conversion;
+      runtime.dispose();
+    }
+  });
 
   it.each(['gif', 'webp'] as const)(
     'uses the %s metadata admitted before asynchronous validation',
@@ -908,6 +969,24 @@ it.each([
     ]);
   }
 );
+
+it.each([
+  new Error('Frame processing failed', {
+    cause: new GifStorageQuotaError(new DOMException('', 'QuotaExceededError')),
+  }),
+  new WorkerPipelineError('STORAGE_QUOTA_EXCEEDED', 'Frame processing failed'),
+])('reports stored GIF quota failures independently of diagnostic wording', async (failure) => {
+  mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });
+  mocks.metadata = { ...mocks.metadata, width: 1920, height: 1080, duration: 1000 };
+  await handleConvert(createRuntime(), localizedProgressT, vi.fn().mockRejectedValueOnce(failure));
+  expect(mocks.setErrorContext).toHaveBeenCalledWith(
+    expect.objectContaining({
+      code: 'STORAGE_QUOTA_EXCEEDED',
+      type: 'storageQuota',
+      originalError: failure.message,
+    })
+  );
+});
 
 it('keeps a known nested Worker code and leaves an untyped failure on text fallback', async () => {
   mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });
