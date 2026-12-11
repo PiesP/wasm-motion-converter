@@ -2529,6 +2529,8 @@ describe('decoder-service', () => {
         const firstDelivery = Promise.withResolvers<void>();
         const events: string[] = [];
         const delivered: { frame: number; presentation: PresentationInterval }[] = [];
+        const succeeds = route === 'shared WebP' || route === 'ordinary';
+        const levels = succeeds ? [11, 22, 33] : [11, 22];
         let copied = 0;
         const frameMemoryBudget =
           route !== 'ordinary'
@@ -2544,15 +2546,14 @@ describe('decoder-service', () => {
             : undefined;
         const decoding = decodeFrames(
           {
-            chunks: [
-              fixtureChunk(0, 11, { frameDuration: 100_000 }),
-              fixtureChunk(100_000, 22, { frameDuration: 100_000 }),
-            ],
+            chunks: levels.map((level, frame) =>
+              fixtureChunk(frame * 100_000, level, { frameDuration: 100_000 })
+            ),
             config: { codec: 'vp09.00.10.08', codedWidth: 8, codedHeight: 8 },
-            duration: 0.2,
+            duration: levels.length / 10,
             framerate: 10,
-            sourceTotalMs: 200,
-            totalFrames: 2,
+            sourceTotalMs: levels.length * 100,
+            totalFrames: levels.length,
           },
           {
             width: 8,
@@ -2569,7 +2570,7 @@ describe('decoder-service', () => {
               events.push(`deliver:${frame}`);
               delivered.push({ frame, presentation });
               try {
-                const level = frame === 0 ? 11 : 22;
+                const level = levels[frame]!;
                 expect(pixels).toEqual(
                   Uint8Array.from({ length: 8 * 8 * 4 }, (_, i) => (i % 4 === 3 ? 255 : level))
                 );
@@ -2610,16 +2611,26 @@ describe('decoder-service', () => {
             await settlement;
           } else {
             firstDelivery.resolve();
-            await expect(decoding).resolves.toMatchObject({ selectedFrames: 2 });
-            expect(events).toEqual([...firstEvents, 'after-copy:1', 'deliver:1']);
+            await vi.waitFor(() =>
+              expect(FakeVideoFrame.copyStarts).toEqual([0, 100_000, 200_000])
+            );
+            // Let the second delivery settle while the third native copy is held.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            FakeVideoFrame.copyResolvers.get(200_000)?.();
+            await expect(decoding).resolves.toMatchObject({ selectedFrames: 3 });
+            const lastEvents = frameMemoryBudget
+              ? ['deliver:2', 'after-copy:2']
+              : ['after-copy:2', 'deliver:2'];
+            expect(events).toEqual([...firstEvents, 'after-copy:1', 'deliver:1', ...lastEvents]);
           }
           expect(delivered).toEqual(
-            route === 'shared WebP Stop' || route === 'shared WebP failure'
-              ? [{ frame: 0, presentation: { startUs: 0, endUs: 100_000 } }]
-              : [
+            succeeds
+              ? [
                   { frame: 0, presentation: { startUs: 0, endUs: 100_000 } },
                   { frame: 1, presentation: { startUs: 100_000, endUs: 200_000 } },
+                  { frame: 2, presentation: { startUs: 200_000, endUs: 300_000 } },
                 ]
+              : [{ frame: 0, presentation: { startUs: 0, endUs: 100_000 } }]
           );
           for (const frame of FakeVideoFrame.instances) {
             expect(frame.close).toHaveBeenCalledOnce();
