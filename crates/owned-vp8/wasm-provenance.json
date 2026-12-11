@@ -48,15 +48,15 @@
     "crates/owned-vp8/src/rate.rs": "8056f94b8e86cbdf6a9a99da1f22c7d08ef0e3bbd4f42c0afed0f980545ca882",
     "crates/owned-vp8/src/residual.rs": "4c06cec98e5278fcb5cfb6b42f7d191add296d0b66d78695be27697cba1151df",
     "crates/owned-vp8/src/segmentation.rs": "29e37289e8e9800f75b144b68b96e4965e3acf5283f5f872c3373dc5427638f1",
-    "crates/owned-vp8/src/textured.rs": "96bc59898dda36a3934894f2e7336a86cb0664ec9af754c67720b417b9399696",
+    "crates/owned-vp8/src/textured.rs": "d8d0f645ef412bc61fda9ebebb1f2c1c66814b5b710aefeb4fda68ec78a50e6b",
     "crates/owned-vp8/src/transform.rs": "fa418d388542f0a8b08b968b7ff7d4b0b30c5c7a2402e0bcaa49e9b6ab2a77a2",
     "scripts/build/build-owned-vp8-wasm.ts": "88e52077360da87e94062a6b5c61d79e8680afe93acb967da3006f620d56db66",
     "scripts/build/build-gif-scalar-wasm.ts": "02fe7cff73af81543d5b0541f928183b9326e404e3881cf04088d89e4d1998d5"
   },
   "artifact": {
-    "sha256": "32f3041081c6f0ee6be6cd3d020144f41e3e5c8dd516f0b713367784a30df1d4",
-    "rawBytes": 308935,
-    "gzipBytes": 106461,
+    "sha256": "14fda9650a2850f5ee6ce7d044c7f3ef02aa5662e3a571e2753e2af39dbbf403",
+    "rawBytes": 312639,
+    "gzipBytes": 107882,
     "gzipMethod": "gzip level 9, mtime 0",
     "initialLinearBytes": 1114112,
     "maxLinearBytes": 201326592
