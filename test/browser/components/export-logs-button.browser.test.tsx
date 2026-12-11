@@ -98,7 +98,12 @@ it('bounds rapid log exports and re-enables the button after the handoff window'
   const revoke = vi.fn();
   Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: create });
   Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revoke });
-  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  const filenames: string[] = [];
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+    this: HTMLAnchorElement
+  ) {
+    filenames.push(this.download);
+  });
   const container = document.createElement('div');
   document.body.append(container);
   disposeView = render(() => <ExportLogsButton />, container);
@@ -107,6 +112,7 @@ it('bounds rapid log exports and re-enables the button after the handoff window'
   button.click();
   button.dispatchEvent(new MouseEvent('click', { bubbles: true, altKey: true }));
   expect(create).toHaveBeenCalledTimes(2);
+  expect(filenames).toEqual([expect.stringMatching(/\.log$/), expect.stringMatching(/\.jsonl$/)]);
   expect(button.disabled).toBe(true);
   button.click();
   button.dispatchEvent(new MouseEvent('click', { bubbles: true }));

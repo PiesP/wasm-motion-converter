@@ -73,7 +73,7 @@
   "frameSkip.title": "智能跳帧",
   "frameSkip.tooltip": "在保持播放时长的同时减少相似帧。质量预设决定目标FPS。",
   "header.exportLogs": "导出日志",
-  "header.exportLogsTooltip": "导出日志（替代格式：JSONL）",
+  "header.exportLogsTooltip": "导出日志（按住 Alt 键点击可导出为 JSONL）",
   "lang.auto": "自动",
   "lang.select": "选择语言",
   "license.processingNote": "处理完全通过WebCodecs在您的浏览器中进行。",
