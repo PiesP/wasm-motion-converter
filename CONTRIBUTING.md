@@ -694,9 +694,10 @@ importing the alias map does not load the production source or service-worker li
 The browser-app preset lazily imports and creates Solid and Tailwind plugins for
 Vite execution, keeping metadata-only lint, format, check and task lookup lightweight.
 
-The [workspace catalog](pnpm-workspace.yaml) owns the Vite alias and reviewed
-peer allowances. On upgrades, check each caller's declared range against the
-bundled Vite version. Validate fresh resolution as well as frozen install
+The [workspace catalog](pnpm-workspace.yaml) pins the Vite+ CLI and its managed
+Vite package separately. On upgrades, check each caller's declared range
+against the bundled Vite version and keep strict peer validation enabled.
+Validate fresh resolution as well as frozen install
 because a migration lockfile can hide peer metadata conflicts.
 
 The maintained scope covers browser source, Node scripts, tests and helpers,
@@ -812,8 +813,8 @@ Vite+ owns the Vite, Vitest, coverage, and core-tool versions. Dependabot keeps
 `vite`, `vitest`, `@vitest/*`, and `@voidzero-dev/vite-plus-core`. Security updates
 and alerts remain visible. For a Vite+ update, select an exact stable release
 published at least 24 hours earlier and set `VERSION` to that release. Review
-the managed Vite alias, Vitest and coverage catalog entries, and exact
-peer-compatibility selectors against the bundled versions first. Perform a fresh
+the managed Vite alias, Vitest and coverage catalog entries, and existing
+targeted overrides against the bundled versions first. Perform a fresh
 strict dependency resolution and audit the full graph before running the pinned
 migrator, whose automatic install may rewrite the lockfile and workspace policy.
 Follow the [project upgrade guide](https://viteplus.dev/guide/upgrade-project): run
