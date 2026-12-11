@@ -354,6 +354,31 @@ describe('compiled scalar WASM and gifenc 1.0.3', () => {
     }
   });
 
+  it('writes a nine-bit end code after 127 distinct depth-7 indices', () => {
+    const indices = Uint8Array.from({ length: 127 }, (_, index) => index);
+    const imageData = runLzw(indices, 7);
+    // Clear and 127 literals occupy 128 bytes. The end code needs nine more bits.
+    expect(imageData).toEqual(Uint8Array.of(7, 130, 128, ...indices, 129, 0, 0));
+    expect(imageData).toEqual(referenceImageData(indices, 7));
+
+    const payload = imageData.subarray(2, -1);
+    let bitOffset = 0;
+    const readCode = (width: number) => {
+      if (bitOffset + width > payload.byteLength * 8) throw new Error('Truncated GIF LZW code');
+      let code = 0;
+      for (let bit = 0; bit < width; bit++, bitOffset++) {
+        code |= ((payload[bitOffset >> 3]! >> (bitOffset & 7)) & 1) << bit;
+      }
+      return code;
+    };
+    expect(readCode(8)).toBe(128);
+    // This stream contains only literals, so decoding needs no dictionary lookups.
+    const decoded = Uint8Array.from(indices, () => readCode(8));
+    expect(decoded).toEqual(indices);
+    expect(readCode(9)).toBe(129);
+    expect(bitOffset).toBe(1033);
+  });
+
   it('matches complete quantize/map/compress cycles for all presets and structured inputs', () => {
     const wasm = instantiate();
     for (const [width, height] of [
