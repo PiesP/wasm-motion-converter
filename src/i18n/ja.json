@@ -73,7 +73,7 @@
   "frameSkip.title": "スマートフレームスキップ",
   "frameSkip.tooltip": "再生時間を保ちながら類似フレームを減らします。品質プリセットが目標FPSを決めます。",
   "header.exportLogs": "ログをエクスポート",
-  "header.exportLogsTooltip": "ログをエクスポート（代替：JSONL形式）",
+  "header.exportLogsTooltip": "ログをエクスポート（Altキーを押しながらクリックするとJSONL形式）",
   "lang.auto": "自動",
   "lang.select": "言語を選択",
   "license.processingNote": "処理はWebCodecsを介してブラウザ内で完全に行われます。",

@@ -57,6 +57,25 @@ async function waitForAppReady(page: import('@playwright/test').Page) {
 // ══════════════════════════════════════════════════════════════════
 
 test.describe('i18n: Language switch updates UI text', () => {
+  for (const [locale, action] of Object.entries({
+    ar: /انقر مع الضغط على Alt.*JSONL/,
+    en: /Alt-click for JSONL/,
+    es: /haz clic con Alt.*JSONL/,
+    ja: /Altキーを押しながらクリック.*JSONL/,
+    ko: /Alt 키를 누른 채 클릭.*JSONL/,
+    'zh-CN': /按住 Alt 键点击.*JSONL/,
+  })) {
+    test(`explains the Alt-click log export action in ${locale}`, async ({ page }) => {
+      await page.addInitScript(
+        (value) => localStorage.setItem('dropconvert.locale', value),
+        locale
+      );
+      await page.goto('/');
+      await expect(page.locator('html')).toHaveAttribute('lang', locale);
+      await expect(page.getByTestId('export-logs-button')).toHaveAttribute('title', action);
+    });
+  }
+
   test('English text is visible by default', async ({ page }) => {
     await page.goto('/');
     await waitForAppReady(page);
