@@ -13,6 +13,7 @@ import {
 import { clearCanvasCache, planHalfScaleGifSource } from '@services/frame-utils';
 import { OwnedVp8MemoryAdmissionError } from '@services/owned-vp8-core';
 import { createStreamingWebpEncoder } from '@services/parallel-webp-encoder';
+import type { PresentationInterval } from '@services/presentation-timing';
 import type { EncodeTask, EncodeTaskResult, WebpWorkerPool } from '@services/worker-pool';
 import {
   BYTES_PER_MB,
@@ -2518,6 +2519,122 @@ describe('decoder-service', () => {
       }
       expect(globalBufferPool.totalActiveMemory).toBe(0);
     });
+
+    it.each(['shared WebP', 'ordinary', 'shared WebP Stop', 'shared WebP failure'] as const)(
+      'keeps a held presentation turn ordered and resumes a ready turn (%s)',
+      async (route) => {
+        vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+        FakeVideoFrame.controlledCopies = true;
+        const controller = new AbortController();
+        const firstDelivery = Promise.withResolvers<void>();
+        const events: string[] = [];
+        const delivered: { frame: number; presentation: PresentationInterval }[] = [];
+        let copied = 0;
+        const frameMemoryBudget =
+          route !== 'ordinary'
+            ? new WebpFrameMemoryBudget({
+                codedWidth: 8,
+                codedHeight: 8,
+                displayWidth: 8,
+                displayHeight: 8,
+                targetWidth: 8,
+                targetHeight: 8,
+                workerCount: 2,
+              })
+            : undefined;
+        const decoding = decodeFrames(
+          {
+            chunks: [
+              fixtureChunk(0, 11, { frameDuration: 100_000 }),
+              fixtureChunk(100_000, 22, { frameDuration: 100_000 }),
+            ],
+            config: { codec: 'vp09.00.10.08', codedWidth: 8, codedHeight: 8 },
+            duration: 0.2,
+            framerate: 10,
+            sourceTotalMs: 200,
+            totalFrames: 2,
+          },
+          {
+            width: 8,
+            height: 8,
+            pixelFormat: 'rgba',
+            stagedCopyLookahead: true,
+            frameMemoryBudget,
+            profileOperation: (operation) => {
+              if (operation !== 'pixelCopy') return;
+              const frame = copied++;
+              queueMicrotask(() => events.push(`after-copy:${frame}`));
+            },
+            onFrameAvailable: async (pixels, _duration, frame, _handoff, presentation) => {
+              events.push(`deliver:${frame}`);
+              delivered.push({ frame, presentation });
+              try {
+                const level = frame === 0 ? 11 : 22;
+                expect(pixels).toEqual(
+                  Uint8Array.from({ length: 8 * 8 * 4 }, (_, i) => (i % 4 === 3 ? 255 : level))
+                );
+                if (frame === 0) await firstDelivery.promise;
+              } finally {
+                globalBufferPool.release(pixels);
+              }
+            },
+          },
+          controller.signal
+        );
+
+        try {
+          await vi.waitFor(() => expect(FakeVideoFrame.copyStarts).toEqual([0]));
+          FakeVideoFrame.copyResolvers.get(0)?.();
+          await vi.waitFor(() => expect(FakeVideoFrame.copyStarts).toEqual([0, 100_000]));
+          const firstEvents = frameMemoryBudget
+            ? ['deliver:0', 'after-copy:0']
+            : ['after-copy:0', 'deliver:0'];
+          expect(events).toEqual(firstEvents);
+
+          FakeVideoFrame.copyResolvers.get(100_000)?.();
+          await vi.waitFor(() => expect(events).toEqual([...firstEvents, 'after-copy:1']));
+          const heldTargetBytes = (frameMemoryBudget?.targetTaskBytes ?? 0) * 2;
+          if (frameMemoryBudget) {
+            expect(frameMemoryBudget.usage.targetBytes).toBe(heldTargetBytes);
+          }
+          if (route === 'shared WebP Stop') {
+            const settlement = expect(decoding).rejects.toMatchObject({ name: 'AbortError' });
+            controller.abort();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(frameMemoryBudget?.usage.targetBytes).toBe(heldTargetBytes);
+            firstDelivery.resolve();
+            await settlement;
+          } else if (route === 'shared WebP failure') {
+            const settlement = expect(decoding).rejects.toThrow('fixture delivery failed');
+            firstDelivery.reject(new Error('fixture delivery failed'));
+            await settlement;
+          } else {
+            firstDelivery.resolve();
+            await expect(decoding).resolves.toMatchObject({ selectedFrames: 2 });
+            expect(events).toEqual([...firstEvents, 'after-copy:1', 'deliver:1']);
+          }
+          expect(delivered).toEqual(
+            route === 'shared WebP Stop' || route === 'shared WebP failure'
+              ? [{ frame: 0, presentation: { startUs: 0, endUs: 100_000 } }]
+              : [
+                  { frame: 0, presentation: { startUs: 0, endUs: 100_000 } },
+                  { frame: 1, presentation: { startUs: 100_000, endUs: 200_000 } },
+                ]
+          );
+          for (const frame of FakeVideoFrame.instances) {
+            expect(frame.close).toHaveBeenCalledOnce();
+          }
+          expect(globalBufferPool.totalActiveMemory).toBe(0);
+          expect(frameMemoryBudget?.usage.targetBytes ?? 0).toBe(0);
+        } finally {
+          controller.abort();
+          firstDelivery.resolve();
+          for (const resolve of FakeVideoFrame.copyResolvers.values()) resolve();
+          await decoding.catch(() => undefined);
+          frameMemoryBudget?.dispose();
+        }
+      }
+    );
 
     it('submits two encoder tasks concurrently through sequential awaited decoder callbacks', async () => {
       vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
