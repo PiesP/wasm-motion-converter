@@ -73,7 +73,7 @@
   "frameSkip.title": "스마트 프레임 스킵",
   "frameSkip.tooltip": "재생 시간은 유지하면서 비슷한 프레임을 줄입니다. 품질 프리셋이 목표 FPS를 정합니다.",
   "header.exportLogs": "로그 내보내기",
-  "header.exportLogsTooltip": "로그 내보내기 (대체: JSONL 형식)",
+  "header.exportLogsTooltip": "로그 내보내기 (Alt 키를 누른 채 클릭하면 JSONL 형식)",
   "lang.auto": "자동",
   "lang.select": "언어 선택",
   "license.processingNote": "처리는 WebCodecs를 통해 브라우저에서 완전히 이루어집니다.",

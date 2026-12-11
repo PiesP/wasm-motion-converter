@@ -73,7 +73,7 @@
   "frameSkip.title": "Smart Frame Skip",
   "frameSkip.tooltip": "Reduces similar frames while preserving playback duration. The quality preset sets the target FPS.",
   "header.exportLogs": "Export logs",
-  "header.exportLogsTooltip": "Export logs (Alt: JSONL format)",
+  "header.exportLogsTooltip": "Export logs (Alt-click for JSONL format)",
   "lang.auto": "Auto",
   "lang.select": "Select language",
   "license.processingNote": "Processing happens entirely in your browser via WebCodecs.",
