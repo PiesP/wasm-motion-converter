@@ -73,7 +73,7 @@
   "frameSkip.title": "Omisión inteligente de fotogramas",
   "frameSkip.tooltip": "Reduce fotogramas similares conservando la duración. El ajuste de calidad fija los FPS objetivo.",
   "header.exportLogs": "Exportar registros",
-  "header.exportLogsTooltip": "Exportar registros (formato JSONL)",
+  "header.exportLogsTooltip": "Exportar registros (haz clic con Alt para usar el formato JSONL)",
   "lang.auto": "Automático",
   "lang.select": "Seleccionar idioma",
   "license.processingNote": "El procesamiento ocurre completamente en su navegador a través de WebCodecs.",
