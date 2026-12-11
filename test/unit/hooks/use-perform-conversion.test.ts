@@ -285,6 +285,62 @@ describe('handleConvert conversion ownership', () => {
     expect(mocks.runConversionPipeline).toHaveBeenCalledTimes(2);
   });
 
+  it('retains run ownership across a held WebP header read and publishes the retry Blob', async () => {
+    mocks.settings = { ...mocks.settings, format: 'webp' };
+    mocks.validateVideoDuration.mockResolvedValue({ duration: 1_000, warnings: [] });
+
+    const header = Uint8Array.fromHex('52494646080000005745425056503820');
+    const stoppedBlob = new Blob([header], { type: 'image/webp' });
+    const retryBlob = new Blob([header], { type: 'image/webp' });
+    const prefix = stoppedBlob.slice(0, 16);
+    const prefixBytes = await prefix.arrayBuffer();
+    const readingPrefix = Promise.withResolvers<void>();
+    const releasePrefix = Promise.withResolvers<void>();
+    vi.spyOn(prefix, 'arrayBuffer').mockImplementationOnce(async () => {
+      readingPrefix.resolve();
+      await releasePrefix.promise;
+      return prefixBytes;
+    });
+    const stoppedSlice = vi.spyOn(stoppedBlob, 'slice').mockReturnValueOnce(prefix);
+    const retrySlice = vi.spyOn(retryBlob, 'slice');
+    const fullRead = vi.spyOn(retryBlob, 'arrayBuffer');
+    mocks.runConversionPipeline.mockResolvedValueOnce(stoppedBlob).mockResolvedValueOnce(retryBlob);
+
+    const runtime = createRuntime();
+    const first = handleConvert(runtime, localizedProgressT);
+    try {
+      await Promise.race([readingPrefix.promise, first]);
+      expect(stoppedSlice).toHaveBeenCalledExactlyOnceWith(0, 16);
+      handleCancelConversion(runtime);
+      expect(mocks.appState).toBe('cancelling');
+
+      const blocked = handleConvert(runtime, localizedProgressT);
+      expect(mocks.runConversionPipeline).toHaveBeenCalledTimes(1);
+      expect(mocks.transitionToState).not.toHaveBeenCalledWith('done');
+
+      releasePrefix.resolve();
+      await Promise.all([first, blocked]);
+      expect(mocks.appState).toBe('idle');
+      expect(mocks.setConversionResults.mock.calls).toEqual([[[]]]);
+      expect(mocks.transitionToState).not.toHaveBeenCalledWith('done');
+
+      await handleConvert(runtime, localizedProgressT);
+      expect(mocks.runConversionPipeline).toHaveBeenCalledTimes(2);
+      expect(retrySlice).toHaveBeenCalledExactlyOnceWith(0, 16);
+      expect(fullRead).not.toHaveBeenCalled();
+      const results = mocks.setConversionResults.mock.lastCall?.[0];
+      expect(results).toHaveLength(1);
+      expect(results?.[0]?.outputBlob).toBe(retryBlob);
+      expect(mocks.transitionToState.mock.calls.filter(([state]) => state === 'done')).toHaveLength(
+        1
+      );
+    } finally {
+      releasePrefix.resolve();
+      await first;
+      runtime.dispose();
+    }
+  });
+
   it.each(['cancellation', 'new-file revision'] as const)(
     'discards a result invalidated by %s at the final rendering microtask',
     async (reason) => {

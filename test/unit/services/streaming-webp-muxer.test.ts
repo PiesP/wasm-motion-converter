@@ -20,6 +20,32 @@ function dummyBitstream(size = 100, seed = 0): Uint8Array {
 }
 
 describe('StreamingWebpMuxer', () => {
+  it('publishes the exact animated bytes without reading back the Blob', async () => {
+    const operations: string[] = [];
+    const createMuxer = () => {
+      const muxer = new StreamingWebpMuxer(
+        16,
+        16,
+        undefined,
+        (operation) => {
+          operations.push(operation);
+        },
+        3
+      );
+      const profile = Uint8Array.of(1, 2, 3);
+      muxer.addFrame(dummyBitstream(101, 3), 100, profile);
+      muxer.addFrame(dummyBitstream(100, 9), 200, profile);
+      return muxer;
+    };
+
+    const blob = createMuxer().finishBlob();
+    expect(blob.type).toBe('image/webp');
+    expect(operations).toContain('muxFinalization');
+    expect(operations).not.toContain('outputCopy');
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(await createMuxer().finish());
+    expect(operations.filter((operation) => operation === 'outputCopy')).toHaveLength(1);
+  });
+
   it.each([0, 1, 2, 3, 10, 65535])(
     'writes total playback count %i without changing frame data',
     async (count) => {
