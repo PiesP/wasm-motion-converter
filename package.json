@@ -25,8 +25,8 @@
     "predev": "vp run build:owned-wasm",
     "lint": "vp lint . --deny-warnings",
     "lint:fix": "vp lint . --fix --deny-warnings",
-    "fmt": "vp fmt --check src scripts test tooling worker validation/windows .github/actions public/404.html public/cdn-integrity.json index.html package.json playwright.config.ts tsconfig.json tsconfig.node.json vite.config.ts vitest.config.ts",
-    "fmt:fix": "vp fmt --write src scripts test tooling worker validation/windows .github/actions public/404.html public/cdn-integrity.json index.html package.json playwright.config.ts tsconfig.json tsconfig.node.json vite.config.ts vitest.config.ts",
+    "fmt": "vp fmt --check src scripts test tooling worker validation/windows .github/actions public/404.html public/cdn-integrity.json index.html cloudflare.config.ts wrangler.config.ts package.json playwright.config.ts tsconfig.json tsconfig.node.json vite.config.ts vitest.config.ts",
+    "fmt:fix": "vp fmt --write src scripts test tooling worker validation/windows .github/actions public/404.html public/cdn-integrity.json index.html cloudflare.config.ts wrangler.config.ts package.json playwright.config.ts tsconfig.json tsconfig.node.json vite.config.ts vitest.config.ts",
     "fmt:check": "vp run fmt",
     "check": "vp check --no-fmt --no-lint",
     "typecheck": "vp run check",
@@ -85,6 +85,7 @@
     "@types/node": "26.6.11",
     "@vitest/browser-playwright": "catalog:",
     "@vitest/coverage-v8": "catalog:",
+    "cf": "1.1.0",
     "gifenc": "1.0.3",
     "magic-string": "1.4.5",
     "mediabunny": "1.66.5",
@@ -95,6 +96,7 @@
     "vite-plugin-solid": "2.11.17",
     "vite-plus": "catalog:",
     "vitest": "catalog:",
-    "wasm-webp": "0.1.0"
+    "wasm-webp": "0.1.0",
+    "wrangler": "4.173.1"
   }
 }

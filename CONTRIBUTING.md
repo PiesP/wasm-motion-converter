@@ -251,15 +251,17 @@ Pages project, whose public subdomain is `wasm-motion-converter.pages.dev`.
 Git integration, the production/preview controls, build image, install switch,
 build cache and Web Analytics injection are provider settings; `wrangler.toml`
 owns the Pages name, output directory, compatibility date and declared variables.
-The project does not install the Wrangler CLI: no maintained package script, CI
-job, local preview or deployment step calls it. Git-integrated Pages consumes
-the tracked [Wrangler configuration](https://developers.cloudflare.com/pages/functions/wrangler-configuration/)
-and runs the source-build command independently of a checkout CLI. The
-installed-Wrangler build-environment projection in [#291](https://github.com/PiesP/wasm-motion-converter/pull/291)
-was a one-off diagnostic; the source-build bootstrap receipt and provider log
-remain the ongoing checks. An occasional CLI investigation should use an
-explicitly reviewed, pinned tool for that investigation, not an implicit download
-in project scripts.
+Git-integrated Pages consumes the tracked [Wrangler configuration](https://developers.cloudflare.com/pages/functions/wrangler-configuration/)
+and runs the source-build command independently of the checkout CLI.
+
+For local static asset packaging, run `vp run build:ci` followed by
+`vp exec cf build`. The pinned cf CLI reads `cloudflare.config.ts` for the
+site name, compatibility date and custom 404 behavior. Its Wrangler bundler
+reads `wrangler.config.ts` to package the existing `dist/` under
+`.cloudflare/output/`. Keep the name, date and output path aligned with
+`wrangler.toml`. The Pages install variables belong only to the source build.
+`cf deploy` targets Workers and is outside this Pages delivery workflow.
+
 Keep previews disabled unless a separate change approves their intended layout.
 Cloudflare Pages is the only distribution channel for new builds. Merge changes
 through the protected `master` branch. Version tags, GitHub Releases, and
