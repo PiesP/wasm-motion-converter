@@ -52,9 +52,11 @@ export function useTabGifResult(t: TFunction) {
     setEnabled(false);
   };
   onMount(() => {
-    session = createGifDocumentResult();
+    const openSession = () =>
+      createGifDocumentResult((sourceName) => setName(resultDownloadName(sourceName, 'image/gif')));
+    session = openSession();
     const restore = (event: PageTransitionEvent) => {
-      if (event.persisted && !session) session = createGifDocumentResult();
+      if (event.persisted && !session) session = openSession();
     };
     window.addEventListener('pagehide', expire);
     window.addEventListener('pageshow', restore);
@@ -106,7 +108,6 @@ export function useTabGifResult(t: TFunction) {
   const convert: ConvertTabGif = async (file, ...args) => {
     const owner = session;
     if (!owner || job()) throw new Error(t('tabGif.failed'));
-    setName(resultDownloadName(file.name, 'image/gif'));
     let selected: GifJob;
     try {
       selected = await owner.convert(file, ...args);
