@@ -119,7 +119,7 @@ export class WorkerPipelineError extends Error {
  * @param options - Conversion options (format, quality, scale, etc.)
  * @param onProgress - Progress callback (throttled to ~100ms)
  * @param signal - Abort signal for cancellation
- * @returns Promise resolving to the output GIF Blob or owned ArrayBuffer
+ * @returns The persisted byte count for a document GIF, otherwise a GIF Blob or owned ArrayBuffer
  */
 export function runPipelineViaWorker(
   input: ArrayBuffer | Blob,
