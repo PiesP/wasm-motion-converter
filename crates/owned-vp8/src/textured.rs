@@ -780,7 +780,11 @@ impl CoeffContexts {
         )?;
         Ok(rate.cost)
     }
-    fn measure_uv(&self, block: &Macroblock, mx: usize) -> Result<u64, EncodeError> {
+    fn measure_uv(
+        &self,
+        [u_coefficients, v_coefficients]: ChromaCoefficients<'_>,
+        mx: usize,
+    ) -> Result<u64, EncodeError> {
         let mut rate = RateCounter::default();
         let mut u = [false; 2];
         u.copy_from_slice(&self.u[mx * 2..mx * 2 + 2]);
@@ -788,8 +792,8 @@ impl CoeffContexts {
         v.copy_from_slice(&self.v[mx * 2..mx * 2 + 2]);
         let mut left_u = self.left_u;
         let mut left_v = self.left_v;
-        encode_macroblock_coeffs(&mut rate, &block.u, 2, &mut u, &mut left_u, 0, 2)?;
-        encode_macroblock_coeffs(&mut rate, &block.v, 2, &mut v, &mut left_v, 0, 2)?;
+        encode_macroblock_coeffs(&mut rate, u_coefficients, 2, &mut u, &mut left_u, 0, 2)?;
+        encode_macroblock_coeffs(&mut rate, v_coefficients, 2, &mut v, &mut left_v, 0, 2)?;
         Ok(rate.cost)
     }
     fn encode_coefficients(
@@ -812,6 +816,10 @@ impl CoeffContexts {
     }
 }
 impl Macroblock {
+    fn has_luma_coefficients(&self) -> bool {
+        self.y.iter().flatten().chain(&self.y2).any(|&c| c != 0)
+    }
+
     fn skip(&self) -> bool {
         self.y
             .iter()
@@ -820,6 +828,12 @@ impl Macroblock {
             .all(|v| v.iter().all(|&c| c == 0))
             && self.y2.iter().all(|&c| c == 0)
     }
+}
+
+type ChromaCoefficients<'a> = [&'a [[i16; 16]; 4]; 2];
+
+fn has_chroma_coefficients(planes: ChromaCoefficients<'_>) -> bool {
+    planes.into_iter().flatten().flatten().any(|&c| c != 0)
 }
 
 struct LumaCandidate {
@@ -1897,7 +1911,7 @@ fn make_uv(
         distortion,
     }
 }
-fn write_modes(
+fn write_luma_modes(
     sink: &mut impl BoolSink,
     block: &Macroblock,
     mx: usize,
@@ -1923,7 +1937,7 @@ fn write_modes(
             }
         }
     }
-    write_uv_mode(sink, block.uv_mode)
+    Ok(())
 }
 
 fn write_macroblock_header(
@@ -1943,7 +1957,8 @@ fn write_macroblock_header(
     if let Some(probability) = skip_probability {
         sink.write(probability, skipped)?;
     }
-    write_modes(sink, block, mx, above, left)
+    write_luma_modes(sink, block, mx, above, left)?;
+    write_uv_mode(sink, block.uv_mode)
 }
 
 #[derive(Default)]
@@ -1957,6 +1972,38 @@ impl BoolSink for HeaderRateCounter {
         self.rate.write(probability, bit)?;
         self.symbols.write(probability, bit)
     }
+}
+
+impl HeaderRateCounter {
+    fn with_uv_mode(&self, mode: u8) -> Result<Self, EncodeError> {
+        let mut header = Self {
+            rate: RateCounter {
+                cost: self.rate.cost,
+            },
+            symbols: SymbolCounter {
+                count: self.symbols.count,
+            },
+        };
+        write_uv_mode(&mut header, mode)?;
+        Ok(header)
+    }
+}
+
+fn estimated_luma_header(
+    block: &Macroblock,
+    segment_id: u8,
+    mx: usize,
+    above: &[u8],
+    left: &[u8; 4],
+    segments: SegmentConfig,
+) -> Result<HeaderRateCounter, EncodeError> {
+    let mut header = HeaderRateCounter::default();
+    segments.write_id(&mut header, segment_id)?;
+    // Before skip statistics are frozen, both skip flags cost one symbol at
+    // probability 128. The actual writer still emits the selected flag.
+    header.bit(false)?;
+    write_luma_modes(&mut header, block, mx, above, left)?;
+    Ok(header)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1977,7 +2024,36 @@ fn selected_cost(
     // Mode search precedes frozen frame statistics; its skip rate proposal is
     // the current syntax default, while counting and emission share the final.
     write_macroblock_header(&mut header, block, mx, above, left, segments, Some(128))?;
-    if block.i16 && header.symbols.count > MAX_I16_HEADER_SYMBOLS {
+    selected_cost_with_header(
+        block,
+        [&block.u, &block.v],
+        !block.skip(),
+        mx,
+        contexts,
+        distortion,
+        lambda,
+        budget,
+        luma_cost,
+        uv_cost,
+        header,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selected_cost_with_header(
+    luma: &Macroblock,
+    chroma: ChromaCoefficients<'_>,
+    has_coefficients: bool,
+    mx: usize,
+    contexts: &CoeffContexts,
+    distortion: u64,
+    lambda: u64,
+    budget: &HeaderBudget,
+    luma_cost: &mut Option<u64>,
+    uv_cost: &mut Option<u64>,
+    header: HeaderRateCounter,
+) -> Result<Option<u64>, EncodeError> {
+    if luma.i16 && header.symbols.count > MAX_I16_HEADER_SYMBOLS {
         return Err(EncodeError::InvalidInput);
     }
     if !budget.fits_symbols(header.symbols.count)? {
@@ -1986,13 +2062,11 @@ fn selected_cost(
     // The whole macroblock skip suppresses every coefficient token. Otherwise
     // even an all-zero plane pays for its EOB tokens, independently of the
     // other plane. Cache only after the header has passed its budget guard.
-    let coefficient_cost = if block.skip() {
-        0
-    } else {
+    let coefficient_cost = if has_coefficients {
         let y = match *luma_cost {
             Some(cost) => cost,
             None => {
-                let cost = contexts.measure_luma(block, mx)?;
+                let cost = contexts.measure_luma(luma, mx)?;
                 *luma_cost = Some(cost);
                 cost
             }
@@ -2000,12 +2074,14 @@ fn selected_cost(
         let uv = match *uv_cost {
             Some(cost) => cost,
             None => {
-                let cost = contexts.measure_uv(block, mx)?;
+                let cost = contexts.measure_uv(chroma, mx)?;
                 *uv_cost = Some(cost);
                 cost
             }
         };
         y + uv
+    } else {
+        0
     };
     let cost = header.rate.cost + coefficient_cost;
     Ok(Some(distortion * 256 + lambda * cost))
@@ -3927,6 +4003,10 @@ fn analyze_one(
         0
     };
     let mut uv_costs = [None; 4];
+    let uv_coefficients: [_; 4] = std::array::from_fn(|ui| {
+        let chroma = [&uv[ui].u, &uv[ui].v];
+        (chroma, has_chroma_coefficients(chroma))
+    });
     let score_luma_distortion = |luma_candidate: &LumaCandidate| {
         let mut distortion = luma_candidate.distortion;
         if luma_bias && source_class == segmentation::CHROMATIC_FLAT {
@@ -3944,31 +4024,30 @@ fn analyze_one(
     };
     for (li, luma_candidate) in luma.iter().enumerate() {
         let luma_distortion = score_luma_distortion(luma_candidate);
+        let luma_has_coefficients = luma_candidate.block.has_luma_coefficients();
+        let luma_header = estimated_luma_header(
+            &luma_candidate.block,
+            segment_id,
+            mx,
+            above_modes,
+            left_modes,
+            segments,
+        )?;
         for (ui, uv_candidate) in uv.iter().enumerate() {
-            let candidate = Macroblock {
-                y: luma_candidate.block.y,
-                y2: luma_candidate.block.y2,
-                i16: luma_candidate.block.i16,
-                y_mode: luma_candidate.block.y_mode,
-                b_modes: luma_candidate.block.b_modes,
-                uv_mode: ui as u8,
-                segment_id,
-                u: uv_candidate.u,
-                v: uv_candidate.v,
-            };
+            let (chroma, chroma_has_coefficients) = uv_coefficients[ui];
             let distortion = luma_distortion + uv_candidate.distortion;
-            let Some(score) = selected_cost(
-                &candidate,
+            let Some(score) = selected_cost_with_header(
+                &luma_candidate.block,
+                chroma,
+                luma_has_coefficients || chroma_has_coefficients,
                 mx,
                 coeff_contexts,
-                above_modes,
-                left_modes,
                 distortion,
                 lambda,
-                segments,
                 header_budget,
                 &mut luma_costs[li],
                 &mut uv_costs[ui],
+                luma_header.with_uv_mode(ui as u8)?,
             )?
             else {
                 continue;
@@ -3976,7 +4055,10 @@ fn analyze_one(
             if best.is_none_or(|previous| score < previous.0) {
                 best = Some((score, li, ui));
             }
-            if sparse_i16_trial && candidate.i16 && best_i16.is_none_or(|(last, _)| score < last) {
+            if sparse_i16_trial
+                && luma_candidate.block.i16
+                && best_i16.is_none_or(|(last, _)| score < last)
+            {
                 best_i16 = Some((score, li));
             }
             // Trials own only stack/tile state. No committed neighbor,
@@ -4019,25 +4101,29 @@ fn analyze_one(
             ui..ui + 1
         };
         let luma_distortion = score_luma_distortion(compact);
+        let luma_has_coefficients = compact.block.has_luma_coefficients();
+        let luma_header = estimated_luma_header(
+            &compact.block,
+            segment_id,
+            mx,
+            above_modes,
+            left_modes,
+            segments,
+        )?;
         for alternative_ui in modes {
-            let chroma = &uv[alternative_ui];
-            let mut candidate = compact.block;
-            candidate.uv_mode = alternative_ui as u8;
-            candidate.segment_id = segment_id;
-            candidate.u = chroma.u;
-            candidate.v = chroma.v;
-            if let Some(alternative) = selected_cost(
-                &candidate,
+            let (chroma, chroma_has_coefficients) = uv_coefficients[alternative_ui];
+            if let Some(alternative) = selected_cost_with_header(
+                &compact.block,
+                chroma,
+                luma_has_coefficients || chroma_has_coefficients,
                 mx,
                 coeff_contexts,
-                above_modes,
-                left_modes,
-                luma_distortion + chroma.distortion,
+                luma_distortion + uv[alternative_ui].distortion,
                 lambda,
-                segments,
                 header_budget,
                 &mut compact_cost,
                 &mut uv_costs[alternative_ui],
+                luma_header.with_uv_mode(alternative_ui as u8)?,
             )? {
                 if alternative < score {
                     score = alternative;
@@ -11054,11 +11140,29 @@ mod tests {
                             budget.fixed_symbols_and_tail + MAX_I16_HEADER_SYMBOLS + slack;
                         let mut luma_costs = [None; 5];
                         let mut uv_costs = [None; 4];
+                        let chroma_blocks: [_; 4] =
+                            std::array::from_fn(|ui| candidate(0, ui, segment_id));
+                        let chroma_coefficients: [_; 4] = std::array::from_fn(|ui| {
+                            let chroma = [&chroma_blocks[ui].u, &chroma_blocks[ui].v];
+                            (chroma, has_chroma_coefficients(chroma))
+                        });
                         let mut factored_best = None;
                         let mut reference_best = None;
                         for (li, &source_li) in luma_indices.iter().enumerate() {
+                            let luma_block = candidate(source_li, 0, segment_id);
+                            let luma_has_coefficients = luma_block.has_luma_coefficients();
+                            let luma_header = estimated_luma_header(
+                                &luma_block,
+                                segment_id,
+                                0,
+                                &above,
+                                &left,
+                                segments,
+                            )
+                            .unwrap();
                             for (ui, uv_cost) in uv_costs.iter_mut().enumerate() {
                                 let block = candidate(source_li, ui, segment_id);
+                                let (chroma, chroma_has_coefficients) = chroma_coefficients[ui];
                                 let distortion = if lambda == 0 {
                                     0
                                 } else {
@@ -11068,20 +11172,30 @@ mod tests {
                                     &block, 0, &contexts, &above, &left, distortion, lambda,
                                     segments, &budget,
                                 );
-                                let factored = selected_cost(
-                                    &block,
+                                let factored = selected_cost_with_header(
+                                    &luma_block,
+                                    chroma,
+                                    luma_has_coefficients || chroma_has_coefficients,
                                     0,
                                     &contexts,
-                                    &above,
-                                    &left,
                                     distortion,
                                     lambda,
-                                    segments,
                                     &budget,
                                     &mut luma_costs[li],
                                     uv_cost,
+                                    luma_header.with_uv_mode(block.uv_mode).unwrap(),
                                 );
-                                assert_eq!(factored, reference, "policy={policy} pattern={pattern} segmented={segmented} slack={slack} li={li} ui={ui}");
+                                assert_eq!(
+                                    factored, reference,
+                                    "policy={policy} pattern={pattern} segmented={segmented} slack={slack} li={li} ui={ui}"
+                                );
+                                if source_li == 0 && ui == 0 {
+                                    assert!(block.skip());
+                                    assert_eq!((luma_costs[li], *uv_cost), (None, None));
+                                }
+                                if matches!(factored, Ok(Some(_))) && !block.skip() {
+                                    assert!(luma_costs[li].is_some() && uv_cost.is_some());
+                                }
                                 if let Some(score) = reference.unwrap() {
                                     if reference_best
                                         .is_none_or(|best: (u64, usize, usize)| score < best.0)
@@ -11126,6 +11240,9 @@ mod tests {
         )
         .unwrap();
         budget.limit = budget.fixed_symbols_and_tail + 2 * MAX_I16_HEADER_SYMBOLS;
+        let luma_header = estimated_luma_header(&block, 0, 0, &above, &left, segments).unwrap();
+        let chroma = [&block.u, &block.v];
+        let has_coefficients = block.has_luma_coefficients() || has_chroma_coefficients(chroma);
         let mut luma_cost = None;
         let mut uv_cost = None;
         let evaluate =
@@ -11134,9 +11251,18 @@ mod tests {
                     selected_cost_reference(
                         &block, 0, &contexts, &above, &left, 0, 225, segments, budget,
                     ),
-                    selected_cost(
-                        &block, 0, &contexts, &above, &left, 0, 225, segments, budget, luma_cost,
+                    selected_cost_with_header(
+                        &block,
+                        chroma,
+                        has_coefficients,
+                        0,
+                        &contexts,
+                        0,
+                        225,
+                        budget,
+                        luma_cost,
                         uv_cost,
+                        luma_header.with_uv_mode(block.uv_mode).unwrap(),
                     ),
                 )
             };
@@ -11153,6 +11279,8 @@ mod tests {
                 Err(EncodeError::InvalidInput)
             )
         );
+        assert!(luma_cost.is_some());
+        assert!(uv_cost.is_none());
         assert_eq!(contexts, CoeffContexts::new(1));
     }
 
