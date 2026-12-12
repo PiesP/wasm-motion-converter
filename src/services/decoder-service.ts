@@ -723,6 +723,8 @@ export async function decodeFrames(
   // Presentation decisions and encoder delivery remain ordered. WebP callers
   // may opt into one staged copy lookahead, bounded separately below.
   let orderedProcessingTail: Promise<void> = Promise.resolve();
+  // Every turn releases after its predecessor, including discarded frames.
+  let settledProcessingTail = orderedProcessingTail;
   let stagedCopyTail: Promise<void> = Promise.resolve();
 
   logger.info('decoders', 'VideoDecoder configured', {
@@ -1036,9 +1038,10 @@ export async function decodeFrames(
 
         const previousProcessing = orderedProcessingTail;
         let releaseProcessing!: () => void;
-        orderedProcessingTail = new Promise<void>((resolve) => {
+        const processing = new Promise<void>((resolve) => {
           releaseProcessing = resolve;
         });
+        orderedProcessingTail = processing;
         const previousStagedCopy = stagedCopyTail;
         const stagedTargetSlotLimit: 1 | 2 = stagedLookaheadEnabled ? 2 : 1;
         let resolveStagedCopy!: () => void;
@@ -1161,7 +1164,11 @@ export async function decodeFrames(
               closeSourceFrame();
               releaseSourceReservation();
             }
-            await previousProcessing;
+            // Shared WebP credit still gates the copy. If the preceding
+            // presentation turn released during that work, there is no wait.
+            if (!frameMemoryBudget || settledProcessingTail !== previousProcessing) {
+              await previousProcessing;
+            }
             enteredOrderedProcessing = true;
             if (signal?.aborted || discardStagedOutputs || hasProcessingFailure()) {
               const discardedPixels = pixelData;
@@ -1375,6 +1382,7 @@ export async function decodeFrames(
             } else if (stagedTargetActive) {
               releaseStagedTarget();
             }
+            settledProcessingTail = processing;
             releaseProcessing();
             try {
               closeSourceFrame();
