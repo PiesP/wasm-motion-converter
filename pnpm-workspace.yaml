@@ -6,6 +6,10 @@ overrides:
 
 # Fail closed on unreviewed dependency scripts and exotic transitive sources.
 strictDepBuilds: true
+# Cloudflare CLI uses the platform binaries supplied by optional dependencies.
+allowBuilds:
+  esbuild: false
+  workerd: false
 blockExoticSubdeps: true
 
 engineStrict: true
