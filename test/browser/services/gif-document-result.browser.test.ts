@@ -85,6 +85,44 @@ describe('document-owned GIF result', () => {
     expect(await original.current()).toBeUndefined();
   });
 
+  it('recovers its published GIF when the Worker reply is lost', async () => {
+    producer.mockImplementationOnce(async (owner) => {
+      await publish(owner);
+      throw new Error('Worker reply lost');
+    });
+    const doc = enter();
+    const job = await convert(doc);
+    expect(job).toMatchObject({ phase: 'ready', bytes: 3 });
+    expect(await (await doc.prepareDownload(job)).text()).toBe('GIF');
+    await doc.discard(job);
+  });
+
+  it.each([0, 2])('rejects a conflicting byte count after %i failed reads', async (failures) => {
+    const reads = vi.spyOn(IDBObjectStore.prototype, 'get');
+    producer.mockImplementationOnce(async (owner) => {
+      const bytes = await publish(owner);
+      for (let i = 0; i < failures; i++) {
+        reads.mockImplementationOnce(() => {
+          throw new DOMException('Temporary read failure', 'UnknownError');
+        });
+      }
+      return bytes + 1;
+    });
+    const doc = enter();
+    try {
+      await expect(convert(doc)).rejects.toThrow('Stored GIF byte count differs');
+    } finally {
+      reads.mockRestore();
+    }
+    const retained = await doc.current();
+    expect(retained).toMatchObject({ phase: 'ready', bytes: 3 });
+    await expect(convert(enter())).rejects.toThrow(/another document/i);
+    expect(await (await doc.prepareDownload(retained!)).text()).toBe('GIF');
+    await doc.discard(retained!);
+    producer.mockImplementationOnce(publish);
+    await doc.discard(await convert(doc));
+  });
+
   it('never adopts a partial, erases the orphan on a later visit and leaves experimental jobs alone', async () => {
     const opened = vi.spyOn(indexedDB, 'open');
     try {
