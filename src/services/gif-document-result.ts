@@ -49,7 +49,7 @@ async function collectOnVisit() {
 }
 
 /** A cooperative same-origin owner that never exposes a result from a previous Document. */
-export function createGifDocumentResult() {
+export function createGifDocumentResult(onReserved?: (sourceName: string) => void) {
   const lifetime = new AbortController();
   // A failed opportunistic cleanup is retried before the next conversion is admitted.
   const visited = collectOnVisit().catch(() => undefined);
@@ -174,6 +174,8 @@ export function createGifDocumentResult() {
       lifetime.signal.throwIfAborted();
       identity = writer.identity;
       reserved = true;
+      // A later attempt may recover this generation before it can reserve its own slot.
+      onReserved?.(file.name);
       running.throwIfAborted();
       reportedBytes = await runPipelineViaWorker(
         file,
