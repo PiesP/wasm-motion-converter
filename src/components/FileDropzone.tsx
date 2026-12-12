@@ -36,6 +36,7 @@ interface FileDropzoneProps {
   memoryUsage?: (string | null) | undefined;
   subPhaseLabel?: string | undefined;
   previewUrl?: (string | null) | undefined;
+  suppressBusyPreview?: boolean | undefined;
   phase?: ('demuxing' | 'decoding' | 'encoding' | 'assembling') | undefined;
   outputFrames?: number | undefined;
   fileName?: string | undefined;
@@ -67,6 +68,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
     'memoryUsage',
     'subPhaseLabel',
     'previewUrl',
+    'suppressBusyPreview',
     'phase',
     'outputFrames',
     'fileName',
@@ -397,7 +399,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
             </Show>
 
             {/* Video preview thumbnail during conversion */}
-            <Show when={hasFile() && local.previewUrl}>
+            <Show when={hasFile() && local.previewUrl && !local.suppressBusyPreview}>
               <div class="relative mx-auto w-full max-w-xs overflow-hidden rounded-lg bg-black">
                 <video
                   ref={bindPreviewSource}
@@ -490,6 +492,11 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
                   <video
                     ref={(element) => {
                       previewVideoElement = element;
+                      onCleanup(() => {
+                        if (previewVideoElement !== element) return;
+                        stopSelectionPreview();
+                        previewVideoElement = undefined;
+                      });
                       bindPreviewSource(element);
                     }}
                     id="selection-preview-video"

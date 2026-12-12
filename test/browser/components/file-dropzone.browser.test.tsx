@@ -124,6 +124,89 @@ describe('FileDropzone', () => {
     }
   });
 
+  it('retires only the previous selection video when a busy conversion suppresses preview', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const [busy, setBusy] = createSignal(false);
+    const [suppress, setSuppress] = createSignal(false);
+    const load = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    const dispose = render(
+      () => (
+        <FileDropzone
+          onFileSelected={() => {}}
+          previewUrl="blob:selected"
+          busy={busy()}
+          suppressBusyPreview={suppress()}
+        />
+      ),
+      container
+    );
+    const preview = () => container.querySelector<HTMLVideoElement>('#selection-preview-video');
+
+    const ordinary = preview();
+    setBusy(true);
+    const compact = container.querySelector('video');
+    expect(compact).not.toBe(ordinary);
+    expect(compact?.getAttribute('src')).toBe('blob:selected');
+    expect(ordinary?.hasAttribute('src')).toBe(false);
+    expect(load.mock.instances).toEqual([ordinary]);
+
+    setBusy(false);
+    const retiring = preview();
+    expect(retiring).not.toBe(ordinary);
+    expect(load.mock.instances).toEqual([ordinary, compact]);
+    batch(() => {
+      setSuppress(true);
+      setBusy(true);
+    });
+    expect(retiring?.hasAttribute('src')).toBe(false);
+    expect(load.mock.instances).toEqual([ordinary, compact, retiring]);
+    expect(container.querySelector('video')).toBeNull();
+
+    batch(() => {
+      setSuppress(false);
+      setBusy(false);
+    });
+    expect(preview()).not.toBe(retiring);
+    expect(preview()?.getAttribute('src')).toBe('blob:selected');
+    expect(load.mock.instances).toEqual([ordinary, compact, retiring]);
+    dispose();
+  });
+
+  it('preserves busy file metadata and restores selection preview when the busy video is suppressed', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const [busy, setBusy] = createSignal(true);
+    const [suppress, setSuppress] = createSignal(false);
+    const dispose = render(
+      () => (
+        <FileDropzone
+          onFileSelected={() => {}}
+          previewUrl="blob:first"
+          busy={busy()}
+          suppressBusyPreview={suppress()}
+          fileName="dense.webm"
+          fileSize={100}
+          metadataSummary="4096×2504"
+        />
+      ),
+      container
+    );
+
+    expect(container.querySelector('video')).not.toBeNull();
+    setSuppress(true);
+    expect(container.querySelector('video')).toBeNull();
+    expect(container.querySelector('[data-testid="dropzone"]')?.getAttribute('aria-busy')).toBe(
+      'true'
+    );
+    expect(container.textContent).toContain('dense.webm');
+    expect(container.textContent).toContain('4096×2504');
+
+    setBusy(false);
+    expect(container.querySelector('#selection-preview-video')).not.toBeNull();
+    dispose();
+  });
+
   it('replaces the pending timeout when another file is selected', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);

@@ -131,6 +131,7 @@ const App: Component = () => {
     handleCancelAnalysis,
     handleRetry,
     handleDismissError,
+    isBusyPreviewSuppressed,
   } = useConversionHandlers({
     setConversionStartTime,
     setEstimatedSecondsRemaining,
@@ -424,6 +425,7 @@ const App: Component = () => {
                 }
                 onFileSelected={handleFileSelected}
                 previewUrl={videoPreviewUrl()}
+                suppressBusyPreview={isConversionActive() && isBusyPreviewSuppressed()}
                 progress={dropzoneStatus()?.progress}
                 busy={dropzoneStatus()?.busy}
                 showElapsedTime={dropzoneStatus()?.showElapsedTime}

@@ -457,6 +457,83 @@ describe('handleConvert conversion ownership', () => {
     );
   });
 
+  it.each([true, false])(
+    'sets the busy-preview policy from the admitted settings after delayed validation (%s)',
+    async (admittedNearCap) => {
+      let resolveValidation: ((value: unknown) => void) | undefined;
+      mocks.metadata = {
+        ...mocks.metadata,
+        config: {
+          codec: 'vp09.00.10.08',
+          codedHeight: admittedNearCap ? 2504 : 2457,
+          codedWidth: 4096,
+        },
+      };
+      mocks.settings = { ...mocks.settings, scale: 0.5 };
+      mocks.validateVideoDuration.mockReturnValue(
+        new Promise((resolve) => {
+          resolveValidation = resolve;
+        })
+      );
+      const runtime = createRuntime();
+      const t = ((key: string) => key) as Parameters<typeof handleConvert>[1];
+      const busyPreviewDuringPipeline: boolean[] = [];
+      mocks.runPipelineWithFallback.mockImplementationOnce(async () => {
+        busyPreviewDuringPipeline.push(runtime.isBusyPreviewSuppressed());
+        return new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]).buffer;
+      });
+
+      const conversion = handleConvert(runtime, t);
+      expect(runtime.isBusyPreviewSuppressed()).toBe(false);
+      if (admittedNearCap) {
+        mocks.settings = { ...mocks.settings, scale: 0.75 };
+      } else {
+        mocks.metadata = {
+          ...mocks.metadata,
+          config: { codec: 'vp09.00.10.08', codedHeight: 2504, codedWidth: 4096 },
+        };
+      }
+      resolveValidation?.({ duration: 1_000, warnings: [] });
+      await conversion;
+
+      expect(busyPreviewDuringPipeline).toEqual([admittedNearCap]);
+      expect(runtime.isBusyPreviewSuppressed()).toBe(false);
+    }
+  );
+
+  it('keeps a near-limit preview suppressed through physical Stop settlement', async () => {
+    mocks.metadata = {
+      ...mocks.metadata,
+      config: { codec: 'vp09.00.10.08', codedHeight: 2504, codedWidth: 4096 },
+    };
+    mocks.settings = { ...mocks.settings, scale: 0.5 };
+    mocks.validateVideoDuration.mockResolvedValue({ duration: 1_000, warnings: [] });
+    const held = Promise.withResolvers<ArrayBuffer>();
+    mocks.runPipelineWithFallback.mockReturnValueOnce(held.promise);
+    const runtime = createRuntime();
+    const conversion = handleConvert(runtime, localizedProgressT);
+
+    try {
+      await vi.waitFor(() => expect(mocks.runPipelineWithFallback).toHaveBeenCalledOnce());
+      expect(runtime.isBusyPreviewSuppressed()).toBe(true);
+      handleCancelConversion(runtime);
+      expect(mocks.appState).toBe('cancelling');
+      expect(runtime.isBusyPreviewSuppressed()).toBe(true);
+      const blockedRestart = handleConvert(runtime, localizedProgressT);
+      expect(mocks.runPipelineWithFallback).toHaveBeenCalledOnce();
+
+      held.resolve(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]).buffer);
+      await Promise.all([conversion, blockedRestart]);
+      expect(mocks.appState).toBe('idle');
+      expect(runtime.isBusyPreviewSuppressed()).toBe(false);
+      expect(mocks.transitionToState).not.toHaveBeenCalledWith('done');
+    } finally {
+      held.resolve(new ArrayBuffer(0));
+      await conversion;
+      runtime.dispose();
+    }
+  });
+
   it.each(['gif', 'webp'] as const)(
     'uses the %s metadata admitted before asynchronous validation',
     async (format) => {

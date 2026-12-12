@@ -3,6 +3,7 @@
 
 import { isMemoryCritical } from '@utils/memory-monitor';
 import type { Setter } from 'solid-js';
+import { createSignal } from 'solid-js';
 
 import type { ProgressState } from './use-progress-state';
 import { createProgressState } from './use-progress-state';
@@ -33,6 +34,10 @@ export interface AnalysisRun {
 }
 
 export class ConversionRuntimeController {
+  private readonly busyPreviewSuppressed = createSignal(false);
+  readonly isBusyPreviewSuppressed = this.busyPreviewSuppressed[0];
+  readonly setBusyPreviewSuppressed = this.busyPreviewSuppressed[1];
+
   private memoryCheckTimer: ReturnType<typeof setInterval> | null = null;
   private activeConversionSeq = 0;
   private activeConversionIntent: {
@@ -124,6 +129,7 @@ export class ConversionRuntimeController {
   finishConversionIntent(intent: ConversionIntent): void {
     if (this.activeConversionIntent?.token === intent.token) {
       this.activeConversionIntent = null;
+      this.setBusyPreviewSuppressed(false);
     }
   }
 
