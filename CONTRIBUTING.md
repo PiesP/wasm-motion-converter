@@ -254,8 +254,10 @@ owns the Pages name, output directory, compatibility date and declared variables
 Git-integrated Pages consumes the tracked [Wrangler configuration](https://developers.cloudflare.com/pages/functions/wrangler-configuration/)
 and runs the source-build command independently of the checkout CLI.
 
-For local static asset packaging, run `vp run build:ci` followed by
-`vp exec cf build`. The pinned cf CLI reads `cloudflare.config.ts` for the
+Run `vp run build:cf` to build the app once and package its finalized assets.
+If `dist/` is already current, `vp exec cf build` runs only the packaging step.
+CI compares the packaged files byte for byte with `dist/` and uploads the
+original Pages artifact. The pinned cf CLI reads `cloudflare.config.ts` for the
 site name, compatibility date and custom 404 behavior. Its Wrangler bundler
 reads `wrangler.config.ts` to package the existing `dist/` under
 `.cloudflare/output/`. Keep the name, date and output path aligned with
