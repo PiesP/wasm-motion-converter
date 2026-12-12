@@ -480,6 +480,17 @@ export class StreamingWebpMuxer {
    * Patches the RIFF size, then records concatenation and the final output copy.
    */
   async finish(signal?: AbortSignal): Promise<Uint8Array> {
+    const blob = this.finishBlob(signal);
+    const copyStart = this.profileOperation ? performance.now() : null;
+    const output = new Uint8Array(await blob.arrayBuffer());
+    if (copyStart !== null) this.profileOperation?.('outputCopy', performance.now() - copyStart);
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    return output;
+  }
+
+  /** Finalize the container for callers that can publish the owned Blob. */
+  finishBlob(signal?: AbortSignal): Blob {
     if (this.pending) throw new Error('WebP presentation has no endpoint');
     if (this.frameCount === 0) {
       throw new Error('No frames added to muxer');
@@ -501,12 +512,8 @@ export class StreamingWebpMuxer {
     this.chunks.length = 0;
     if (finalizeStart !== null)
       this.profileOperation?.('muxFinalization', performance.now() - finalizeStart);
-    const copyStart = this.profileOperation ? performance.now() : null;
-    const output = new Uint8Array(await blob.arrayBuffer());
-    if (copyStart !== null) this.profileOperation?.('outputCopy', performance.now() - copyStart);
-    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-    return output;
+    return blob;
   }
 
   /**

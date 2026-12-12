@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
+import * as decoder from '@services/decoder-service';
+import type { EncodeTask } from '@services/worker-pool';
 import type { ConversionRequest } from '@t/conversion-types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -434,6 +436,7 @@ describe('main conversion pipeline encoder options', () => {
 
     const result = await runConversionPipeline(baseRequest, vi.fn());
 
+    if (!(result instanceof ArrayBuffer)) throw new Error('Expected GIF bytes as an ArrayBuffer');
     expect(Array.from(new Uint8Array(result))).toEqual([1, 2, 3]);
     expect(result).not.toBe(backing.buffer);
   });
@@ -496,6 +499,69 @@ describe('main conversion pipeline encoder options', () => {
 
     expect(mocks.encodeWebpOffscreen).not.toHaveBeenCalled();
     expect(mocks.encodeWebp).toHaveBeenCalledOnce();
+  });
+
+  it('returns the parallel Canvas WebP container without materializing a full byte copy', async () => {
+    stubCanvasWebpSupport();
+    vi.stubGlobal('Worker', class {});
+    mocks.demuxVideo.mockResolvedValueOnce({
+      ...demuxResult,
+      config: { codec: 'vp09.00.10.08', codedWidth: 8, codedHeight: 8 },
+    });
+    const bitstream = Uint8Array.fromHex('3001009d012a0800080002003425a400037000fefbfd5000');
+    const pool = {
+      activeWorkers: 1,
+      encode: vi.fn(async (task: EncodeTask) => ({ id: task.id, bitstream })),
+    };
+    mocks.createWorkerPool.mockReturnValue(pool);
+    const decode = vi
+      .spyOn(decoder, 'decodeFrames')
+      .mockImplementationOnce(async (_demux, opts) => {
+        await opts.onFrameAvailable(
+          new Uint8Array(opts.width * opts.height * 4),
+          100,
+          1,
+          undefined,
+          {
+            startUs: 0,
+            endUs: 100_000,
+          }
+        );
+        return {
+          totalInputFrames: 1,
+          consumedChunks: 1,
+          decodedFrames: 1,
+          selectedFrames: 1,
+          duplicateTimestamps: 0,
+          skippedByDecimation: 0,
+          smartSkipped: 0,
+          presentationEndUs: 100_000,
+          sourceTotalMs: 100,
+          outputTotalMs: 100,
+          tailAccumulatedMs: 0,
+        };
+      });
+    try {
+      const output = await runConversionPipeline({ ...baseRequest, format: 'webp' }, vi.fn());
+      if (!(output instanceof Blob)) throw new Error('Expected an owned WebP Blob');
+      expect(output.type).toBe('image/webp');
+      const header = new Uint8Array(await output.slice(0, 44).arrayBuffer());
+      const view = new DataView(header.buffer);
+      expect(new TextDecoder().decode(header.subarray(8, 12))).toBe('WEBP');
+      expect(view.getUint32(4, true)).toBe(output.size - 8);
+      expect(view.getUint16(42, true)).toBe(baseRequest.playCount);
+      expect(pool.encode).toHaveBeenCalledOnce();
+      expect(mocks.disposeWorkerPool).toHaveBeenCalledExactlyOnceWith(pool);
+      const profile = getLastConversionProfileReport();
+      expect(profile?.encoderRoute).toBe('webp-parallel-canvas');
+      expect(profile?.operationTotals.muxFinalization.samples).toBe(1);
+      expect(profile?.operationTotals.outputCopy.samples).toBe(0);
+      expect(profile?.stages.find((stage) => stage.stage === 'transcoding')).toMatchObject({
+        outputBytes: output.size,
+      });
+    } finally {
+      decode.mockRestore();
+    }
   });
 
   it('creates only one memory-safe RGBA Worker for full-resolution 4K WebP', async () => {
