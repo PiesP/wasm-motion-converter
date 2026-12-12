@@ -331,7 +331,11 @@ jobs:
 
       - name: 🏗️ Build app
         if: ${{ needs.changes.outputs.build == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
-        run: vp run build:ci
+        env:
+          DO_NOT_TRACK: '1'
+        run: |
+          vp run build:cf
+          diff -qr dist .cloudflare/output/v1/workers/default/assets
 
       - name: 📊 Upload build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
