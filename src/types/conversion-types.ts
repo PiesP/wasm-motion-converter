@@ -189,6 +189,7 @@ export type ConversionErrorType =
   | 'timeout'
   | 'storage'
   | 'storageQuota'
+  | 'storageLoad'
   | 'general';
 
 /** Structured error code for programmatic handling */
@@ -202,6 +203,7 @@ export type ErrorCode =
   | 'TIMEOUT'
   | 'STORED_RESULT_LOST'
   | 'STORAGE_QUOTA_EXCEEDED'
+  | 'GIF_STORAGE_LOAD_FAILED'
   | 'CORRUPT_OUTPUT'
   | 'UNKNOWN';
 
