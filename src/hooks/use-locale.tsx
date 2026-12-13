@@ -13,10 +13,10 @@ import { LOCALE_STORAGE_KEY } from '@utils/constants';
 import { detectInitialLocale, detectUserLocale, updateDocumentLang } from '@utils/format-utils';
 import { logger } from '@utils/logger';
 import type { Component, JSX } from 'solid-js';
-import { createContext, createEffect, createSignal, Show, useContext } from 'solid-js';
+import { createContext, createEffect, createSignal, onCleanup, Show, useContext } from 'solid-js';
 
 export interface LocaleContextValue {
-  /** The resolved concrete locale (never 'auto'). */
+  /** Resolved preference for formatting, including while translations load. */
   locale: () => Locale;
   /** Set the language setting — 'auto' for browser detection, or a concrete locale. */
   setLocale: (setting: SettingLocale) => void;
@@ -26,6 +26,7 @@ export interface LocaleContextValue {
     key: K,
     params?: Record<string, string | number>
   ) => TranslationKeys[K];
+  /** Language and direction of the text currently on screen. */
   localeInfo: () => LocaleInfo;
   isRTL: () => boolean;
   supportedLocales: typeof LOCALES;
@@ -33,8 +34,16 @@ export interface LocaleContextValue {
 
 const LocaleContext = createContext<LocaleContextValue | undefined>(undefined);
 
-const defaultTranslations = defaultTranslationsJson as Translations;
-const translationCache = new Map<Locale, Translations>([[DEFAULT_LOCALE, defaultTranslations]]);
+interface TranslationBundle {
+  info: LocaleInfo;
+  translations: Translations;
+}
+
+const defaultBundle: TranslationBundle = {
+  info: LOCALES.find((locale) => locale.code === DEFAULT_LOCALE)!,
+  translations: defaultTranslationsJson as Translations,
+};
+const translationCache = new Map<Locale, TranslationBundle>([[DEFAULT_LOCALE, defaultBundle]]);
 
 /** Explicit bundle coverage; methods can be replaced in focused loader-failure tests. */
 export const localeLoaders = {
@@ -46,23 +55,15 @@ export const localeLoaders = {
   ar: () => import('@i18n/ar.json'),
 } satisfies Record<Locale, () => Promise<{ default: Record<string, string> }>>;
 
-async function importLocale(locale: Locale): Promise<Translations> {
-  return (await localeLoaders[locale]()).default as Translations;
-}
-
-async function loadTranslations(locale: Locale): Promise<Translations> {
+async function loadTranslations(locale: Locale): Promise<TranslationBundle> {
   const cached = translationCache.get(locale);
   if (cached) return cached;
-  try {
-    const translations = await importLocale(locale);
-    translationCache.set(locale, translations);
-    return translations;
-  } catch (error) {
-    logger.warn('general', 'i18n.load-failed', { locale });
-    if (locale !== DEFAULT_LOCALE) return loadTranslations(DEFAULT_LOCALE);
-    logger.error('general', 'i18n.default-load-failed', { locale, error });
-    return defaultTranslations;
-  }
+  const bundle = {
+    info: LOCALES.find((item) => item.code === locale)!,
+    translations: (await localeLoaders[locale]()).default as Translations,
+  };
+  translationCache.set(locale, bundle);
+  return bundle;
 }
 
 function saveLocale(setting: SettingLocale): void {
@@ -104,39 +105,27 @@ export const LocaleProvider: Component<LocaleProviderProps> = (props) => {
 
   const [settingLocale, setSettingLocale] = createSignal<SettingLocale>(initialSetting);
   const [locale, setLocaleSignal] = createSignal<Locale>(initialLocale);
-  const [translations, setTranslations] = createSignal<Translations | null>(null);
+  const [bundle, setBundle] = createSignal<TranslationBundle>();
 
-  // Load translations when locale changes.
-  // The effect tracks locale() so it re-runs on language switch.
-  // On re-run: sync document attr update, async load translations, then
-  // update the translations signal — which triggers re-renders in every
-  // component that calls t() (because t() reads translations()).
-  // We do NOT unmount children mid-switch; <Show when={translations()}>
-  // keeps them mounted once translations are first loaded.
-  //
-  // Generation counter prevents stale loads from overwriting newer ones
-  // when the user rapidly switches locales.
-  let loadGeneration = 0;
+  // The loading screen is English. Keep the mounted UI and its language
+  // together during a switch, even if an optional bundle is unavailable.
+  updateDocumentLang(DEFAULT_LOCALE, defaultBundle.info.dir);
   createEffect(() => {
-    const currentLocaleValue = locale();
-    const info = LOCALES.find((l) => l.code === currentLocaleValue)!;
-    updateDocumentLang(currentLocaleValue, info.dir);
-    const gen = ++loadGeneration;
-    void loadTranslations(currentLocaleValue)
-      .then((loaded) => {
-        if (gen === loadGeneration) {
-          setTranslations(loaded);
-        }
-      })
-      .catch((error: unknown) => {
-        logger.error('general', 'i18n.unexpected-load-failed', {
-          locale: currentLocaleValue,
-          error,
-        });
-        if (gen === loadGeneration) {
-          setTranslations(defaultTranslations);
-        }
-      });
+    const requested = locale();
+    let current = true;
+    onCleanup(() => {
+      current = false;
+    });
+
+    const display = (loaded: TranslationBundle) => {
+      if (!current) return;
+      updateDocumentLang(loaded.info.code, loaded.info.dir);
+      setBundle(loaded);
+    };
+    void loadTranslations(requested).then(display, () => {
+      logger.warn('general', 'i18n.load-failed', { locale: requested });
+      display(defaultBundle);
+    });
   });
 
   const setLocale = (setting: SettingLocale): void => {
@@ -156,7 +145,7 @@ export const LocaleProvider: Component<LocaleProviderProps> = (props) => {
     key: K,
     params?: Record<string, string | number>
   ): TranslationKeys[K] => {
-    const loaded = translations();
+    const loaded = bundle()?.translations;
     if (loaded) {
       const value = loaded[key];
       if (params && typeof value === 'string') {
@@ -169,7 +158,7 @@ export const LocaleProvider: Component<LocaleProviderProps> = (props) => {
     return key as unknown as TranslationKeys[K];
   };
 
-  const localeInfo = (): LocaleInfo => LOCALES.find((l) => l.code === locale())!;
+  const localeInfo = (): LocaleInfo => bundle()?.info ?? defaultBundle.info;
   const isRTL = (): boolean => localeInfo().dir === 'rtl';
 
   const value: LocaleContextValue = {
@@ -184,7 +173,7 @@ export const LocaleProvider: Component<LocaleProviderProps> = (props) => {
 
   return (
     <Show
-      when={translations()}
+      when={bundle()}
       fallback={
         <div class="flex min-h-screen items-center justify-center bg-bg-base">
           <div class="animate-pulse text-brand">Loading...</div>

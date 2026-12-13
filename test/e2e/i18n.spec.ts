@@ -322,6 +322,8 @@ test.describe('i18n: Error messages in selected language', () => {
 // ══════════════════════════════════════════════════════════════════
 
 test.describe('i18n: Translation chunk loading', () => {
+  test.use({ locale: 'en-US' });
+
   test('Korean translation chunk loads without errors', async ({ page }) => {
     const consoleErrors: string[] = [];
     page.on('console', (msg) => {
@@ -345,12 +347,42 @@ test.describe('i18n: Translation chunk loading', () => {
     expect(i18nErrors).toEqual([]);
   });
 
-  test('falling back to English for unsupported locale', async ({ page }) => {
+  test('uses the displayed language after a failed Arabic load and retries the saved choice on reload', async ({
+    page,
+  }) => {
+    const chunk = /\/i18n\/ar\.json(?:\?.*)?$/;
+    await page.route(chunk, (route) => route.abort('failed'), { times: 1 });
+    await page.goto('/');
+    await waitForAppReady(page);
+    const selector = page.getByTestId('language-selector');
+    const webp = page.getByRole('radio', { name: 'WebP', exact: true });
+    const html = page.locator('html');
+    await webp.check();
+    await selector.selectOption('ko');
+    await expect(page.getByText(KO.subtitle, { exact: true })).toBeVisible();
+    await selector.selectOption('ar');
+    await expect(page.getByText(EN.subtitle, { exact: true })).toBeVisible();
+    await expect(selector).toHaveAccessibleName('Select language');
+    await expect(selector).toHaveValue('ar');
+    await expect(html).toHaveAttribute('lang', 'en');
+    await expect(html).toHaveAttribute('dir', 'ltr');
+    await expect(webp).toBeChecked();
+    expect(await page.evaluate((key) => localStorage.getItem(key), LOCALE_STORAGE_KEY)).toBe('ar');
+
+    await page.reload();
+    await expect(page.getByText(AR_SUBTITLE, { exact: true })).toBeVisible();
+    await expect(selector).toHaveAccessibleName('اختر اللغة');
+    await expect(selector).toHaveValue('ar');
+    await expect(html).toHaveAttribute('lang', 'ar');
+    await expect(html).toHaveAttribute('dir', 'rtl');
+  });
+
+  test('uses browser English for an unsupported saved locale', async ({ page }) => {
     // Navigate first so localStorage is accessible
     await page.goto('/');
     await waitForAppReady(page);
 
-    // Set an unsupported locale — app should fall back to English
+    // An invalid stored value delegates to browser detection.
     await page.evaluate((key) => {
       localStorage.setItem(key, 'xx');
     }, LOCALE_STORAGE_KEY);
