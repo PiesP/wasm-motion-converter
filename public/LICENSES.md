@@ -482,7 +482,7 @@ The sections below identify the shipped code and the separate development oracle
 
 ## solid-js
 
-- **Version:** 1.9.19
+- **Version:** 1.9.21
 - **License:** MIT
 - **Repository:** https://github.com/solidjs/solid
 - **Purpose:** UI framework (reactive signals, components)
