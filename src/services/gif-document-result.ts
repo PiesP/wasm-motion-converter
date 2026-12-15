@@ -49,7 +49,7 @@ async function collectOnVisit() {
 }
 
 /** A cooperative same-origin owner that never exposes a result from a previous Document. */
-export function createGifDocumentResult() {
+export function createGifDocumentResult(onReserved?: (sourceName: string) => void) {
   const lifetime = new AbortController();
   // A failed opportunistic cleanup is retried before the next conversion is admitted.
   const visited = collectOnVisit().catch(() => undefined);
@@ -155,6 +155,8 @@ export function createGifDocumentResult() {
     busy = true;
     const running = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
     let reserved = false;
+    let reportedBytes: number | undefined;
+    let ready: GifJob;
     try {
       if (identity && (await current())) throw new Error('Stored GIF slot unavailable');
       await visited;
@@ -172,8 +174,10 @@ export function createGifDocumentResult() {
       lifetime.signal.throwIfAborted();
       identity = writer.identity;
       reserved = true;
+      // A later attempt may recover this generation before it can reserve its own slot.
+      onReserved?.(file.name);
       running.throwIfAborted();
-      const bytes = await runPipelineViaWorker(
+      reportedBytes = await runPipelineViaWorker(
         file,
         config,
         { ...options, maxOutputBytes: GIF_CHUNK_STORE_MAX_BYTES },
@@ -184,21 +188,24 @@ export function createGifDocumentResult() {
         identity
       );
       const job = await current();
-      if (job?.phase !== 'ready' || job.bytes !== bytes)
-        throw new Error('Missing stored GIF result');
-      return job;
+      if (job?.phase !== 'ready') throw new Error('Missing stored GIF result');
+      ready = job;
     } catch (error) {
       // A lost Worker reply can follow a committed publication. Adoption is limited to this owner.
       const job = reserved ? await current().catch(() => undefined) : undefined;
-      if (!running.aborted && job?.phase === 'ready') return job;
       if (!identity) {
         release();
         if (reserved && !running.aborted) throw new StoredGifResultLostError({ cause: error });
       }
-      throw error;
+      if (running.aborted || job?.phase !== 'ready') throw error;
+      ready = job;
     } finally {
       busy = false;
     }
+    // Recovery can supply a lost reply, but cannot override an explicit byte count.
+    if (reportedBytes !== undefined && ready.bytes !== reportedBytes)
+      throw new Error('Stored GIF byte count differs from the Worker reply');
+    return ready;
   }
 
   function assertSelection(job: GifJob): Store {

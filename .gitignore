@@ -13,6 +13,7 @@ dist/
 /release-bundle/
 .vite-sw-temp/
 .wrangler/
+.cloudflare/
 
 # TypeScript
 *.tsbuildinfo

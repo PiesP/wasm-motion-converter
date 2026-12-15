@@ -456,8 +456,8 @@ async function executePipeline(
     throw new Error('Unable to extract VideoDecoderConfig — cannot run conversion pipeline');
   }
 
-  // WebP uses the main conversion pipeline, which selects internal Canvas
-  // Workers or conversion-owned VP8 software with one decoder/resource ledger.
+  // Main selects parallel or serial Canvas WebP, or conversion-owned VP8
+  // when the Canvas capability probe fails.
   const isWebP = serializedOptions.format === 'webp';
   if (isWebP) {
     const { runConversionPipeline } = await import('@services/conversion-pipeline');

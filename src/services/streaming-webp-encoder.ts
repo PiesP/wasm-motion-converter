@@ -47,18 +47,17 @@ export function extractVP8Bitstream(webp: Uint8Array): Uint8Array {
 /**
  * Streaming animated WebP muxer.
  *
- * Builds RIFF incrementally, retaining at most one compressed presentation
- * frame until its visible hold can be established at the next source PTS.
- *
- * Memory usage: O(1) for pending frame accumulation + O(N) for final output.
- * Compare to batch mux: O(N) for accumulation + O(N) for final output.
+ * At most one presentation awaits its display duration. Completed RIFF
+ * chunks accumulate until finishBlob() builds the output Blob. Parallel
+ * Canvas returns it directly. The serial encoders use finish() to read
+ * its bytes, so the Blob and output buffer can coexist during that read.
  *
  * Usage:
  *   const muxer = new StreamingWebpMuxer(width, height);
  *   for (const frame of frames) {
  *     muxer.addFrame(frame.bitstream, frame.durationMs);
  *   }
- *   const result = muxer.finish();
+ *   const result = await muxer.finish();
  */
 export class StreamingWebpMuxer {
   // Ordinary image viewers replace holds <=10ms with 100ms. Coalesce dense
@@ -508,7 +507,7 @@ export class StreamingWebpMuxer {
     // Concatenate the owned chunks without assuming a browser-specific copy strategy.
     const finalizeStart = this.profileOperation ? performance.now() : null;
     const blob = new Blob(this.chunks, { type: 'image/webp' });
-    // The Blob owns the bytes now; the final allocation guard accounts for both forms.
+    // The Blob now owns the bytes. Release the muxer's chunk references.
     this.chunks.length = 0;
     if (finalizeStart !== null)
       this.profileOperation?.('muxFinalization', performance.now() - finalizeStart);

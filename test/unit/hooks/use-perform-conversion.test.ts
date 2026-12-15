@@ -967,6 +967,39 @@ it.each([
   );
 });
 
+it.each([
+  [8, 'UNKNOWN', 'general'],
+  [9, 'OUT_OF_MEMORY', 'memory'],
+] as const)(
+  'retains the GIF storage load code for a %s-second input and preserves untyped fallback',
+  async (duration, fallbackCode, fallbackType) => {
+    mocks.validateVideoDuration.mockResolvedValue({ duration, warnings: [] });
+    mocks.metadata = { ...mocks.metadata, width: 1920, height: 1080, framerate: 30, duration };
+    const diagnostic = 'Failed to fetch dynamically imported module: /assets/gif-chunk-store.js';
+    const typed = new WorkerPipelineError('GIF_STORAGE_LOAD_FAILED', diagnostic);
+    const convertTabGif = vi.fn().mockRejectedValueOnce(new Error(typed.message));
+
+    await handleConvert(createRuntime(), localizedProgressT, convertTabGif);
+    expect(mocks.setErrorContext).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        code: fallbackCode,
+        type: fallbackType,
+        originalError: typed.message,
+      })
+    );
+
+    convertTabGif.mockRejectedValueOnce(typed);
+    await handleConvert(createRuntime(), localizedProgressT, convertTabGif);
+    expect(mocks.setErrorContext).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        code: 'GIF_STORAGE_LOAD_FAILED',
+        type: 'storageLoad',
+        originalError: typed.message,
+      })
+    );
+  }
+);
+
 it('keeps a known nested Worker code and leaves an untyped failure on text fallback', async () => {
   mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });
   mocks.runPipelineWithFallback.mockRejectedValueOnce(

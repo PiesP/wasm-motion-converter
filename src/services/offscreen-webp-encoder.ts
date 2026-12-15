@@ -86,14 +86,11 @@ export async function encodeWebpOffscreen(
     throw new Error('Failed to get 2D context from OffscreenCanvas');
   }
 
-  // Streaming encode state — use incremental muxer to avoid O(N) memory accumulation
   const muxer = new StreamingWebpMuxer(w, h, opts, opts.profileOperation, opts.playCount);
   let encodeIdx = 0;
 
-  // Dynamic decimation controller — monitors JS heap and skips frames under pressure
   const decimationController = createDynamicDecimationController(opts.decimationMemoryCheck);
 
-  // Decode frames with streaming callback — each frame is encoded immediately
   const {
     totalInputFrames: totalDecoded,
     skippedByDecimation: totalSkipped,
@@ -130,7 +127,6 @@ export async function encodeWebpOffscreen(
           totalFrames: total,
         });
       },
-      // Streaming callback: encode each frame immediately upon decoding
       onFrameAvailable: async (rgbaData, _frameDurationMs, frameNum, _memoryHandoff, timing) => {
         if (signal?.aborted) {
           globalBufferPool.release(rgbaData);

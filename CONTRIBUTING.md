@@ -251,15 +251,19 @@ Pages project, whose public subdomain is `wasm-motion-converter.pages.dev`.
 Git integration, the production/preview controls, build image, install switch,
 build cache and Web Analytics injection are provider settings; `wrangler.toml`
 owns the Pages name, output directory, compatibility date and declared variables.
-The project does not install the Wrangler CLI: no maintained package script, CI
-job, local preview or deployment step calls it. Git-integrated Pages consumes
-the tracked [Wrangler configuration](https://developers.cloudflare.com/pages/functions/wrangler-configuration/)
-and runs the source-build command independently of a checkout CLI. The
-installed-Wrangler build-environment projection in [#291](https://github.com/PiesP/wasm-motion-converter/pull/291)
-was a one-off diagnostic; the source-build bootstrap receipt and provider log
-remain the ongoing checks. An occasional CLI investigation should use an
-explicitly reviewed, pinned tool for that investigation, not an implicit download
-in project scripts.
+Git-integrated Pages consumes the tracked [Wrangler configuration](https://developers.cloudflare.com/pages/functions/wrangler-configuration/)
+and runs the source-build command independently of the checkout CLI.
+
+Run `vp run build:cf` to build the app once and package its finalized assets.
+If `dist/` is already current, `vp exec cf build` runs only the packaging step.
+CI compares the packaged files byte for byte with `dist/` and uploads the
+original Pages artifact. The pinned cf CLI reads `cloudflare.config.ts` for the
+site name, compatibility date and custom 404 behavior. Its Wrangler bundler
+reads `wrangler.config.ts` to package the existing `dist/` under
+`.cloudflare/output/`. Keep the name, date and output path aligned with
+`wrangler.toml`. The Pages install variables belong only to the source build.
+`cf deploy` targets Workers and is outside this Pages delivery workflow.
+
 Keep previews disabled unless a separate change approves their intended layout.
 Cloudflare Pages is the only distribution channel for new builds. Merge changes
 through the protected `master` branch. Version tags, GitHub Releases, and
@@ -478,6 +482,9 @@ belong to that job. See `test/unit/hooks/use-perform-conversion.test.ts`,
 `test/unit/services/conversion-pipeline-options.test.ts` and the Worker proxy
 tests for these boundaries.
 
+For conversion experiments, use the [route and evidence table](docs/experiments/600-conversion-routes.md)
+to distinguish encoder selection, first and repeat results, storage and physical save.
+
 #### Realm buffer pool ownership (#467)
 
 **Decision: retain the current realm-scoped
@@ -498,7 +505,7 @@ same-realm owner.
 | GIF, serial WebP and Canvas WebP encoders | `gif-encoder-service.ts`, `webp-encoder-service.ts` and `offscreen-webp-encoder.ts` borrow and return frame buffers. The retained GIF path can copy an unscaled opaque VideoFrame into the encoder’s reserved WASM input. | The encoder keeps that destination until asynchronous readback settles and uses the existing CPU path when direct input is unavailable. The pipeline clears the realm pool after settlement. |
 | Parallel WebP task and Worker pool | `parallel-webp-encoder.ts` hands RGBA pixels to its conversion-scoped `WebpWorkerPool`; the pipeline owns pool disposal. Encoding Workers do not import `globalBufferPool`. | On failed transfer, `worker-pool.ts` returns attached pixels; after successful transfer it calls `releaseTransferred` in the sending realm. The Worker owns transferred pixels until task completion or failure. The encoder does not dispose the Worker pool. |
 | GIF conversion Worker realm | `main-thread-proxy.ts` owns Worker creation, input transfer, timeout, cancellation and termination; `pipeline-worker.ts` borrows its own realm-local pool. | The Worker pipeline clears its realm pool in `finally`; the proxy terminates the Worker. Main-realm clearing cannot settle Worker-realm accounting. |
-| Returned output | The GIF Worker publishes a composite immutable `Blob`. The main-thread GIF fallback and WebP paths return exact output buffers, which the UI wraps in a result `Blob`. | Output is outside the frame pool. Clearing the pool does not release or invalidate the returned result. |
+| Returned output | The ordinary GIF Worker and parallel Canvas WebP encoder return immutable Blobs. The UI checks up to 16 header bytes and the MIME type, then reuses the received Blob. The main-thread GIF fallback, serial Canvas WebP and owned VP8 return buffers that the UI wraps in a Blob. Tab GIF stores chunks and reports the persisted byte count. | Output is outside the frame pool. Clearing the pool does not release or invalidate the returned result. |
 
 `BufferPool.clear()` drops retained buckets **and resets active-allocation
 accounting**. Zero active bytes after a clear therefore does not prove that a

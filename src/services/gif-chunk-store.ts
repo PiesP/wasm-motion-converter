@@ -96,7 +96,7 @@ function chunkKey(job: GifJob, index: number): IDBValidKey {
   return [job.operation, job.generation, index];
 }
 
-/** A single bounded logical output per origin; a partial job remains visible after interruption. */
+/** One bounded output per origin and database. Interrupted jobs remain visible to their owner. */
 export async function openGifChunkStore(scope: 'experiment' | 'document' = 'experiment') {
   const open = indexedDB.open(
     scope === 'document' ? DOCUMENT_GIF_DATABASE : 'dropconvert-continuous-gif-v1',

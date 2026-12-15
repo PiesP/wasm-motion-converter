@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
+import { useTabGifResult } from '@hooks/use-tab-gif-result';
 import type { SerializedConversionOptions } from '@services/conversion-worker/types';
 import {
   DOCUMENT_GIF_DATABASE,
@@ -8,6 +9,8 @@ import {
   type GifJobIdentity,
 } from '@services/gif-chunk-store';
 import { createGifDocumentResult } from '@services/gif-document-result';
+import { confirmDialog, dismissConfirmation } from '@stores/confirmation-store';
+import { createRoot } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 // Exercise real IndexedDB and Web Locks with a controllable producer at the Worker boundary.
@@ -84,6 +87,92 @@ describe('document-owned GIF result', () => {
     await expect(original.dispatchDownload(retried, save)).rejects.toThrow(/stale/i);
     expect(await original.current()).toBeUndefined();
   });
+
+  it('recovers its published GIF when the Worker reply is lost', async () => {
+    producer.mockImplementationOnce(async (owner) => {
+      await publish(owner);
+      throw new Error('Worker reply lost');
+    });
+    const doc = enter();
+    const job = await convert(doc);
+    expect(job).toMatchObject({ phase: 'ready', bytes: 3 });
+    expect(await (await doc.prepareDownload(job)).text()).toBe('GIF');
+    await doc.discard(job);
+  });
+
+  it.each([0, 2])('rejects a conflicting byte count after %i failed reads', async (failures) => {
+    const reads = vi.spyOn(IDBObjectStore.prototype, 'get');
+    producer.mockImplementationOnce(async (owner) => {
+      const bytes = await publish(owner);
+      for (let i = 0; i < failures; i++) {
+        reads.mockImplementationOnce(() => {
+          throw new DOMException('Temporary read failure', 'UnknownError');
+        });
+      }
+      return bytes + 1;
+    });
+    const doc = enter();
+    try {
+      await expect(convert(doc)).rejects.toThrow('Stored GIF byte count differs');
+    } finally {
+      reads.mockRestore();
+    }
+    const retained = await doc.current();
+    expect(retained).toMatchObject({ phase: 'ready', bytes: 3 });
+    await expect(convert(enter())).rejects.toThrow(/another document/i);
+    expect(await (await doc.prepareDownload(retained!)).text()).toBe('GIF');
+    await doc.discard(retained!);
+    producer.mockImplementationOnce(publish);
+    await doc.discard(await convert(doc));
+  });
+
+  it.each(['ready', 'writing'])(
+    'keeps the original filename when a later attempt recovers a %s job',
+    async (phase) => {
+      const { tab, dispose } = createRoot((dispose) => ({
+        tab: useTabGifResult((key) => key),
+        dispose,
+      }));
+      const attempt = (name: string) =>
+        tab.convert(
+          new File(['input'], name),
+          { codec: 'vp8', codedWidth: 12, codedHeight: 12 },
+          options,
+          () => undefined
+        );
+      const reads = vi.spyOn(IDBObjectStore.prototype, 'get');
+      producer.mockImplementationOnce(async (owner) => {
+        if (phase === 'ready') await publish(owner);
+        reads.mockImplementation(() => {
+          throw new DOMException('Temporary read failure', 'UnknownError');
+        });
+        throw new Error('Worker reply lost');
+      });
+      try {
+        await expect(attempt('original.webm')).rejects.toThrow('Worker reply lost');
+        expect(tab.job()).toBeUndefined();
+        reads.mockRestore();
+        await expect(attempt('second.webm')).rejects.toThrow('Stored GIF slot unavailable');
+        expect(producer).toHaveBeenCalledTimes(1);
+        expect(tab.job()?.phase).toBe(phase);
+        expect(tab.name()).toBe('original.gif');
+        await vi.waitFor(() => expect(tab.busy()).toBe(false));
+        expect(tab.prepared()).toBe(phase === 'ready');
+
+        tab.confirmDelete();
+        confirmDialog();
+        await vi.waitFor(() => expect(tab.job()).toBeUndefined());
+        producer.mockImplementationOnce(publish);
+        await attempt('second.webm');
+        expect(tab.name()).toBe('second.gif');
+        await vi.waitFor(() => expect(tab.prepared()).toBe(true));
+      } finally {
+        reads.mockRestore();
+        dismissConfirmation();
+        dispose();
+      }
+    }
+  );
 
   it('never adopts a partial, erases the orphan on a later visit and leaves experimental jobs alone', async () => {
     const opened = vi.spyOn(indexedDB, 'open');
