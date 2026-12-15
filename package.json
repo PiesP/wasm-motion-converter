@@ -82,7 +82,7 @@
     "@playwright/test": "^1.66.0",
     "@tailwindcss/vite": "4.3.5",
     "@types/dom-webcodecs": "^0.1.19",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@vitest/browser-playwright": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "cf": "1.1.0",
