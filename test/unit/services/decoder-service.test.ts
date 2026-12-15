@@ -2647,6 +2647,48 @@ describe('decoder-service', () => {
       }
     );
 
+    it('preserves the presentation wait for the budgeted serial VP8 route', async () => {
+      vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+      const budget = new WebpFrameMemoryBudget({
+        codedWidth: 8,
+        codedHeight: 8,
+        displayWidth: 8,
+        displayHeight: 8,
+        targetWidth: 8,
+        targetHeight: 8,
+        workerCount: 1,
+        sourceHeadroomFrames: 1,
+        serialSoftware: true,
+      });
+      const events: string[] = [];
+      try {
+        await decodeFrames(deliveryDemux(2), {
+          width: 8,
+          height: 8,
+          pixelFormat: 'rgb',
+          stagedCopyLookahead: false,
+          frameMemoryBudget: budget,
+          profileOperation: (operation) => {
+            if (operation === 'pixelCopy') queueMicrotask(() => events.push('after-copy'));
+          },
+          onFrameAvailable: (pixels, _duration, frame) => {
+            events.push(`deliver:${frame}`);
+            try {
+              expect(pixels.subarray(0, 8 * 8 * 3)).toEqual(new Uint8Array(8 * 8 * 3).fill(40));
+              expect(budget.usage.targetBytes).toBe(budget.targetTaskBytes);
+            } finally {
+              globalBufferPool.release(pixels);
+            }
+          },
+        });
+        expect(events).toEqual(['after-copy', 'deliver:0', 'after-copy', 'deliver:1']);
+        expect(budget.usage.targetBytes).toBe(0);
+        expect(globalBufferPool.totalActiveMemory).toBe(0);
+      } finally {
+        budget.dispose();
+      }
+    });
+
     it('submits two encoder tasks concurrently through sequential awaited decoder callbacks', async () => {
       vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
       const pending = new Map<number, (result: EncodeTaskResult) => void>();

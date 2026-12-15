@@ -177,7 +177,7 @@ export interface DecodeOptions {
         reserve: (bytes: number) => void;
       }
     | undefined;
-  /** Shared WebP source/task/result reservation ledger for the parallel path. */
+  /** Source and target reservations for parallel Canvas WebP and serial owned VP8. */
   frameMemoryBudget?: WebpFrameMemoryBudget | undefined;
   /** Testable lower ceiling; production callers cannot raise the hard packet-work limit. */
   maxInputChunks?: number | undefined;
@@ -1164,9 +1164,13 @@ export async function decodeFrames(
               closeSourceFrame();
               releaseSourceReservation();
             }
-            // Shared WebP credit still gates the copy. If the preceding
-            // presentation turn released during that work, there is no wait.
-            if (!frameMemoryBudget || settledProcessingTail !== previousProcessing) {
+            // Only parallel Canvas requests both shared credit and staged copies.
+            // Owned VP8 also has a budget and keeps its serial presentation wait.
+            if (
+              !stagedCopyLookahead ||
+              !frameMemoryBudget ||
+              settledProcessingTail !== previousProcessing
+            ) {
               await previousProcessing;
             }
             enteredOrderedProcessing = true;
