@@ -173,8 +173,15 @@ The receipt derives the full predecessor-only hashed path set from the two
 verified manifests. It lists paths absent before the update and tracks actual
 cache keys from the app's static and dynamic cache namespaces through the final
 old tab closure, a caller-specific origin challenge and a persistent restart.
-Exact shared assets already resident before closure must survive, and stable
-navigation keys are checked by document hash. For the origin challenge, direct
+When the manifests share fingerprinted assets, at least one shared key must
+be resident before closure and every resident shared key must survive. When
+the two inventories have no shared fingerprints, the version 2 migration
+receipt records a separate `currentEntryControl` and `currentEntryKeys`.
+The canonical entry script must retain its verified size and digest
+in the same static cache as the current root document. A missing shared cache entry cannot select this
+case. Stable navigation keys are checked by document hash in both cases.
+
+For the origin challenge, direct
 requests must receive the exact archived caller bytes at both canonical and
 alias URLs. The controlled client must refuse those same URLs with no origin
 request or cache admission, and direct requests must return 404 again after
