@@ -482,6 +482,9 @@ belong to that job. See `test/unit/hooks/use-perform-conversion.test.ts`,
 `test/unit/services/conversion-pipeline-options.test.ts` and the Worker proxy
 tests for these boundaries.
 
+For conversion experiments, use the [route and evidence table](docs/experiments/600-conversion-routes.md)
+to distinguish encoder selection, first and repeat results, storage and physical save.
+
 #### Realm buffer pool ownership (#467)
 
 **Decision: retain the current realm-scoped
