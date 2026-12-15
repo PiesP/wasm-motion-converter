@@ -123,7 +123,8 @@ function matchTable(candidate: Node, source: string) {
 }
 
 const require = createRequire(import.meta.url);
-const PARSER_VERSION = '7.29.15';
+const PARSER_VERSION = '7.29.19';
+export const RETIREMENT_PARSER_ROOT = `node_modules/.pnpm/@babel+parser@${PARSER_VERSION}/node_modules/@babel/parser`;
 
 function checkedParser(entry: string): typeof parse | undefined {
   const metadata = require(join(dirname(entry), '..', 'package.json'));
@@ -143,10 +144,7 @@ function loadParser(): typeof parse {
   // Full Windows payloads copy regular files only. Named scenarios return
   // before the application upgrade scan and omit the parser package.
   const entry = fileURLToPath(
-    new URL(
-      `../../node_modules/.pnpm/@babel+parser@${PARSER_VERSION}/node_modules/@babel/parser/lib/index.js`,
-      import.meta.url
-    )
+    new URL(`../../${RETIREMENT_PARSER_ROOT}/lib/index.js`, import.meta.url)
   );
   const bundled = checkedParser(entry);
   if (!bundled) throw new Error(`Missing exact ${PARSER_VERSION} retirement JavaScript parser`);
