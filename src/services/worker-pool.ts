@@ -11,8 +11,8 @@
  * Features:
  * - Automatic worker count based on navigator.hardwareConcurrency
  * - Results can arrive out of order. The streaming encoder orders them for muxing.
- * - Graceful fallback: if Worker is unavailable, encode on main thread
- * - Transferable RGBA data (zero-copy transfer to worker)
+ * - The pipeline selects serial encoding when no Worker is available at startup
+ * - Ownership transfer of the entire RGBA backing buffer
  * - Timeout-based task retirement for stalled workers
  */
 
@@ -315,7 +315,8 @@ export class WebpWorkerPool {
   /**
    * Submit an encoding task to the worker pool.
    * Returns a promise that resolves with the VP8 bitstream.
-   * Tasks are returned in the order they were submitted (by id).
+   * Each task settles independently. The parallel encoder restores submission
+   * order before handing results to the muxer.
    */
   async encode(task: EncodeTask): Promise<EncodeTaskResult> {
     if (this.terminated) {
@@ -350,9 +351,8 @@ export class WebpWorkerPool {
   }
 
   private dispatch(worker: Worker, pending: PendingTask): void {
-    // Set up timeout BEFORE postMessage so the task is always guarded.
-    // postMessage can throw synchronously (e.g. detached ArrayBuffer),
-    // in which case the timeout will clean up and reject the task.
+    // Arm the timeout before dispatch. A synchronous postMessage failure
+    // cancels it and rejects the task in the catch block below.
     const timeoutHandle = setTimeout(() => {
       this.taskTimeouts.delete(worker);
 
@@ -374,10 +374,7 @@ export class WebpWorkerPool {
 
     this.taskTimeouts.set(worker, timeoutHandle);
 
-    // Transfer the rgbaData buffer to the worker (zero-copy).
-    // postMessage is called BEFORE registering in activeTasks so that
-    // a synchronous exception (detached buffer, etc.) doesn't leave
-    // the task permanently stuck with no cleanup path.
+    // Transfer the entire backing buffer before registering the active task.
     const { rgbaData } = pending.task;
     const transferredBuffer = rgbaData.buffer;
     try {

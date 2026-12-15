@@ -47,6 +47,7 @@
   "error.technicalDetails": "技術的詳細",
   "error.storage": "この GIF はブラウザーに残っていません。もう一度変換してください。",
   "error.storageQuota": "このサイトに対するブラウザーのストレージ上限に達しました。変換途中の GIF が表示された場合は削除し、出力サイズを小さくして再試行してください。",
+  "error.storageLoad": "GIF の保存機能を読み込めませんでした。接続を確認し、変換途中の GIF が表示されている場合は削除してから、もう一度お試しください。",
   "error.timeout": "変換時間が長すぎます。短い動画または低い品質設定をお試しください。",
   "error.unknown": "変換が予期せず失敗しました",
   "footer.buildDate": "ビルド日（UTC）",
