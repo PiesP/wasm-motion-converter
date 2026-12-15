@@ -159,3 +159,23 @@ The current application loads the owned VP8 module. After an initialization
 failure the user can retry in the same document. Installed-browser validation
 checks failed fetch, invalid module, cancellation, physical settlement and
 recovery. Older wasm-webp observations remain bound to the archived builds.
+
+## Playwright and native tab visibility
+
+The Windows service-worker migration profile attaches to an owned installed
+browser with `connectOverCDP({ noDefaults: true })`. It needs real tab
+visibility changes to exercise the foreground retirement check.
+[Playwright #44101](https://github.com/microsoft/playwright/pull/44101)
+keeps focus emulation enabled so background pages can render and receive
+clicks. With Playwright 1.66.0 both tabs stayed visible during the switch.
+
+The development-only `playwright-core@1.66.0` patch restores the earlier
+focus guard for the existing default context when `noDefaults` is set. This
+applies to any such connection using the patched package. Ordinary launches
+and newly created contexts retain Playwright's default behavior.
+
+On a driver update, test the unpatched version first. Remove this patch
+when a supported connection can preserve real visibility. Verify reciprocal
+hidden and visible events in the same window, then run the [installed
+migration profile](../validation/windows/inputs/README.md#owned-vp8-final-removal-verification)
+through closure of the last old tab, cache retirement and restart.

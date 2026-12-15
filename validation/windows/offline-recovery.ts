@@ -2558,7 +2558,14 @@ async function exerciseBuildUpgrade(
         undefined,
         { timeout: 15_000 }
       );
+      // Both tabs can report visible when the driver emulates focus.
       const switchDeadline = performance.now() + 30_000;
+      await waitForNativeVisibility(
+        activePage,
+        'hidden',
+        Math.max(1, switchDeadline - performance.now())
+      );
+      const eventOffset = await page.evaluate(() => globalThis.__wmcRetirementEvents.length);
       await activePage.bringToFront();
       await waitForNativeVisibility(
         page,
@@ -2571,6 +2578,14 @@ async function exerciseBuildUpgrade(
         Math.max(1, switchDeadline - performance.now())
       );
       beforeOldCloseEvents = await page.evaluate(() => globalThis.__wmcRetirementEvents.slice());
+      assert.deepEqual(
+        beforeOldCloseEvents
+          .slice(eventOffset)
+          .filter(({ kind }) => kind === 'visibility')
+          .map(({ value }) => value),
+        ['hidden'],
+        'Current tab did not report a single trusted transition to the background'
+      );
       console.log('[M5 installed browser focus]', {
         current: visibleTarget,
         old: oldTarget,

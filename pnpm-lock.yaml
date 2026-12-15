@@ -203,6 +203,7 @@ overrides:
 
 patchedDependencies:
   mediabunny@1.66.5: e49d7b70025a2a82cac2905e57618dec8a399a62a1af876832c5b42c8da5c4c0
+  playwright-core@1.66.0: 7e61cb7b5ddea522ee77a0807f8407a06ffc813eed75af081d501e59f488d62d
   wasm-webp@0.1.0: bef378941329357206c2b92a9ed683d03a25ca0c9331dd09f664fe0392d0b6f5
 
 importers:
@@ -218,7 +219,7 @@ importers:
     devDependencies:
       '@axe-core/playwright':
         specifier: ^4.14.1
-        version: 4.14.1(playwright-core@1.66.0)
+        version: 4.14.1(playwright-core@1.66.0(patch_hash=7e61cb7b5ddea522ee77a0807f8407a06ffc813eed75af081d501e59f488d62d))
       '@babel/parser':
         specifier: 8.1.6
         version: 8.1.6
@@ -2269,10 +2270,10 @@ packages:
 
 snapshots:
 
-  '@axe-core/playwright@4.14.1(playwright-core@1.66.0)':
+  '@axe-core/playwright@4.14.1(playwright-core@1.66.0(patch_hash=7e61cb7b5ddea522ee77a0807f8407a06ffc813eed75af081d501e59f488d62d))':
     dependencies:
       axe-core: 4.14.1
-      playwright-core: 1.66.0
+      playwright-core: 1.66.0(patch_hash=7e61cb7b5ddea522ee77a0807f8407a06ffc813eed75af081d501e59f488d62d)
 
   '@babel/code-frame@7.29.17':
     dependencies:
@@ -3611,11 +3612,11 @@ snapshots:
 
   picomatch@4.0.7: {}
 
-  playwright-core@1.66.0: {}
+  playwright-core@1.66.0(patch_hash=7e61cb7b5ddea522ee77a0807f8407a06ffc813eed75af081d501e59f488d62d): {}
 
   playwright@1.66.0:
     dependencies:
-      playwright-core: 1.66.0
+      playwright-core: 1.66.0(patch_hash=7e61cb7b5ddea522ee77a0807f8407a06ffc813eed75af081d501e59f488d62d)
 
   pngjs@7.0.0: {}
 
