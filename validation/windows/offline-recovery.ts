@@ -826,12 +826,19 @@ export function selectPredecessorAssetSet(
 
 type PredecessorAssets = ReturnType<typeof selectPredecessorAssetSet>;
 
-async function snapshotPredecessorCaches(page: Page, assets: PredecessorAssets) {
-  return page.evaluate(async ({ oldOnly, shared }) => {
+async function snapshotPredecessorCaches(
+  page: Page,
+  assets: PredecessorAssets,
+  main: ArchivedAsset
+) {
+  const inventory = { ...assets, main };
+  return page.evaluate(async ({ oldOnly, shared, main }) => {
+    const entryUrl = new URL('/' + main.path, location.origin).href;
     const oldPaths = new Set(oldOnly.map((asset) => '/' + asset.path));
     const sharedPaths = new Map(shared.map((asset) => ['/' + asset.path, asset]));
     const oldKeys = [];
     const sharedKeys = [];
+    const currentEntryKeys = [];
     const navigation = [];
     const cacheNames = (await caches.keys())
       .filter((name) => /^dropconvert-(?:static|dynamic)-/.test(name))
@@ -841,44 +848,86 @@ async function snapshotPredecessorCaches(page: Page, assets: PredecessorAssets) 
       for (const request of await cache.keys()) {
         const url = new URL(request.url);
         if (url.origin !== location.origin) continue;
-        const { pathname: path, search } = url;
-        const key = { cache: name, path, search };
-        const expected = sharedPaths.get(path);
+        const path = url.pathname;
+        // URL.search cannot distinguish an empty query from the canonical key.
+        const key = {
+          cache: name,
+          path,
+          search: request.url.slice(url.origin.length + path.length),
+        };
+        const isCurrentEntry =
+          !shared.length && request.url === entryUrl && name.startsWith('dropconvert-static-');
+        const expected = isCurrentEntry ? main : sharedPaths.get(path);
         const isNavigation = path === '/' || path === '/index.html';
         if (oldPaths.has(path)) oldKeys.push(key);
         else if (expected || isNavigation) {
           const response = await cache.match(request);
-          if (!response?.ok) continue;
+          if (!response?.ok) throw new Error('Unreadable cached asset: ' + path);
           const bytes = await response.arrayBuffer();
           const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
           const sha256 = [...digest].map((value) => value.toString(16).padStart(2, '0')).join('');
           const row = { ...key, size: bytes.byteLength, sha256 };
           if (isNavigation) navigation.push(row);
-          else if (expected && row.sha256 === expected.sha256 && row.size === expected.size)
-            sharedKeys.push(row);
+          else {
+            if (!expected || row.sha256 !== expected.sha256 || row.size !== expected.size)
+              throw new Error('Cached asset differs from the verified manifest: ' + path);
+            if (isCurrentEntry) currentEntryKeys.push(row);
+            else sharedKeys.push(row);
+          }
         }
       }
     }
-    return { cacheNames, oldKeys, sharedKeys, navigation };
-  }, assets);
+    return {
+      cacheNames,
+      oldKeys,
+      sharedKeys,
+      navigation,
+      ...(!shared.length ? { currentEntryKeys } : {}),
+    };
+  }, inventory);
 }
 
 type PredecessorCacheSnapshot = Awaited<ReturnType<typeof snapshotPredecessorCaches>>;
 
-function assertPredecessorCacheSettlement(
+export function assertPredecessorCacheSettlement(
   settled: PredecessorCacheSnapshot,
   beforeClose: PredecessorCacheSnapshot,
+  assets: PredecessorAssets,
   priorIndexSha256: string,
-  currentIndexSha256: string
+  currentBuild: Pick<Build, 'main' | 'indexSha256'>
 ) {
   assert.deepEqual(settled.oldKeys, [], 'An archived-only key survived retirement');
-  assert(
-    beforeClose.sharedKeys.length > 0,
-    'No actual shared asset was available as a preservation control'
-  );
-  for (const key of beforeClose.sharedKeys)
+  // Missing shared keys must never select the disjoint-inventory control.
+  const useShared = assets.shared.length > 0;
+  const before = useShared ? beforeClose.sharedKeys : (beforeClose.currentEntryKeys ?? []);
+  const after = useShared ? settled.sharedKeys : (settled.currentEntryKeys ?? []);
+  if (useShared) {
+    assert(before.length > 0, 'No actual shared asset was available as a preservation control');
+  } else {
+    const { main, indexSha256 } = currentBuild;
+    const controls = before.filter(
+      (row) =>
+        row.cache.startsWith('dropconvert-static-') &&
+        row.path === '/' + main.path &&
+        row.search === '' &&
+        row.size === main.size &&
+        row.sha256 === main.sha256
+    );
+    const hasShell = (snapshot: PredecessorCacheSnapshot, cache: string) =>
+      snapshot.navigation.some(
+        (row) =>
+          row.cache === cache && row.path === '/' && row.search === '' && row.sha256 === indexSha256
+      );
+    const owners = controls.filter(({ cache }) => hasShell(beforeClose, cache));
+    assert(owners.length, 'Missing verified current entry in the static cache');
     assert(
-      settled.sharedKeys.some(
+      owners.some(({ cache }) => hasShell(settled, cache)),
+      'No exact current offline shell survived in the entry cache'
+    );
+  }
+  for (const key of before)
+    assert(
+      after.some(
         (row) =>
           row.cache === key.cache &&
           row.path === key.path &&
@@ -886,14 +935,14 @@ function assertPredecessorCacheSettlement(
           row.size === key.size &&
           row.sha256 === key.sha256
       ),
-      `A shared cache key changed or disappeared: ${key.cache} ${key.path}${key.search}`
+      `A preserved cache key changed or disappeared: ${key.cache} ${key.path}${key.search}`
     );
   assert(
     !settled.navigation.some(({ sha256 }) => sha256 === priorIndexSha256),
     'A stable URL still holds the archived document'
   );
   assert(
-    settled.navigation.some(({ sha256 }) => sha256 === currentIndexSha256),
+    settled.navigation.some(({ sha256 }) => sha256 === currentBuild.indexSha256),
     'No exact current offline shell survived'
   );
 }
@@ -2034,7 +2083,7 @@ async function exerciseBuildUpgrade(
       ? await verifyArchivedWorkerCaller(context, baseUrl, priorBuild, smallFixture)
       : null;
     const predecessorBeforeUpdate = predecessorAssets
-      ? await snapshotPredecessorCaches(page, predecessorAssets)
+      ? await snapshotPredecessorCaches(page, predecessorAssets, currentBuild.main)
       : null;
     const seededCallerAliases = removal
       ? await seedArchivedCacheAliases(page, bundleRoot, priorRelativePath, RETIRED_WEBP_CALLERS)
@@ -2483,6 +2532,7 @@ async function exerciseBuildUpgrade(
       /<script[^>]+type="module"[^>]+src="(\/assets\/[^"]+\.js)"/i
     )?.[1];
     assert(candidateEntry, 'Candidate distribution has no module entry script');
+    if (removal) assert.equal(candidateEntry, assetPath(currentBuild.main));
     assert(
       currentScripts.includes(candidateEntry),
       'Explicit reload did not load the current document entry script'
@@ -2599,7 +2649,7 @@ async function exerciseBuildUpgrade(
     const clientBeforeClose = removal ? await retirementClientIdentity(page) : null;
     const originBeforeClose = archivedOrigin?.archivedOriginSnapshot(false);
     const predecessorBeforeClose = predecessorAssets
-      ? await snapshotPredecessorCaches(page, predecessorAssets)
+      ? await snapshotPredecessorCaches(page, predecessorAssets, currentBuild.main)
       : null;
     if (predecessorBeforeClose && seededCallerAliases) {
       for (const key of seededCallerAliases)
@@ -2670,15 +2720,18 @@ async function exerciseBuildUpgrade(
     }
     const cachedLegacyWithoutOldTabs = await cachedLegacyExecutablePaths(page, priorLegacyPaths);
     const predecessorAfterClose = predecessorAssets
-      ? await snapshotPredecessorCaches(page, predecessorAssets)
+      ? await snapshotPredecessorCaches(page, predecessorAssets, currentBuild.main)
       : null;
-    if (predecessorAfterClose && predecessorBeforeClose)
+    if (removal) {
+      assert(predecessorAssets && predecessorAfterClose && predecessorBeforeClose);
       assertPredecessorCacheSettlement(
         predecessorAfterClose,
         predecessorBeforeClose,
+        predecessorAssets,
         priorBuild.indexSha256,
-        currentBuild.indexSha256
+        currentBuild
       );
+    }
     let retiredAssetsAfterUpgrade = null;
     let retirementOrigin = null;
     let archivedOriginDenial = null;
@@ -2791,12 +2844,17 @@ async function exerciseBuildUpgrade(
         archivedOrigin,
         priorRelativePath
       );
-      const afterChallenge = await snapshotPredecessorCaches(page, predecessorAssets);
+      const afterChallenge = await snapshotPredecessorCaches(
+        page,
+        predecessorAssets,
+        currentBuild.main
+      );
       assertPredecessorCacheSettlement(
         afterChallenge,
         predecessorBeforeClose,
+        predecessorAssets,
         priorBuild.indexSha256,
-        currentBuild.indexSha256
+        currentBuild
       );
       predecessorReadmission = { ...callerChallenge, afterChallenge };
     }
@@ -2830,7 +2888,9 @@ async function exerciseBuildUpgrade(
     const predecessorMigration =
       predecessorAssets && predecessorBeforeUpdate
         ? {
-            schemaVersion: 1,
+            ...(predecessorAssets.shared.length
+              ? { schemaVersion: 1 }
+              : { schemaVersion: 2, currentEntryControl: currentBuild.main }),
             inventory: predecessorAssets,
             archivedEntryResponses,
             archivedWorkerRequests,
@@ -3298,12 +3358,13 @@ async function verifyInstalledProfileRestart(
         STALE_ALIAS_QUERY
       ),
     };
-    const settled = await snapshotPredecessorCaches(page, predecessorAssets);
+    const settled = await snapshotPredecessorCaches(page, predecessorAssets, build.main);
     assertPredecessorCacheSettlement(
       settled,
       predecessorBeforeClose,
+      predecessorAssets,
       priorIndexSha256,
-      build.indexSha256
+      build
     );
     return {
       status: 'passed',
