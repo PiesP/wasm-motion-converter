@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-/**
- * Tests for StreamingWebpMuxer — chunk release and peak memory reduction.
- *
- * Verifies that finish() releases chunk references before arrayBuffer()
- * to reduce peak memory during finalization.
- */
-
 import { StreamingWebpMuxer } from '@services/streaming-webp-encoder';
 import { describe, expect, it } from 'vite-plus/test';
 
