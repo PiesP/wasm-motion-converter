@@ -48,8 +48,9 @@ export function extractVP8Bitstream(webp: Uint8Array): Uint8Array {
  * Streaming animated WebP muxer.
  *
  * At most one presentation awaits its display duration. Completed RIFF
- * chunks accumulate until finish() builds a Blob and reads its bytes.
- * The Blob and returned ArrayBuffer can coexist during that read.
+ * chunks accumulate until finishBlob() builds the output Blob. Parallel
+ * Canvas returns it directly. The serial encoders use finish() to read
+ * its bytes, so the Blob and output buffer can coexist during that read.
  *
  * Usage:
  *   const muxer = new StreamingWebpMuxer(width, height);
@@ -478,6 +479,17 @@ export class StreamingWebpMuxer {
    * Patches the RIFF size, then records concatenation and the final output copy.
    */
   async finish(signal?: AbortSignal): Promise<Uint8Array> {
+    const blob = this.finishBlob(signal);
+    const copyStart = this.profileOperation ? performance.now() : null;
+    const output = new Uint8Array(await blob.arrayBuffer());
+    if (copyStart !== null) this.profileOperation?.('outputCopy', performance.now() - copyStart);
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    return output;
+  }
+
+  /** Finalize the container for callers that can publish the owned Blob. */
+  finishBlob(signal?: AbortSignal): Blob {
     if (this.pending) throw new Error('WebP presentation has no endpoint');
     if (this.frameCount === 0) {
       throw new Error('No frames added to muxer');
@@ -495,16 +507,12 @@ export class StreamingWebpMuxer {
     // Concatenate the owned chunks without assuming a browser-specific copy strategy.
     const finalizeStart = this.profileOperation ? performance.now() : null;
     const blob = new Blob(this.chunks, { type: 'image/webp' });
-    // The Blob owns its bytes now. Drop the muxer's references before readback.
+    // The Blob now owns the bytes. Release the muxer's chunk references.
     this.chunks.length = 0;
     if (finalizeStart !== null)
       this.profileOperation?.('muxFinalization', performance.now() - finalizeStart);
-    const copyStart = this.profileOperation ? performance.now() : null;
-    const output = new Uint8Array(await blob.arrayBuffer());
-    if (copyStart !== null) this.profileOperation?.('outputCopy', performance.now() - copyStart);
-    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-    return output;
+    return blob;
   }
 
   /**

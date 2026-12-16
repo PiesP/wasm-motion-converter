@@ -532,7 +532,8 @@ describe('source presentation boundaries (issues #285 and #287)', () => {
                   onFrameAvailable: (pixels, duration, _index, handoff, timing) =>
                     encoder.submit(pixels, duration, handoff, timing),
                 });
-                bytes = await encoder.finish(result.presentationEndUs);
+                const blob = await encoder.finish(result.presentationEndUs);
+                bytes = new Uint8Array(await blob.arrayBuffer());
               } finally {
                 encoder.dispose();
               }

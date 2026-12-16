@@ -88,7 +88,7 @@ export async function runConversionPipeline(
   request: ConversionRequest,
   onProgress: ProgressCallback,
   signal?: AbortSignal
-): Promise<ArrayBuffer> {
+): Promise<ArrayBuffer | Blob> {
   const pipelineStart = performance.now();
   const format = request.format;
   resolvePlayCount(request.playCount);
@@ -133,7 +133,7 @@ async function _runPipelineInner(
   signal: AbortSignal | undefined,
   pipelineStart: number,
   profiler: import('./conversion-profiler').ConversionProfiler | null
-): Promise<ArrayBuffer> {
+): Promise<ArrayBuffer | Blob> {
   const throttled = createThrottledProgress(onProgress, PROGRESS_THROTTLE_MS);
   const profileOperation = profiler?.recordOperation;
   const profileCopyPath = profiler?.recordCopyPath;
@@ -270,8 +270,7 @@ async function _runPipelineInner(
     });
 
     // ── Decode + Encode Phase (10~90%) ──
-    let output: ArrayBuffer | undefined;
-    let encodeResult: { outputBytes: number } | null = null;
+    let output: ArrayBuffer | Blob;
 
     // Track frame times for FPS calculation
     // The decoder reports bounded native counts independently of frame selection;
@@ -427,9 +426,6 @@ async function _runPipelineInner(
           { priority: 'user-visible' }
         )
       );
-      encodeResult = {
-        outputBytes: output.byteLength,
-      };
     } else {
       const webpCadence = resolveCadencePolicy(
         sourceFps,
@@ -589,19 +585,14 @@ async function _runPipelineInner(
           { priority: 'user-blocking' }
         );
 
-        output = toOwnedArrayBuffer(
-          await scheduleTask(() => streamingEncoder.finish(presentationEndUs), {
-            priority: 'user-visible',
-          })
-        );
+        output = await scheduleTask(() => streamingEncoder.finish(presentationEndUs), {
+          priority: 'user-visible',
+        });
         recordCompletedFrameCounts({
           ...observedCounts,
           encodedFrames: streamingEncoder.encodedFrames,
           emittedFrames: streamingEncoder.emittedFrames,
         });
-        encodeResult = {
-          outputBytes: output.byteLength,
-        };
       } else if (offscreenOk) {
         profiler?.setEncoderRoute('webp-serial-canvas');
         logger.info(
@@ -645,9 +636,6 @@ async function _runPipelineInner(
           { priority: 'user-visible' }
         );
         output = toOwnedArrayBuffer(encoded);
-        encodeResult = {
-          outputBytes: output.byteLength,
-        };
       } else {
         profiler?.setEncoderRoute('webp-owned-vp8');
         logger.info('conversion', '  ├─ Branch: WebP encoder (owned VP8 + mux)', {
@@ -688,18 +676,13 @@ async function _runPipelineInner(
           { priority: 'user-visible' }
         );
         output = toOwnedArrayBuffer(encoded);
-        encodeResult = {
-          outputBytes: output.byteLength,
-        };
       }
     }
 
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-    transcodeSpan?.end({
-      ...observedCounts,
-      outputBytes: encodeResult?.outputBytes ?? 0,
-    });
+    const outputBytes = output instanceof Blob ? output.size : output.byteLength;
+    transcodeSpan?.end({ ...observedCounts, outputBytes });
 
     // ── Finalization bookkeeping (UI progress remains "assembling") ──
     const finalizationSpan = profiler?.begin('finalizing');
@@ -752,7 +735,7 @@ async function _runPipelineInner(
             quality: request.quality,
             scale: request.scale,
             totalFrames: demuxResult.totalFrames,
-            outputBytes: output!.byteLength,
+            outputBytes,
             duration: `${(totalElapsedMs / 1000).toFixed(1)}s`,
             peakMemoryMB: report.heapPeakMB,
             dominantStage: report.dominantStage,
@@ -767,12 +750,12 @@ async function _runPipelineInner(
         quality: request.quality,
         scale: request.scale,
         totalFrames: demuxResult.totalFrames,
-        outputBytes: output!.byteLength,
+        outputBytes,
         duration: `${(totalElapsedMs / 1000).toFixed(1)}s`,
       });
     }
 
-    return output!;
+    return output;
   } finally {
     signal?.removeEventListener('abort', terminateWorkerPool);
     demuxSession?.dispose?.();
