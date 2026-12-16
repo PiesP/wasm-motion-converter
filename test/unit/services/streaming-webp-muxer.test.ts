@@ -359,11 +359,7 @@ describe('StreamingWebpMuxer', () => {
       });
     });
 
-    it('releases chunk references before arrayBuffer completes (peak memory reduction)', async () => {
-      // This test verifies the behavioral property: after Blob construction
-      // and before arrayBuffer(), the internal chunk array should be empty.
-      // We can't inspect private fields, but we can verify the output is
-      // correct with many frames, confirming the early release didn't corrupt.
+    it('preserves the RIFF container across 50 frames', async () => {
       const muxer = new StreamingWebpMuxer(16, 16);
 
       // Add enough frames to create a non-trivial output
