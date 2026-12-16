@@ -45,7 +45,7 @@ const compiler = '1.100.1';
 const target = 'wasm32-unknown-unknown';
 const cargoArgs = ['build', '--release', '--target', target, '--locked', '--offline'];
 const rustflags = '-C link-arg=--export-memory -C target-feature=-simd128,-relaxed-simd';
-const crateManifestSha = '2f8917559e7a325da0093861e8217e9e95398c91a305ece74facd6c4eefdce61';
+const crateManifestSha = 'df2836de9d79c65386d28cc5b854cb54bd4e2b96785bf1919c8424015671218d';
 const cargoLockSha = 'c51878d6042db126c8210ce237011bba55b7224d8db874eeab2b588caacafccc';
 const pinnedToolchain = `[toolchain]
 channel = "${compiler}"
