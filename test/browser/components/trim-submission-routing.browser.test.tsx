@@ -44,6 +44,7 @@ vi.mock('@hooks/use-conversion-handlers', () => ({
     handleFileSelected: vi.fn(),
     handleReset: vi.fn(),
     handleRetry: mocks.retry,
+    isBusyPreviewSuppressed: () => false,
   }),
 }));
 
