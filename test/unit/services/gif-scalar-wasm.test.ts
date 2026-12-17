@@ -735,6 +735,21 @@ describe('conversion-owned WASM glue', () => {
     expect(retainedWriter.bytes()).toEqual(legacyWriter.bytes());
   });
 
+  it('preserves ABI 3 retained admission on both sides of a linear memory page', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response(wasmBytes, { headers: { 'content-type': 'application/wasm' } })
+    );
+    const setCapacity = vi.fn();
+    const quantize = await createGifScalarQuantizer(() => {}, setCapacity);
+    // Two more pixels cross the 386-page limit. Retaining these indexes can
+    // exhaust the main-thread budget when the writer copies the final GIF.
+    expect(quantize.enableRetained(1422 * 2598)).toBe(false);
+    expect(setCapacity).toHaveBeenCalledTimes(1);
+    expect(quantize.enableRetained(1318 * 2803)).toBe(true);
+    expect(setCapacity).toHaveBeenLastCalledWith(386 * 65_536);
+  });
+
   it('chooses whole-conversion fallback only for prospective retained capacity refusal', async () => {
     vi.stubGlobal(
       'fetch',
