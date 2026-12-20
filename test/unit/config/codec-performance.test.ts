@@ -67,6 +67,15 @@ describe('hosted codec evidence', () => {
     row.pairs.shift();
     expect(() => compare(a, b)).toThrow(/Incomplete or reordered/);
   });
+  it('checks calibration before reporting identical binaries', () => {
+    const a = fixture(1),
+      b = fixture(2);
+    for (const r of [a, b]) r.cases[0]!.b = r.cases[0]!.a;
+    expect(compare(a, b)[0]?.verdict).toBe('identical engines');
+    for (const p of b.cases[0]!.pairs) if (p.control === 'aa') p.b.ms = 150;
+    expect(compare(a, b)[0]?.verdict).toBe('uncalibrated');
+  });
+
   it('does not credit noise, a timer missing the delay, or opposite results', () => {
     const a = fixture(1),
       b = fixture(2);

@@ -58,6 +58,9 @@ export function analyze(pairs: Pair[], replica: number, expected: Sample) {
       'Missing or misplaced delay'
     );
   }
+  function p95(values: number[]) {
+    return values.sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1]!;
+  }
   function stats(control: Control) {
     const rows = pairs.filter((p) => p.control === control);
     const a = median(rows.map((p) => p.a.ms)),
@@ -68,6 +71,8 @@ export function analyze(pairs: Pair[], replica: number, expected: Sample) {
     return {
       a,
       b,
+      p95A: p95(rows.map((p) => p.a.ms)),
+      p95B: p95(rows.map((p) => p.b.ms)),
       gain,
       mad,
       lower: gain - 2 * mad,
@@ -170,7 +175,12 @@ export function compare(first: Report, second: Report) {
     const measurements = [left, right].map((row, index) => {
       for (const sample of [row.warmup.a, row.warmup.b]) {
         assert(
-          sample.sha256 === reference.sha256 && sample.capacity && sample.capacity > 0,
+          sample.sha256 === reference.sha256 &&
+            sample.bytes === reference.bytes &&
+            sample.frames === reference.frames &&
+            sample.capacity &&
+            Number.isSafeInteger(sample.capacity) &&
+            sample.capacity > 0,
           'Invalid warmup'
         );
       }

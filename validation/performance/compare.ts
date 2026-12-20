@@ -21,15 +21,17 @@ const read = (replica: number): Report => {
 const first = read(1);
 const results = compare(first, read(2));
 console.log('## Paired codec measurements');
+for (const sha of [first.baseline, first.candidate]) assert(/^[0-9a-f]{40}$/.test(sha));
+console.log('A `' + first.baseline + '` → B `' + first.candidate + '`\n');
 console.log(
   'Positive A/B values favor B. All intervals are in milliseconds. Sensitivity uses a 300 ms delay.\n'
 );
 console.log(
-  '| Clip / codec / scope | Runner | A | B | Paired gain | A/A gain ± 2 MAD | Delay observed | Both runners |'
+  '| Clip / codec / scope | Runner | A | B | Paired gain | A/A gain ± 2 MAD | Delay observed | Controls | Both runners |'
 );
-console.log('|---|---|---:|---:|---:|---:|---:|---|');
+console.log('|---|---|---:|---:|---:|---:|---:|---|---|');
 for (const { id, measurements, verdict } of results) {
-  for (const [index, { aa, ab, probe }] of measurements.entries()) {
+  for (const [index, { aa, ab, probe, quiet, sensitive }] of measurements.entries()) {
     console.log(
       [
         '',
@@ -40,6 +42,7 @@ for (const { id, measurements, verdict } of results) {
         ab.percent.toFixed(1) + '%',
         aa.gain.toFixed(2) + ' ± ' + (2 * aa.mad).toFixed(2),
         (-probe.gain).toFixed(2),
+        [quiet ? 'A/A OK' : 'noisy', sensitive ? 'delay OK' : 'delay missed'].join(', '),
         verdict,
         '',
       ].join('|')

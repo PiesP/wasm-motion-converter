@@ -19,7 +19,7 @@ replication. Do not mix artifacts across attempts.
 - FFmpeg testsrc2. Both inputs are normalized to 15 VP9 frames at 384×216
   and 10 fps. One job generates both clips once per run. Production runs,
   original user videos, private URLs and arbitrary input paths are outside
-  the workflow's input contract. Only the generated WebM clips (7 days)
+  the workflow's input contract. Only the generated WebM clips and credits (7 days)
   and numeric/hash reports (14 days) are uploaded.
 
 ## Scope
@@ -29,7 +29,8 @@ Only the two checked-in WASM files are read from the selected commits. Use
 compatible GIF ABI3 and VP8 ABI2 revisions with identical output contracts.
 The application, runner code and settings come from the workflow checkout.
 This deliberately isolates engine changes from unrelated UI and pipeline
-changes. A matching pair of binaries is reported as identical.
+changes. Matching binaries are reported as identical only after both controls
+pass. Failed calibration takes precedence even for identical binaries.
 
 - Engine measures a fresh Node instance through all 15 decoded RGBA frames,
   including input and output copies. GIF covers preparation, quantization,
@@ -59,8 +60,11 @@ at most max(15 ms, 15% of A). The delay must be detectable after subtracting
 2 MAD and within 75 ms of the measured injection. These are screening rules,
 not statistical confidence intervals. A direction must exceed both the
 A/A screen and 5% of A after allowing 2 MAD, on both runners. Otherwise
-the result is inconclusive, not reproduced or uncalibrated. A green job
-means the comparison ran with matched identities and outputs. Read each
+the result is inconclusive, not reproduced or uncalibrated. P95 is reported
+as the nearest rank in the raw JSON. With only seven observations it is
+the maximum, so it is not used for decisions.
+
+A green job means the comparison ran with matched identities and outputs. Read each
 row before drawing a performance conclusion. Only compare runs with the
 same binaries, input and decoded hashes, settings, tool versions and host
 application. The public clips do not qualify owner media or native platforms.
