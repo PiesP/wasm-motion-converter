@@ -14,6 +14,7 @@ import { installMotionObserver } from '../motion-signature.ts';
 import { installVp8TimingProbe } from '../vp8-timing-probe.ts';
 import {
   assertDirectOwnerSnapshot,
+  directWorkerFactory,
   runDirectOwnerActiveTermination,
   runDirectOwnerCompletion,
 } from './owned-vp8-direct-owner.ts';
@@ -1465,7 +1466,7 @@ async function exerciseDirectWorker(
   assert(input.length > 0 && input.length <= MAX_INPUT_BYTES, 'Worker fixture outside bound');
   assert.equal(digest(input), fixtureDigest, 'Direct Worker input differs from bundled fixture');
   const result = await page.evaluate(
-    async ({ workerPath, inputBase64, config, options }) => {
+    async ({ createWorker, inputBase64, config, options }) => {
       const requestId = 'owned-vp8-direct-worker';
       const input = Uint8Array.from(atob(inputBase64), (character) => character.charCodeAt(0));
       return new Promise<{
@@ -1475,7 +1476,7 @@ async function exerciseDirectWorker(
         ownedProgress: unknown[];
         output: number[];
       }>((resolve, reject) => {
-        const worker = new Worker(`/${workerPath}`, { type: 'module' });
+        const worker = createWorker();
         const ownedProgress: unknown[] = [];
         let progressCount = 0;
         let started = false;
@@ -1562,7 +1563,7 @@ async function exerciseDirectWorker(
       });
     },
     {
-      workerPath: workerAssets[0]!.path,
+      createWorker: await page.evaluateHandle(directWorkerFactory, workerAssets[0]!.path),
       inputBase64: input.toString('base64'),
       config: DIRECT_WORKER_CLUSTER_CONFIG,
       options: DIRECT_WORKER_OPTIONS,
@@ -3245,8 +3246,11 @@ export async function exerciseOwnedVp8OwnerRetention({
         const workerFixturePath = await validateBundleFile(bundleRoot, workerFixture.path);
         const workerInput = await readFile(workerFixturePath);
         const workerInputDigest = digest(workerInput);
+        const workerPath = workerAssets[0]!.path;
+        const createWorker = await page.evaluateHandle(directWorkerFactory, workerPath);
         const request = (kind: string) => ({
-          workerPath: workerAssets[0]!.path,
+          workerPath,
+          createWorker,
           inputBase64: workerInput.toString('base64'),
           requestId: `${String(report.invocationId)}:direct-owner:${kind}`,
           config: DIRECT_WORKER_CLUSTER_CONFIG,
