@@ -168,6 +168,13 @@ struct Moments {
 }
 
 impl Moments {
+    fn unpack([cr, gb]: [u64; 2]) -> Self {
+        Self {
+            count: cr as u32,
+            sums: [cr >> 32, gb & 0xffff_ffff, gb >> 32],
+        }
+    }
+
     const ZERO: Self = Self {
         sums: [0; 3],
         count: 0,
@@ -221,17 +228,13 @@ struct Prefix {
 
 impl Prefix {
     fn get(&self, index: usize) -> Moments {
-        let [cr, gb] = self.sums[index];
-        let mut sums = [cr >> 32, gb & 0xffff_ffff, gb >> 32];
+        let mut moments = Moments::unpack(self.sums[index]);
         if self.wide {
-            for (sum, upper) in sums.iter_mut().zip(self.high[index]) {
+            for (sum, upper) in moments.sums.iter_mut().zip(self.high[index]) {
                 *sum |= u64::from(upper) << 32;
             }
         }
-        Moments {
-            count: cr as u32,
-            sums,
-        }
+        moments
     }
 
     fn put(&mut self, index: usize, moments: Moments) {
@@ -377,6 +380,20 @@ impl Plane {
 
     fn at(&self, prefix: &Prefix, boundary: u8) -> Moments {
         let base = usize::from(boundary) * self.stride;
+        // Each difference subtracts a subset. Neither low lane (count
+        // or green) can borrow from its neighbor, so unpack only once.
+        if !prefix.wide {
+            let hh = prefix.sums[base + self.high_high];
+            let lh = prefix.sums[base + self.low_high];
+            let hl = prefix.sums[base + self.high_low];
+            let ll = prefix.sums[base + self.low_low];
+            return Moments::unpack(core::array::from_fn(|k| (hh[k] - lh[k]) - (hl[k] - ll[k])));
+        }
+        self.wide_area(prefix, base)
+    }
+
+    #[cold]
+    fn wide_area(&self, prefix: &Prefix, base: usize) -> Moments {
         prefix
             .get(base + self.high_high)
             .minus(prefix.get(base + self.low_high))
@@ -539,6 +556,33 @@ mod tests {
         )
         .unwrap();
         output.as_chunks::<3>().0[..count].to_vec()
+    }
+
+    #[test]
+    fn packed_planes_match_wide_subtraction_on_all_axes() {
+        let mut scratch = SCRATCH.lock().unwrap();
+        let prefix = &mut scratch.prefix;
+        let bounds = Bounds {
+            low: [1, 2, 3],
+            high: [32, 64, 32],
+        };
+        let pixels: Vec<_> = (0..=255u8)
+            .map(|v| [v, v.wrapping_mul(31), v.wrapping_mul(17), 0])
+            .collect();
+        let mut planes = |wide| {
+            prefix.populate(pixels.as_flattened(), wide);
+            prefix.accumulate();
+            let mut values = Vec::new();
+            for axis in 0..3 {
+                let plane = Plane::new(bounds, axis);
+                for boundary in 0..=bounds.high[axis] {
+                    let moments = plane.at(prefix, boundary);
+                    values.push((moments.count, moments.sums));
+                }
+            }
+            values
+        };
+        assert_eq!(planes(false), planes(true));
     }
 
     #[test]
