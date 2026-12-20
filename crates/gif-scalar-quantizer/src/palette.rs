@@ -30,16 +30,17 @@ pub struct PaletteScratch {
 
 impl PaletteScratch {
     // A completed palette is independent of its histogram. Subsequent
-    // quantization clears every bin before reading it.
+    // quantization ignores these high words or clears them before use.
     pub(crate) fn work_words<const N: usize>(&mut self) -> &mut [u32; N] {
         const { assert!(N > 0 && N <= PREFIX_LEN) };
-        &mut self.prefix.counts.as_chunks_mut::<N>().0[0]
+        &mut self.prefix.high.as_flattened_mut().as_chunks_mut::<N>().0[0]
     }
 
     pub const EMPTY: Self = Self {
         prefix: Prefix {
-            counts: [0; PREFIX_LEN],
-            sums: [[0; 3]; PREFIX_LEN],
+            wide: false,
+            high: [[0; 3]; PREFIX_LEN],
+            sums: [[0; 2]; PREFIX_LEN],
         },
         leaves: [Leaf::EMPTY; MAX_COLORS],
     };
@@ -89,7 +90,8 @@ pub fn build_palette(
     }
 
     let PaletteScratch { prefix, leaves } = scratch;
-    prefix.populate(prepared_rgba);
+    let wide = prepared_rgba.len() / 4 > (u32::MAX / 255) as usize;
+    prefix.populate(prepared_rgba, wide);
     if method == PaletteMethod::Variance {
         if let Some(count) = prefix.mapper_centroids(limit, output) {
             return Ok(count);
@@ -206,38 +208,63 @@ impl Bounds {
     };
 }
 
+// Store count and red, then green and blue as pairs of 32-bit lanes.
+// For up to floor(u32::MAX / 255) pixels even a full white prefix fits,
+// so ordinary frame histograms and prefix sums need only two additions.
+// Larger inputs retain the upper eight bits of each sum in a side array.
 struct Prefix {
-    counts: [u32; PREFIX_LEN],
-    sums: [[u64; 3]; PREFIX_LEN],
+    wide: bool,
+    // Keep the original scratch extent and lend these words to LZW between frames.
+    high: [[u32; 3]; PREFIX_LEN],
+    sums: [[u64; 2]; PREFIX_LEN],
 }
 
 impl Prefix {
     fn get(&self, index: usize) -> Moments {
+        let [cr, gb] = self.sums[index];
+        let mut sums = [cr >> 32, gb & 0xffff_ffff, gb >> 32];
+        if self.wide {
+            for (sum, upper) in sums.iter_mut().zip(self.high[index]) {
+                *sum |= u64::from(upper) << 32;
+            }
+        }
         Moments {
-            sums: self.sums[index],
-            count: self.counts[index],
+            count: cr as u32,
+            sums,
         }
     }
 
     fn put(&mut self, index: usize, moments: Moments) {
-        self.sums[index] = moments.sums;
-        self.counts[index] = moments.count;
+        let [r, g, b] = moments.sums;
+        self.sums[index] = [
+            u64::from(moments.count) | (r << 32),
+            (g & 0xffff_ffff) | (b << 32),
+        ];
+        self.high[index] = moments.sums.map(|value| (value >> 32) as u32);
     }
 
-    fn populate(&mut self, prepared_rgba: &[u8]) {
-        self.counts.fill(0);
-        self.sums.fill([0; 3]);
-
-        for rgba in prepared_rgba.as_chunks::<4>().0 {
-            let red = usize::from(rgba[0] >> 3) + 1;
-            let green = usize::from(rgba[1] >> 2) + 1;
-            let blue = usize::from(rgba[2] >> 3) + 1;
-            let index = red * STRIDES[0] + green * STRIDES[1] + blue;
-            self.counts[index] += 1;
-            let sums = &mut self.sums[index];
-            sums[0] += u64::from(rgba[0]);
-            sums[1] += u64::from(rgba[1]);
-            sums[2] += u64::from(rgba[2]);
+    fn populate(&mut self, prepared_rgba: &[u8], wide: bool) {
+        self.wide = wide;
+        if wide {
+            self.high.fill([0; 3]);
+        }
+        self.sums.fill([0; 2]);
+        for &[r, g, b, _] in prepared_rgba.as_chunks::<4>().0 {
+            let index = (usize::from(r >> 3) + 1) * STRIDES[0]
+                + (usize::from(g >> 2) + 1) * STRIDES[1]
+                + usize::from(b >> 3)
+                + 1;
+            if wide {
+                let pixel = Moments {
+                    count: 1,
+                    sums: [r, g, b].map(u64::from),
+                };
+                self.put(index, self.get(index).plus(pixel));
+            } else {
+                let cell = &mut self.sums[index];
+                cell[0] += 1 + (u64::from(r) << 32);
+                cell[1] += u64::from(g) + (u64::from(b) << 32);
+            }
         }
     }
 
@@ -251,7 +278,7 @@ impl Prefix {
                 for blue in 1..BLUE_DIM {
                     let lower = row + blue;
                     let upper = lower + STRIDES[1];
-                    if self.counts[lower] + self.counts[upper] == 0 {
+                    if self.sums[lower][0] | self.sums[upper][0] == 0 {
                         continue;
                     }
                     if occupied == limit {
@@ -280,14 +307,16 @@ impl Prefix {
         let mut min = [RED_DIM as u8, GREEN_DIM as u8, BLUE_DIM as u8];
         let mut max = [0; 3];
         for red in 1..RED_DIM {
-            let mut plane = [Moments::ZERO; BLUE_DIM];
+            let mut plane = [[0u64; 2]; BLUE_DIM];
+            let mut full_plane = [Moments::ZERO; BLUE_DIM];
             for green in 1..GREEN_DIM {
-                let mut row = Moments::ZERO;
+                let mut row = [0u64; 2];
+                let mut full_row = Moments::ZERO;
                 let start = red * STRIDES[0] + green * STRIDES[1];
                 for (blue, plane_sum) in plane.iter_mut().enumerate().skip(1) {
                     let index = start + blue;
-                    let bin = self.get(index);
-                    if bin.count != 0 {
+                    let bin = self.sums[index];
+                    if bin[0] != 0 {
                         let position = [red as u8, green as u8, blue as u8];
                         for axis in 0..3 {
                             min[axis] = min[axis].min(position[axis]);
@@ -295,9 +324,17 @@ impl Prefix {
                         }
                     }
 
-                    row = row.plus(bin);
-                    *plane_sum = plane_sum.plus(row);
-                    self.put(index, plane_sum.plus(self.get(index - STRIDES[0])));
+                    if self.wide {
+                        full_row = full_row.plus(self.get(index));
+                        full_plane[blue] = full_plane[blue].plus(full_row);
+                        self.put(index, full_plane[blue].plus(self.get(index - STRIDES[0])));
+                        continue;
+                    }
+                    for k in 0..2 {
+                        row[k] += bin[k];
+                        plane_sum[k] += row[k];
+                        self.sums[index][k] = plane_sum[k] + self.sums[index - STRIDES[0]][k];
+                    }
                 }
             }
         }
@@ -502,6 +539,28 @@ mod tests {
         )
         .unwrap();
         output.as_chunks::<3>().0[..count].to_vec()
+    }
+
+    #[test]
+    fn wide_prefix_preserves_carries_and_resets_between_frames() {
+        let mut scratch = SCRATCH.lock().unwrap();
+        let prefix = &mut scratch.prefix;
+        let index = STRIDES[0] + STRIDES[1] + 1;
+        let count = u32::MAX / 255;
+        prefix.populate(&[255, 255, 255, 0], true);
+        let full = Moments {
+            count,
+            sums: [u64::from(u32::MAX); 3],
+        };
+        prefix.put(index, full);
+        let (_, total) = prefix.accumulate();
+        assert_eq!(total.count, count + 1);
+        assert_eq!(total.sums, [u64::from(u32::MAX) + 255; 3]);
+        prefix.high.fill([u32::MAX; 3]);
+        prefix.populate(&[1, 2, 3, 0], false);
+        let (_, total) = prefix.accumulate();
+        assert_eq!(total.count, 1);
+        assert_eq!(total.sums, [1, 2, 3]);
     }
 
     #[test]
