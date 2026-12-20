@@ -46,8 +46,8 @@
     "crates/owned-vp8/src/presets.rs": "4c95f3b7aee1eb7ed25b9a5c8ddbc7d5653b72ac212aae9ffbb67d9c5f628b0f",
     "crates/owned-vp8/src/probability.rs": "eba444bff2dee219f86d4be35f569fe3d344a24176ea3f0e7d526d288750f3d2",
     "crates/owned-vp8/src/qindices.rs": "6efaa7ddfb949ddadf005327758ce6026b54636d8218e9d7f7d152da6cbfc34a",
-    "crates/owned-vp8/src/rate.rs": "494dc0aab81f57d0181f3e3dda83586d2aa2af63f9632e7d52740152ca717113",
-    "crates/owned-vp8/src/residual.rs": "4c06cec98e5278fcb5cfb6b42f7d191add296d0b66d78695be27697cba1151df",
+    "crates/owned-vp8/src/rate.rs": "cae24e886f2f27f5a163a563437e6806675b46953ffd5e5544b07ff3c081e2ad",
+    "crates/owned-vp8/src/residual.rs": "3f9dbf6c718a90b41608eb43734cdb67869aabc1d495ba2717ba943cfa4fddd3",
     "crates/owned-vp8/src/segmentation.rs": "d100694a2e5ed4a4413c8f8b6da7d2861d7daac9cfb4bc9e7e9c2db4b8c19ee9",
     "crates/owned-vp8/src/textured.rs": "7fb61cbbafd072544672ddda4f1f9ce55fa6f5051274a3ddae497fd06717a71d",
     "crates/owned-vp8/src/transform.rs": "fa418d388542f0a8b08b968b7ff7d4b0b30c5c7a2402e0bcaa49e9b6ab2a77a2",
@@ -55,9 +55,9 @@
     "scripts/build/build-gif-scalar-wasm.ts": "f3339b35a9edd209a3c0af76db1c7debb3235a4bd9d375eb669dd8b2b509b4e8"
   },
   "artifact": {
-    "sha256": "17932007ac481f362d8eaf5b459270a8a250ab8c7faa2e976a31a9449f1bab98",
-    "rawBytes": 295471,
-    "gzipBytes": 104830,
+    "sha256": "b7bd1e59b42e5ace35d75c52a67bd9abf9211af5389e60bfefab0f2d90396662",
+    "rawBytes": 296707,
+    "gzipBytes": 105730,
     "gzipMethod": "gzip level 9, mtime 0",
     "initialLinearBytes": 1114112,
     "maxLinearBytes": 201326592

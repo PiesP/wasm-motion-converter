@@ -7,6 +7,12 @@ use crate::{BoolWriter, EncodeError};
 pub(crate) trait BoolSink {
     fn write(&mut self, probability_of_zero: u8, bit: bool) -> Result<(), EncodeError>;
 
+    /// Only the default rate estimator can combine these decisions. Context
+    /// zero excludes the EOB node, which the first token still needs.
+    fn price_small_token(&mut self, _group: usize, _magnitude: usize) -> bool {
+        false
+    }
+
     fn write_coeff(
         &mut self,
         _index: usize,
@@ -90,13 +96,21 @@ impl BoolSink for OpBuffer {
 }
 
 /// Cost is measured in 1/256 bit. No floating point or mutable statistics are
-/// involved in selection. The same token path is used by the real writer.
+/// involved in selection. Small token prices are checked against the writer's bit path.
 #[derive(Default)]
 pub(crate) struct RateCounter {
     pub cost: u64,
 }
 
 impl BoolSink for RateCounter {
+    fn price_small_token(&mut self, group: usize, magnitude: usize) -> bool {
+        if magnitude > 4 {
+            return false;
+        }
+        self.cost += u64::from(SMALL_TOKEN_COSTS[group][magnitude]);
+        true
+    }
+
     fn write(&mut self, probability_of_zero: u8, bit: bool) -> Result<(), EncodeError> {
         self.cost += u64::from(probability_cost(probability_of_zero, bit));
         Ok(())
@@ -189,15 +203,46 @@ const COSTS: [u16; 257] = {
     result
 };
 
-fn bit_cost(probability: u32) -> u32 {
-    u32::from(COSTS[probability as usize])
+// A zero predecessor omits the EOB bit. The first token may have context
+// zero from its neighbours instead, so the caller handles that case.
+// The sign bit has equal cost for either sign.
+const COEFF_GROUPS: usize = crate::default_coeff_probs::DEFAULT_COEFF_PROBS.len() / 11;
+static SMALL_TOKEN_COSTS: [[u16; 5]; COEFF_GROUPS] = {
+    let p = &crate::default_coeff_probs::DEFAULT_COEFF_PROBS;
+    let mut table = [[0; 5]; COEFF_GROUPS];
+    let mut group = 0;
+    while group < table.len() {
+        let i = group * 11;
+        let more = if group % 3 == 0 {
+            0
+        } else {
+            probability_cost(p[i], true)
+        };
+        let signed = more + probability_cost(p[i + 1], true) + probability_cost(128, false);
+        let many = signed + probability_cost(p[i + 2], true) + probability_cost(p[i + 3], false);
+        let last = many + probability_cost(p[i + 4], true);
+        // At most seven costs, each bounded by 4096.
+        table[group] = [
+            (more + probability_cost(p[i + 1], false)) as u16,
+            (signed + probability_cost(p[i + 2], false)) as u16,
+            (many + probability_cost(p[i + 4], false)) as u16,
+            (last + probability_cost(p[i + 5], false)) as u16,
+            (last + probability_cost(p[i + 5], true)) as u16,
+        ];
+        group += 1;
+    }
+    table
+};
+
+const fn bit_cost(probability: u32) -> u32 {
+    COSTS[probability as usize] as u32
 }
 
-pub(crate) fn probability_cost(probability_of_zero: u8, bit: bool) -> u32 {
+pub(crate) const fn probability_cost(probability_of_zero: u8, bit: bool) -> u32 {
     bit_cost(if bit {
-        256 - u32::from(probability_of_zero)
+        256 - probability_of_zero as u32
     } else {
-        u32::from(probability_of_zero)
+        probability_of_zero as u32
     })
 }
 
