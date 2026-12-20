@@ -41,6 +41,7 @@ function instantiate(): {
   retained_result_ptr(): number;
   release_retained(handle: number): number;
   retained_palette_len(handle: number): number;
+  retained_hash(handle: number): number;
   retained_palette_ptr(handle: number): number;
   same_retained_pixels(first: number, second: number): number;
   capture_global_palette(handle: number): number;
@@ -211,6 +212,37 @@ describe('compiled scalar WASM and gifenc 1.0.3', () => {
     expect(wasm.same_retained_pixels(successor, duplicate)).toBe(1);
     expect(wasm.release_retained(duplicate)).toBe(0);
     expect(wasm.release_retained(successor)).toBe(0);
+  });
+
+  it('keeps index 255 and the expanded hash across histogram and LZW scratch reuse', () => {
+    const wasm = instantiate();
+    const colors = Array.from({ length: 256 }, (_, i) => [i & 248, (i & 7) << 3, 0]);
+    const indices = Uint8Array.from([...colors.keys(), 255, 0, 255]);
+    const input = Uint8Array.from(Array.from(indices).flatMap((i) => [...colors[i]!, 255]));
+    const expectedHash = indices.reduce((hash, i) => {
+      const [r, g] = colors[i]!;
+      return Math.imul(hash ^ ((r! << 16) | (g! << 8)), 0x01000193);
+    }, 0x811c9dc5);
+    const length = input.length;
+    expect(wasm.enable_retained(length)).toBe(0);
+    for (let frame = 0; frame < 2; frame++) {
+      expect(wasm.reserve_input(length)).toBe(0);
+      new Uint8Array(wasm.memory.buffer, wasm.input_ptr(), length).set(input);
+      expect(wasm.quantize(length, 256)).toBe(256);
+      const current = retainedHandle(wasm, wasm.map_retained(length, 256));
+      expect(wasm.retained_palette_len(current)).toBe(256);
+      expect(wasm.retained_hash(current)).toBe(expectedHash);
+      expect(new Uint8Array(wasm.memory.buffer, wasm.indices_ptr(), indices.length)).toEqual(
+        indices
+      );
+      const retained = retainedHandle(wasm, wasm.promote_retained(current));
+      const size = wasm.lzw_encode_retained(retained, 8, wasm.lzw_bound(indices.length));
+      expect(size).toBeGreaterThan(0);
+      expect(new Uint8Array(wasm.memory.buffer, wasm.lzw_output_ptr(), size)).toEqual(
+        referenceImageData(indices, 8)
+      );
+      expect(wasm.release_retained(retained)).toBe(0);
+    }
   });
 
   it('prepares exact Bayer RGBA in its admitted arena across strengths, geometry and reuse', () => {

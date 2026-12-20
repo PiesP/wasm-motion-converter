@@ -2,34 +2,37 @@
 
 use crate::palette::nearest_index;
 
-const CELL_COUNT: usize = 32 * 32 * 32;
-const WORD_BITS: usize = u32::BITS as usize;
+pub(crate) const CELL_COUNT: usize = 32 * 32 * 32;
 const MAX_PALETTE_BYTES: usize = 256 * 3;
 
-/// Reusable cache. Initialize directly in caller-owned static memory with
-/// `MapperScratch::EMPTY`.
-pub struct MapperScratch {
-    winners: [u8; CELL_COUNT],
-    occupied: [u32; CELL_COUNT / WORD_BITS],
+pub struct CompactPalette {
+    pub colors: [[u8; 3]; 256],
+    pub len: u16,
+    pub hash: u32,
 }
 
-impl MapperScratch {
-    pub const EMPTY: Self = Self {
-        winners: [0; CELL_COUNT],
-        occupied: [0; CELL_COUNT / WORD_BITS],
-    };
+fn valid_input(rgba: &[u8], palette: &[u8]) -> bool {
+    !rgba.is_empty()
+        && rgba.len().is_multiple_of(4)
+        && !palette.is_empty()
+        && palette.len() <= MAX_PALETTE_BYTES
+        && palette.len().is_multiple_of(3)
+}
 
-    fn index(&mut self, rgb: [u8; 3], palette: &[u8]) -> u8 {
-        let [red, green, blue] = rgb.map(|channel| usize::from(channel >> 3));
-        let cell = (red << 10) | (green << 5) | blue;
-        let word = &mut self.occupied[cell / WORD_BITS];
-        let mask = 1 << (cell % WORD_BITS);
-        if *word & mask == 0 {
-            self.winners[cell] = nearest_index(rgb, palette);
-            *word |= mask;
-        }
-        self.winners[cell]
+// Zero marks an empty cell. Index 255 is stored as 256. Only the first
+// prepared pixel in a cell selects the winner and assigns its output index.
+fn mapped_index(
+    rgb: [u8; 3],
+    palette: &[u8],
+    cells: &mut [u16; CELL_COUNT],
+    assign: impl FnOnce(u8) -> u8,
+) -> u8 {
+    let [red, green, blue] = rgb.map(|channel| usize::from(channel >> 3));
+    let cell = &mut cells[(red << 10) | (green << 5) | blue];
+    if *cell == 0 {
+        *cell = u16::from(assign(nearest_index(rgb, palette))) + 1;
     }
+    (*cell - 1) as u8
 }
 
 /// Maps a nonempty slice of complete RGBA pixels to 1 through 256 packed RGB
@@ -42,26 +45,75 @@ impl MapperScratch {
 pub fn map_in_place(
     rgba: &mut [u8],
     packed_palette: &[u8],
-    scratch: &mut MapperScratch,
+    cells: &mut [u16; CELL_COUNT],
 ) -> Option<usize> {
-    if rgba.is_empty()
-        || !rgba.len().is_multiple_of(4)
-        || packed_palette.is_empty()
-        || packed_palette.len() > MAX_PALETTE_BYTES
-        || !packed_palette.len().is_multiple_of(3)
-    {
+    if !valid_input(rgba, packed_palette) {
         return None;
     }
-
-    scratch.occupied.fill(0);
+    cells.fill(0);
     let pixels = rgba.len() / 4;
     for index in 0..pixels {
         // The output index is at or before this pixel's RGBA start, so all
         // subsequent pixels are read from the original bytes.
         let [red, green, blue, _] = rgba.as_chunks::<4>().0[index];
-        rgba[index] = scratch.index([red, green, blue], packed_palette);
+        rgba[index] = mapped_index(
+            [red, green, blue],
+            packed_palette,
+            cells,
+            core::convert::identity,
+        );
     }
     Some(pixels)
+}
+
+/// Maps an admitted RGBA arena and compacts the winning colors in encounter order.
+/// The first pixel in each RGB555 cell still selects that cell's winner.
+pub fn map_compact_in_place(
+    rgba: &mut [u8],
+    palette: &[u8],
+    cells: &mut [u16; CELL_COUNT],
+) -> Option<CompactPalette> {
+    if !valid_input(rgba, palette) {
+        return None;
+    }
+    let colors = palette.as_chunks::<3>().0;
+    let mut compact = [0u32; 256];
+    let mut len = 0;
+    let mut remap = [u16::MAX; 256];
+    let mut hash = 0x811c9dc5u32;
+    cells.fill(0);
+    for pixel in 0..rgba.len() / 4 {
+        let [red, green, blue, _] = rgba.as_chunks::<4>().0[pixel];
+        let index = mapped_index([red, green, blue], palette, cells, |winner| {
+            let winner = usize::from(winner);
+            if remap[winner] == u16::MAX {
+                let [r, g, b] = colors[winner];
+                let packed = u32::from_be_bytes([0, r, g, b]);
+                // A new entry can only come from a previously unseen
+                // winner, so there are at most palette.len() / 3 entries.
+                let index = compact[..len]
+                    .iter()
+                    .position(|&c| c == packed)
+                    .unwrap_or_else(|| {
+                        compact[len] = packed;
+                        len += 1;
+                        len - 1
+                    });
+                remap[winner] = index as u16;
+            }
+            remap[winner] as u8
+        });
+        rgba[pixel] = index;
+        hash = (hash ^ compact[usize::from(index)]).wrapping_mul(0x0100_0193);
+    }
+    Some(CompactPalette {
+        colors: compact.map(|p| {
+            let [_, r, g, b] = p.to_be_bytes();
+            [r, g, b]
+        }),
+        len: len as u16,
+        hash,
+    })
 }
 
 #[cfg(test)]
@@ -79,7 +131,7 @@ mod tests {
             [248, 248, 248, 255],
         ];
         let second = [first[1], first[0], first[2], first[4], first[3]];
-        let mut scratch = MapperScratch::EMPTY;
+        let mut scratch = [0u16; CELL_COUNT];
         let mut output = first;
 
         assert_eq!(
@@ -102,14 +154,14 @@ mod tests {
     fn greatest_tied_index_including_255_is_cacheable() {
         let mut input = [5, 7, 9, 0, 6, 7, 8, 255];
         let palette = [0; MAX_PALETTE_BYTES];
-        let mut scratch = MapperScratch::EMPTY;
+        let mut scratch = [0u16; CELL_COUNT];
         assert_eq!(map_in_place(&mut input, &palette, &mut scratch), Some(2));
         assert_eq!(input, [255, 255, 9, 0, 6, 7, 8, 255]);
     }
 
     #[test]
     fn invalid_dimensions_and_palettes_leave_input_untouched() {
-        let mut scratch = MapperScratch::EMPTY;
+        let mut scratch = [0u16; CELL_COUNT];
         let mut input = [170; 5];
         assert_eq!(map_in_place(&mut input, &[1, 2, 3], &mut scratch), None);
         assert_eq!(
