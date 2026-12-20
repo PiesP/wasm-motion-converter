@@ -437,3 +437,21 @@ No other confirmed repository documentation/code conflict was found in the
 inspected VP8, runtime-route, resource-policy and build-convention scope.
 Historical version-bound statements and the stale prior dist are retained as
 historical evidence rather than labeled contradictions.
+
+## Fixed-pixel evidence recovery
+
+After a complete comparison passes every size, PSNR and SSIM gate, the current
+comparator stores each distinct packed RGB24 frame once per run in
+`rgb-objects/<sha256>.gz`. The hash covers packed bytes. The fixture input
+hash can include stride padding. The run retains `rgb-index.json`, identities,
+results, encoded WebP files and metric records. Only files created by that
+comparison are eligible. A diagnostic subset or failing gate keeps its raw files. Interruption before
+index publication leaves raw files in place. During retirement some files
+may already require restoration. Both comparison entrypoints accept
+`--keep-rgb` to retain loose files
+for downstream consumers. Restore into a new directory with
+`node scripts/test/owned-vp8-rgb.ts RUN NEW_DIRECTORY`. The command checks
+geometry, decompression length and SHA-256 and refuses existing destinations.
+
+Archived contracts still require their original signed checkouts and pins.
+Restoration does not reopen a frozen cohort or change its verdict.

@@ -232,6 +232,7 @@ export function isKnownConversionErrorCode(value: string): value is ErrorCode {
     value === 'DECODER_ERROR' ||
     value === 'ENCODER_ERROR' ||
     value === 'STORAGE_QUOTA_EXCEEDED' ||
+    value === 'GIF_STORAGE_LOAD_FAILED' ||
     value === 'CORRUPT_OUTPUT'
   );
 }
@@ -279,6 +280,8 @@ export function classifyConversionError(
     return { ...baseContext, type: 'storage', code: knownCode };
   if (knownCode === 'STORAGE_QUOTA_EXCEEDED')
     return { ...baseContext, type: 'storageQuota', code: knownCode };
+  if (knownCode === 'GIF_STORAGE_LOAD_FAILED')
+    return { ...baseContext, type: 'storageLoad', code: knownCode };
 
   // A known producer code survives harmless diagnostic wording changes.
   // Keep the more specific existing rule when its code agrees with the producer.

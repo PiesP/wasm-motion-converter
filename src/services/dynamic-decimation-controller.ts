@@ -4,19 +4,15 @@
 /**
  * Dynamic Decimation Controller
  *
- * Shared utility for GIF and WebP encoders that monitors JS heap usage
- * and dynamically skips frames when memory pressure exceeds thresholds.
- *
- * Thresholds:
- *   - MEM_THRESHOLD (70%): monitoring activates, consecutive warnings tracked
- *   - MEM_CRITICAL (85%): aggressive skip (every other frame)
- *   - Sustained pressure (≥3 consecutive warnings above threshold): skip every 3rd frame
+ * Sample the supplied usage percentage at delivered source indices divisible
+ * by five. The active policy applies between samples. Three consecutive
+ * samples above the warning threshold select one skip per three frames.
+ * A sample above the critical threshold selects one skip per two frames.
  */
 
 import { logger } from '@utils/logger';
 import { getMemoryInfo } from '@utils/memory-monitor';
 
-/** Memory threshold for dynamic decimation (percentage of JS heap limit) */
 export const DYNAMIC_DECIMATION_MEM_THRESHOLD = 70;
 export const DYNAMIC_DECIMATION_MEM_CRITICAL = 85;
 
@@ -100,7 +96,7 @@ export function createDynamicDecimationController(
     }
 
     // Always retain the first frame so short conversions produce a visible
-    // result even when the heap is already under pressure.
+    // result even when the first sample shows pressure.
     if (frameNum === 0 || policy === 'none' || usagePercentage === null) return false;
 
     const divisor = policy === 'critical' ? 2 : 3;

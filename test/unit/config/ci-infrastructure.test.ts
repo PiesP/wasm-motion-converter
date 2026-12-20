@@ -5,6 +5,9 @@ import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import cloudflare from '../../../cloudflare.config.ts';
+import bundler from '../../../wrangler.config.ts';
+
 const root = resolve(import.meta.dirname, '../../..');
 
 function jobBlock(workflow: string, jobId: string): string {
@@ -87,6 +90,19 @@ describe('CI and Pages infrastructure', () => {
       packageJson.packageManager.replace(/^pnpm@/, '')
     );
     expect(wrangler).not.toMatch(/^NODE_VERSION\s*=/m);
+  });
+
+  it('packages the Pages output with the same site identity and custom 404', () => {
+    const pages = readFileSync(resolve(root, 'wrangler.toml'), 'utf8');
+    const output = pages.match(/^pages_build_output_dir\s*=\s*"([^"]+)"/m)?.[1];
+    expect(bundler).toMatchObject({ assetsDirectory: `./${output}` });
+    expect(cloudflare).toEqual({
+      worker: {
+        name: pages.match(/^name\s*=\s*"([^"]+)"/m)?.[1],
+        compatibilityDate: pages.match(/^compatibility_date\s*=\s*"([^"]+)"/m)?.[1],
+        assets: { notFoundHandling: '404-page' },
+      },
+    });
   });
 
   it('preserves security gates while routing expensive scans by changed path', () => {

@@ -482,7 +482,7 @@ The sections below identify the shipped code and the separate development oracle
 
 ## solid-js
 
-- **Version:** 1.9.19
+- **Version:** 1.9.21
 - **License:** MIT
 - **Repository:** https://github.com/solidjs/solid
 - **Purpose:** UI framework (reactive signals, components)
@@ -1482,7 +1482,7 @@ The declared Vite development dependency emits browser helpers in the production
 
 ### @voidzero-dev/vite-plus-core
 
-- **Version:** 8.4.2000
+- **Version:** 8.4.4001
 - **License:** MIT
 - **Repository:** https://github.com/voidzero-dev/vite-plus
 - **Purpose:** Build-generated Vite/Rolldown browser helpers
@@ -2306,36 +2306,6 @@ The declared Vite development dependency emits browser helpers in the production
     > > The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
     > >
     > > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-    >
-    > ---------------------------------------
-    >
-    > ## etag
-    > License: MIT
-    > By: Douglas Christopher Wilson, David Björklund
-    > Repository: https://github.com/jshttp/etag
-    >
-    > > (The MIT License)
-    > >
-    > > Copyright (c) 2014-2016 Douglas Christopher Wilson
-    > >
-    > > Permission is hereby granted, free of charge, to any person obtaining
-    > > a copy of this software and associated documentation files (the
-    > > 'Software'), to deal in the Software without restriction, including
-    > > without limitation the rights to use, copy, modify, merge, publish,
-    > > distribute, sublicense, and/or sell copies of the Software, and to
-    > > permit persons to whom the Software is furnished to do so, subject to
-    > > the following conditions:
-    > >
-    > > The above copyright notice and this permission notice shall be
-    > > included in all copies or substantial portions of the Software.
-    > >
-    > > THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND,
-    > > EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-    > > MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-    > > IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-    > > CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-    > > TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
-    > > SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
     >
     > ---------------------------------------
     >

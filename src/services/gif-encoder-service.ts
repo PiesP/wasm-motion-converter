@@ -4,19 +4,9 @@
 /**
  * GIF Encoder Service — Streaming Architecture
  *
- * Interleaves decoding and encoding: each selected frame is indexed immediately,
- * then written when the next selected source timestamp fixes its display hold.
- * The conversion owns one admitted RGBA arena and at most two protected indexed
- * frames. When that layout cannot fit, the admitted JS-index route is used.
- *
- * Previous architecture held ALL decoded frames in an array, causing:
- *   - 1080p @ 30fps × 5s = 146 frames × 6MB = ~900MB peak
- *   - GC thrashing from per-frame allocations
- *
- * Pipeline:
- *   1. decodeFrames streams frames via callback (no array accumulation)
- *   2. Per frame: admitted WASM RGBA → exact dither → quantize/mapPalette → pending index
- *   3. Encoder writes GIF incrementally
+ * The retained path accepts a direct read into its RGBA arena or stages
+ * host pixels. It protects up to two indexed frames while resolving display
+ * holds. When that layout cannot fit, the admitted JS-index route is used.
  */
 
 import { schedulerYield as yieldToMain } from '@piesp/browser-core/util';
@@ -169,9 +159,8 @@ function remapToGifGlobalPalette(
 /**
  * Encode demuxed video frames to GIF with streaming decode→encode.
  *
- * Instead of collecting all decoded frames into an array first, each frame
- * is encoded immediately upon decoding. This reduces peak memory from
- * O(N × frame_size) to O(frame_size) for decoded frames. Encoded output has a separate budget.
+ * An indexed frame can stay pending until a later timestamp or the clip
+ * endpoint fixes its hold. Encoded output has a separate budget.
  */
 export function encodeGif(
   demux: DemuxResult,
@@ -513,10 +502,8 @@ export async function encodeGif(
 
     totalInputFrames = frameNum;
 
-    // Yield to browser event loop every 5 frames to prevent UI freezing.
-    // Per-frame setTimeout(0) adds 1-4ms overhead per frame (150-600ms total
-    // for a 150-frame video). Yielding every 5 frames reduces this to ~30-120ms
-    // while still keeping the UI responsive.
+    // The decoder assigns this zero-based index before cadence selection,
+    // so the indices delivered here can have gaps.
     if (frameNum % 5 === 0) {
       try {
         await yieldToMain();

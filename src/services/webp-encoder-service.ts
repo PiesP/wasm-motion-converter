@@ -55,7 +55,6 @@ export async function encodeWebpOwned(
 
   const startTime = performance.now();
 
-  // Streaming encode state — use incremental muxer to avoid O(N) memory accumulation
   const muxer = new StreamingWebpMuxer(w, h, opts, opts.profileOperation, opts.playCount);
   const frameMemoryBudget = new WebpFrameMemoryBudget({
     codedWidth: demux.config.codedWidth ?? srcW,
@@ -93,7 +92,6 @@ export async function encodeWebpOwned(
   // Additional sampling policy uses supplied conversion accounting when available.
   const decimationController = createDynamicDecimationController(opts.decimationMemoryCheck);
 
-  // Decode frames with streaming callback — each frame is encoded immediately
   try {
     encoder = await createOwnedVp8Encoder({
       accounting: broker,
@@ -140,7 +138,6 @@ export async function encodeWebpOwned(
             });
           }
         },
-        // Streaming callback: encode each frame immediately upon decoding
         onFrameAvailable: async (rgbData, _frameDurationMs, _frameNum, memoryHandoff, timing) => {
           if (signal?.aborted) {
             globalBufferPool.release(rgbData);

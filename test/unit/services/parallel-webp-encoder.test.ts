@@ -336,6 +336,47 @@ describe('createStreamingWebpEncoder tail timing', () => {
     encoder.dispose();
   });
 
+  it.each(['resolve', 'reject'])(
+    'never returns output when cancelled during Blob readback (%s)',
+    async (outcome) => {
+      const controller = new AbortController();
+      const encoder = createStreamingWebpEncoder(
+        createWorkerPool(),
+        16,
+        16,
+        'medium',
+        1,
+        undefined,
+        undefined,
+        controller.signal
+      );
+      const started = Promise.withResolvers<void>();
+      const read = Promise.withResolvers<ArrayBuffer>();
+      const spy = vi.spyOn(Blob.prototype, 'arrayBuffer').mockImplementationOnce(() => {
+        started.resolve();
+        return read.promise;
+      });
+      try {
+        await encoder.submit(new Uint8Array(16), 100);
+        mocks.pending.get(0)!.resolve({ id: 0, bitstream: new Uint8Array(8) });
+        const finishing = encoder.finish();
+        await started.promise;
+        controller.abort();
+        if (outcome === 'resolve') {
+          read.resolve(new ArrayBuffer(64));
+          await expect(finishing).rejects.toMatchObject({ name: 'AbortError' });
+        } else {
+          const error = new Error('Late Blob read failure');
+          read.reject(error);
+          await expect(finishing).rejects.toBe(error);
+        }
+      } finally {
+        spy.mockRestore();
+        encoder.dispose();
+      }
+    }
+  );
+
   it('cancels finish without waiting for a hung worker task', async () => {
     const controller = new AbortController();
     const budget = new WebpFrameMemoryBudget({

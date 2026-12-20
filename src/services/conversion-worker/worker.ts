@@ -97,9 +97,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         self.postMessage(msg, transferables ?? []);
       };
 
+      let gifStorageImportFailed = false;
       try {
         if (request.documentGif) {
-          const { openGifChunkStore } = await import('@services/gif-chunk-store');
+          const { openGifChunkStore } = await import('@services/gif-chunk-store').catch(
+            (error: unknown) => {
+              gifStorageImportFailed = true;
+              throw error;
+            }
+          );
           const store = await openGifChunkStore('document');
           try {
             const writer = await store.attachWriter(request.documentGif);
@@ -176,7 +182,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
                   ? 'DECODER_ERROR'
                   : ownedVp8FailureKind !== undefined
                     ? OWNED_VP8_FAILURE_CODES[ownedVp8FailureKind]
-                    : classifyWorkerError(message);
+                    : gifStorageImportFailed
+                      ? 'GIF_STORAGE_LOAD_FAILED'
+                      : classifyWorkerError(message);
 
         respond({
           type: 'error',

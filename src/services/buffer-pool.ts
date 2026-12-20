@@ -149,7 +149,7 @@ export class BufferPool {
     return this.totalPooledBytes + this.totalActiveBytes;
   }
 
-  /** Release accounting after a successful zero-copy transfer to another realm. */
+  /** Release sender accounting after ownership transfers to another realm. */
   releaseTransferred(buffer: ArrayBuffer): void {
     this.releaseActive(buffer);
   }

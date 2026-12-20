@@ -47,6 +47,7 @@
   "error.technicalDetails": "Technical details",
   "error.storage": "The browser no longer has this GIF. Retry conversion to create it again.",
   "error.storageQuota": "This conversion reached the browser’s storage limit for this site. If a partial GIF appears, delete it before retrying with a smaller output.",
+  "error.storageLoad": "The GIF storage component could not load. Check your connection and delete any incomplete GIF shown before retrying.",
   "error.timeout": "The conversion took too long. Try a shorter video or lower quality settings.",
   "error.unknown": "Conversion failed unexpectedly",
   "footer.buildDate": "Build date (UTC)",
