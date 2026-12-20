@@ -490,6 +490,11 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
                   <video
                     ref={(element) => {
                       previewVideoElement = element;
+                      onCleanup(() => {
+                        if (previewVideoElement !== element) return;
+                        previewVideoElement = undefined;
+                        endSelectionPreview();
+                      });
                       bindPreviewSource(element);
                     }}
                     id="selection-preview-video"
