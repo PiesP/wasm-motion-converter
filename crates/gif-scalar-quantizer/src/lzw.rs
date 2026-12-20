@@ -9,6 +9,7 @@ const _: () = assert!(SLOT_COUNT.is_power_of_two() && SLOT_COUNT > CODE_LIMIT as
 const KEY_BITS: u32 = 20;
 const KEY_MASK: u32 = (1 << KEY_BITS) - 1;
 const BLOCK_LIMIT: u8 = 254;
+const _: () = assert!(BLOCK_LIMIT.is_multiple_of(2));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LzwError {
@@ -53,6 +54,7 @@ pub fn encode_lzw(
     depth: u8,
     output: &mut [u8],
     slots: &mut [u32; SLOT_COUNT],
+    entries: &mut [u16],
 ) -> Result<usize, LzwError> {
     if !(2..=8).contains(&depth) {
         return Err(LzwError::InvalidDepth);
@@ -66,42 +68,118 @@ pub fn encode_lzw(
     let mut writer = SubBlocks::new(output);
     writer.byte(depth)?;
 
-    let mut width = depth + 1;
+    let width = depth + 1;
     writer.code(clear, width)?;
-    if let Some((&first, remaining)) = indices.split_first() {
-        slots.fill(0);
-        let mut next_code = clear + 2;
-        let mut prefix = u16::from(first);
-
-        for &index in remaining {
-            let key = (u32::from(prefix) << 8) | u32::from(index);
-            let (slot, entry) = lookup(slots, key);
-            if entry != 0 {
-                prefix = (entry >> KEY_BITS) as u16;
-                continue;
-            }
-
-            writer.code(prefix, width)?;
-            width = next_width(width, next_code);
-
-            if next_code == CODE_LIMIT {
-                writer.code(clear, width)?;
-                slots.fill(0);
-                width = depth + 1;
-                next_code = clear + 2;
-            } else {
-                slots[slot] = (u32::from(next_code) << KEY_BITS) | key;
-                next_code += 1;
-            }
-            prefix = u16::from(index);
+    if indices.is_empty() {
+        writer.code(clear + 1, width)?;
+    } else {
+        // At seven bits the direct table occupies 1 MiB. Avoid clearing
+        // more than eight entries per pixel on small frames. A full eight-bit
+        // table would exceed the available palette scratch.
+        let space = usize::from(clear) * usize::from(CODE_LIMIT);
+        if depth <= 7 && indices.len() >= space / 8 && entries.len() >= space {
+            let table = &mut entries[..space];
+            table.fill(0);
+            write_codes(
+                indices,
+                depth,
+                &mut writer,
+                Direct {
+                    table,
+                    generation: CODE_LIMIT,
+                },
+            )?;
+        } else {
+            slots.fill(0);
+            write_codes(indices, depth, &mut writer, Hashed(slots))?;
         }
-
-        writer.code(prefix, width)?;
-        width = next_width(width, next_code);
     }
-
-    writer.code(clear + 1, width)?;
     writer.finish()
+}
+
+// A hit extends the current phrase. A miss installs the next code if
+// there is room, and the caller emits the previous phrase.
+trait Dictionary {
+    fn extend(&mut self, prefix: u16, index: u8, next: u16) -> Option<u16>;
+    fn reset(&mut self);
+}
+
+struct Hashed<'a>(&'a mut [u32; SLOT_COUNT]);
+impl Dictionary for Hashed<'_> {
+    fn extend(&mut self, prefix: u16, index: u8, next: u16) -> Option<u16> {
+        let key = (u32::from(prefix) << 8) | u32::from(index);
+        let (slot, entry) = lookup(self.0, key);
+        if entry != 0 {
+            return Some((entry >> KEY_BITS) as u16);
+        }
+        if next < CODE_LIMIT {
+            self.0[slot] = (u32::from(next) << KEY_BITS) | key;
+        }
+        None
+    }
+    fn reset(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+// Each literal has a row of 4096 prefix codes. The high four bits tag
+// the current dictionary. Older entries are strictly below generation
+// because we clear the table before reusing the first nonzero tag.
+struct Direct<'a> {
+    table: &'a mut [u16],
+    generation: u16,
+}
+impl Dictionary for Direct<'_> {
+    fn extend(&mut self, prefix: u16, index: u8, next: u16) -> Option<u16> {
+        let slot = (usize::from(index) << MAX_CODE_WIDTH) | usize::from(prefix);
+        let entry = self.table[slot];
+        if entry >= self.generation {
+            return Some(entry & (CODE_LIMIT - 1));
+        }
+        if next < CODE_LIMIT {
+            self.table[slot] = self.generation | next;
+        }
+        None
+    }
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(CODE_LIMIT);
+        if self.generation == 0 {
+            self.table.fill(0);
+            self.generation = CODE_LIMIT;
+        }
+    }
+}
+
+fn write_codes(
+    indices: &[u8],
+    depth: u8,
+    writer: &mut SubBlocks<'_>,
+    mut dictionary: impl Dictionary,
+) -> Result<(), LzwError> {
+    let clear = 1_u16 << depth;
+    // Index each emitted phrase by the code the encoder would assign.
+    // The last slot holds the phrase that triggers a clear or ends the image.
+    let mut codes = [0u16; CODE_LIMIT as usize + 1];
+    let mut next = clear + 2;
+    let mut prefix = u16::from(indices[0]);
+    for &index in &indices[1..] {
+        if let Some(code) = dictionary.extend(prefix, index, next) {
+            prefix = code;
+            continue;
+        }
+        codes[usize::from(next)] = prefix;
+        next += 1;
+        if next > CODE_LIMIT {
+            let width = writer.run(&codes, depth, next)?;
+            writer.code(clear, width)?;
+            dictionary.reset();
+            next = clear + 2;
+        }
+        prefix = u16::from(index);
+    }
+    codes[usize::from(next)] = prefix;
+    let width = writer.run(&codes, depth, next + 1)?;
+    writer.code(clear + 1, width)
 }
 
 // The decoder learns one entry when it reads the just-emitted data code.
@@ -141,35 +219,61 @@ impl<'a> SubBlocks<'a> {
         Ok(())
     }
 
-    fn payload_byte(&mut self, value: u8) -> Result<(), LzwError> {
+    // Emit pairs until the final partial word. The even block size
+    // ensures no pair straddles a length byte.
+    fn payload(&mut self, bytes: &[u8]) -> Result<(), LzwError> {
+        debug_assert!((1..=2).contains(&bytes.len()));
         if self.block_len == 0 {
             self.length_offset = self.written;
             self.byte(0)?;
         }
-        self.byte(value)?;
-        self.block_len += 1;
+        let end = self.written + bytes.len();
+        let dst = self
+            .output
+            .get_mut(self.written..end)
+            .ok_or(LzwError::OutputTooSmall)?;
+        dst.copy_from_slice(bytes);
+        self.written = end;
+        self.block_len += bytes.len() as u8;
         if self.block_len == BLOCK_LIMIT {
-            self.output[self.length_offset] = self.block_len;
+            self.output[self.length_offset] = BLOCK_LIMIT;
             self.block_len = 0;
         }
         Ok(())
+    }
+
+    // The code at the width threshold is still read at the old width.
+    // Return the width of the following clear or end code.
+    fn run(&mut self, codes: &[u16], depth: u8, next: u16) -> Result<u8, LzwError> {
+        let mut width = depth + 1;
+        let mut pos = (1_u16 << depth) + 2;
+        while pos < next {
+            let end = ((1u16 << width) + 1).min(next);
+            for &code in &codes[usize::from(pos)..usize::from(end)] {
+                self.code(code, width)?;
+            }
+            width = next_width(width, end - 1);
+            pos = end;
+        }
+        Ok(width)
     }
 
     fn code(&mut self, code: u16, width: u8) -> Result<(), LzwError> {
         debug_assert!(code < 1 << width);
         self.pending |= u32::from(code) << self.pending_bits;
         self.pending_bits += width;
-        while self.pending_bits >= 8 {
-            self.payload_byte(self.pending as u8)?;
-            self.pending >>= 8;
-            self.pending_bits -= 8;
+        if self.pending_bits >= 16 {
+            self.payload(&(self.pending as u16).to_le_bytes())?;
+            self.pending >>= 16;
+            self.pending_bits -= 16;
         }
         Ok(())
     }
 
     fn finish(mut self) -> Result<usize, LzwError> {
         if self.pending_bits != 0 {
-            self.payload_byte(self.pending as u8)?;
+            let length = usize::from(self.pending_bits.div_ceil(8));
+            self.payload(&self.pending.to_le_bytes()[..length])?;
         }
         if self.block_len != 0 {
             self.output[self.length_offset] = self.block_len;
@@ -186,7 +290,7 @@ mod tests {
     fn encoded(indices: &[u8], depth: u8) -> Vec<u8> {
         let mut output = vec![0; indices.len() * 2 + 16];
         let mut scratch = [0u32; SLOT_COUNT];
-        let count = encode_lzw(indices, depth, &mut output, &mut scratch).unwrap();
+        let count = encode_lzw(indices, depth, &mut output, &mut scratch, &mut []).unwrap();
         output.truncate(count);
         output
     }
@@ -304,7 +408,7 @@ mod tests {
                     input[i] = clear;
                     let mut output = [0xab; 64];
                     assert_eq!(
-                        encode_lzw(&input, depth, &mut output, &mut scratch),
+                        encode_lzw(&input, depth, &mut output, &mut scratch, &mut []),
                         Err(LzwError::InvalidIndex)
                     );
                     assert_eq!(output, [0xab; 64]);
@@ -320,24 +424,69 @@ mod tests {
         let mut scratch = [0u32; SLOT_COUNT];
         for depth in [0, 1, 9, 255] {
             assert_eq!(
-                encode_lzw(&[1], depth, &mut output, &mut scratch),
+                encode_lzw(&[1], depth, &mut output, &mut scratch, &mut []),
                 Err(LzwError::InvalidDepth)
             );
         }
         assert_eq!(
-            encode_lzw(&[1, 4], 2, &mut output, &mut scratch),
+            encode_lzw(&[1, 4], 2, &mut output, &mut scratch, &mut []),
             Err(LzwError::InvalidIndex)
         );
         assert_eq!(output, [238; 12]);
         for capacity in 0..5 {
             assert_eq!(
-                encode_lzw(&[0, 1, 2], 2, &mut output[..capacity], &mut scratch),
+                encode_lzw(
+                    &[0, 1, 2],
+                    2,
+                    &mut output[..capacity],
+                    &mut scratch,
+                    &mut []
+                ),
                 Err(LzwError::OutputTooSmall)
             );
         }
-        assert_eq!(encode_lzw(&[0, 1, 2], 2, &mut output, &mut scratch), Ok(5));
+        assert_eq!(
+            encode_lzw(&[0, 1, 2], 2, &mut output, &mut scratch, &mut []),
+            Ok(5)
+        );
         assert_eq!(&output[..5], &[2, 2, 0x44, 0x54, 0]);
         assert_eq!(&output[5..], &[238; 7]);
+    }
+
+    #[test]
+    fn direct_and_hashed_streams_match_across_tag_wraps_and_reuse() {
+        let mut entries = vec![u16::MAX; 128 * 4096];
+        let mut slots = [0; SLOT_COUNT];
+        let mut seed = 7u32;
+        for depth in [7, 2, 5, 6, 7] {
+            let indices: Vec<u8> = (0..220_000)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> (32 - depth)) as u8
+                })
+                .collect();
+            let expected = encoded(&indices, depth);
+            let mut output = vec![0xab; expected.len() + 5];
+            let length =
+                encode_lzw(&indices, depth, &mut output, &mut slots, &mut entries).unwrap();
+            assert_eq!(&output[..length], expected);
+            assert_eq!(&output[length..], &[0xab; 5]);
+            let (pixels, clears, _) = decoded(&expected);
+            assert_eq!(pixels, indices);
+            if depth == 7 {
+                assert!(clears > 30);
+            }
+            assert_eq!(
+                encode_lzw(
+                    &indices,
+                    depth,
+                    &mut output[..length - 1],
+                    &mut slots,
+                    &mut entries
+                ),
+                Err(LzwError::OutputTooSmall)
+            );
+        }
     }
 
     #[test]

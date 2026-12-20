@@ -645,8 +645,8 @@ fn lzw_encode_from(index_start: usize, pixel_count: u32, depth: u32, output_capa
     let output = unsafe {
         core::slice::from_raw_parts_mut(output_start as *mut u8, output_capacity as usize)
     };
-    let slots = state.scratch.work_words();
-    match encode_lzw(indices, depth as u8, output, slots) {
+    let (slots, entries) = state.scratch.lzw_tables();
+    match encode_lzw(indices, depth as u8, output, slots, entries) {
         Ok(length) => length as i32,
         Err(LzwError::InvalidDepth | LzwError::InvalidIndex) => -1,
         Err(LzwError::OutputTooSmall) => -2,
