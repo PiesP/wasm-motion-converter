@@ -4,11 +4,10 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 
-import type { Page } from '@playwright/test';
+import type { JSHandle, Page } from '@playwright/test';
 
 import type { CapacityRecord } from './owned-vp8-owner-retention.ts';
 
-const WORKER_ASSET = /^assets\/worker-[\w-]+\.js$/;
 const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 96 * 1024 * 1024;
 const MAX_SMALL_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -19,7 +18,35 @@ export type DirectOwnerSnapshot = {
   records: CapacityRecord[];
 };
 
+// These isolated pages create the compiled Worker directly, outside the app proxy.
+// Keep the approved URL in its document and reuse it until the page closes.
+export function directWorkerFactory(workerPath: string): () => Worker {
+  if (!/^assets\/worker-[\w-]+\.js$/.test(workerPath))
+    throw new TypeError('Direct Worker asset path is invalid');
+  const expected = new URL('/' + workerPath, location.origin).href;
+  const factory = Reflect.get(globalThis, 'trustedTypes') as
+    | {
+        createPolicy(
+          name: string,
+          rules: { createScriptURL(input: string): string }
+        ): {
+          createScriptURL(input: string): object;
+        };
+      }
+    | undefined;
+  if (factory === undefined) return () => new Worker(expected, { type: 'module' });
+  const policy = factory.createPolicy('dropconvert-conversion-worker', {
+    createScriptURL(input) {
+      if (input !== expected) throw new TypeError('Unexpected direct Worker URL');
+      return input;
+    },
+  });
+  const approved = policy.createScriptURL(expected);
+  return () => Reflect.construct(Worker, [approved, { type: 'module' }]) as Worker;
+}
+
 export type DirectOwnerRequest = {
+  createWorker: JSHandle<() => Worker>;
   workerPath: string;
   inputBase64: string;
   requestId: string;
@@ -72,7 +99,10 @@ export function assertDirectOwnerSnapshot(
 }
 
 function validateRequest(request: DirectOwnerRequest) {
-  assert(WORKER_ASSET.test(request.workerPath), 'Direct Worker asset path is invalid');
+  assert(
+    /^assets\/worker-[\w-]+\.js$/.test(request.workerPath),
+    'Direct Worker asset path is invalid'
+  );
   assert(request.requestId.length > 0, 'Direct Worker request ID is empty');
   const inputBytes = Buffer.from(request.inputBase64, 'base64');
   assert(
@@ -89,9 +119,9 @@ function validateRequest(request: DirectOwnerRequest) {
 /** One actual bundled conversion Worker and one transferred input per completed request. */
 export async function runDirectOwnerCompletion(page: Page, request: DirectOwnerRequest) {
   validateRequest(request);
-  const { workerPath, inputBase64, requestId, config, options } = request;
+  const { createWorker, inputBase64, requestId, config, options } = request;
   const result = await page.evaluate(
-    async ({ workerPath, inputBase64, requestId, config, options }) => {
+    async ({ createWorker, inputBase64, requestId, config, options }) => {
       const input = Uint8Array.from(atob(inputBase64), (character) => character.charCodeAt(0));
       return new Promise<{
         requestId: string;
@@ -101,7 +131,7 @@ export async function runDirectOwnerCompletion(page: Page, request: DirectOwnerR
         progressCount: number;
         ownedProgressCount: number;
       }>((resolve, reject) => {
-        const worker = new Worker(`/${workerPath}`, { type: 'module' });
+        const worker = createWorker();
         let started = false;
         let settled = false;
         let progressCount = 0;
@@ -178,7 +208,7 @@ export async function runDirectOwnerCompletion(page: Page, request: DirectOwnerR
         });
       });
     },
-    { workerPath, inputBase64, requestId, config, options }
+    { createWorker, inputBase64, requestId, config, options }
   );
   assert(result.outputBytes > 0 && result.outputBytes <= MAX_OUTPUT_BYTES);
   assert(result.outputBytes <= MAX_SMALL_OUTPUT_BYTES);
@@ -191,16 +221,16 @@ export async function runDirectOwnerCompletion(page: Page, request: DirectOwnerR
 /** Poll live ABI steps on 10 ms host tasks, then abort and terminate that exact Worker. */
 export async function runDirectOwnerActiveTermination(page: Page, request: DirectOwnerRequest) {
   validateRequest(request);
-  const { workerPath, inputBase64, requestId, config, options } = request;
+  const { createWorker, inputBase64, requestId, config, options } = request;
   const browserWorkerPromise = page.waitForEvent('worker', {
-    predicate: (worker) => new URL(worker.url()).pathname === `/${workerPath}`,
+    predicate: (worker) => new URL(worker.url()).pathname === `/${request.workerPath}`,
     timeout: 30_000,
   });
   const startedPromise = page.evaluate(
-    async ({ workerPath, inputBase64, requestId, config, options }) => {
+    async ({ createWorker, inputBase64, requestId, config, options }) => {
       const input = Uint8Array.from(atob(inputBase64), (character) => character.charCodeAt(0));
       return new Promise<string>((resolve, reject) => {
-        const worker = new Worker(`/${workerPath}`, { type: 'module' });
+        const worker = createWorker();
         const active = { worker, requestId, progressCount: 0, terminalType: null as string | null };
         Reflect.set(globalThis, '__wmcVp8DirectOwnerActiveWorker', active);
         let sent = false;
@@ -256,7 +286,7 @@ export async function runDirectOwnerActiveTermination(page: Page, request: Direc
         });
       });
     },
-    { workerPath, inputBase64, requestId, config, options }
+    { createWorker, inputBase64, requestId, config, options }
   );
   try {
     // Promise.all observes both pending operations on every rejection path.
