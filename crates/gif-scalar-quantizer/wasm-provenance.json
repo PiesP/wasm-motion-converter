@@ -23,13 +23,13 @@
     "crates/gif-scalar-quantizer/src/lib.rs": "da34dd8e4ec868d4dcd073afc01c7daab2fabae7d89ce7dd1f4533f2a7d8d0ed",
     "crates/gif-scalar-quantizer/src/lzw.rs": "ae700d9c588965246500036253959fea7df2f0b74e8ec56a4db14b4a2142b387",
     "crates/gif-scalar-quantizer/src/mapper.rs": "d22ab24fe0fd9571b3853f40885abb2129a703891519d38ef76670fbadb77a00",
-    "crates/gif-scalar-quantizer/src/palette.rs": "58a4b88f5d91312c58a55f0fb79ab0e102a7f26e16aefe9b7b117560bf14b618",
+    "crates/gif-scalar-quantizer/src/palette.rs": "43a3d7b16b47c8e49c6a9b576c5858c26bbb468f2f21b9adbe17465d68614ffa",
     "scripts/build/build-gif-scalar-wasm.ts": "f3339b35a9edd209a3c0af76db1c7debb3235a4bd9d375eb669dd8b2b509b4e8"
   },
-  "matchingSourceSha256": "aa247d561aab78328a8ea8ef9d97de8cecb42547a9a28bf0f25ff9d430f3450a",
+  "matchingSourceSha256": "ea8b2bdd1d164ef6f40c705e73867106f4f54bf812ec368c9a6729f10bac51b8",
   "artifact": {
-    "sha256": "6a5304c05cd7e68b83b074e98800f54d4e13239d986ef188ae8ef879716000e4",
-    "rawBytes": 31449,
-    "gzipBytes": 13184
+    "sha256": "d115a46068dfba4f4d55cdb70b1310a94eb27f753d8bfe1a4b7c8dbd40cfe6e4",
+    "rawBytes": 32822,
+    "gzipBytes": 13902
   }
 }
