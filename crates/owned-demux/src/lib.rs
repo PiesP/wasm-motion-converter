@@ -1319,35 +1319,80 @@ pub extern "C" fn demux_packet(index: u32) -> u32 {
     let Ok(mut state) = abi().lock() else {
         return 0;
     };
-    let Some(packet) = state.session.as_ref().and_then(|session| {
-        if let Some(compact) = &session.compact_index {
-            compact.packet(index).ok()
-        } else {
-            session.track.as_ref()?.packets.get(index as usize).cloned()
-        }
-    }) else {
+    let Some(session) = state.session.as_ref() else {
         return 0;
     };
-    if state.session.as_ref().is_some_and(|session| {
-        session.format == Format::Ts && session.ts_source(index as usize).is_none()
-    }) {
+    let packet = if let Some(compact) = &session.compact_index {
+        compact.packet(index).ok()
+    } else {
+        session
+            .track
+            .as_ref()
+            .and_then(|track| track.packets.get(index as usize))
+            .cloned()
+    };
+    let Some(packet) = packet else {
+        return 0;
+    };
+    let source = session.ts_source(index as usize);
+    if session.format == Format::Ts && source.is_none() {
         return 0;
     }
-    write_packet_event(&mut state.event, packet);
-    if let Some(source) = state
-        .session
-        .as_ref()
-        .and_then(|session| session.ts_source(index as usize))
-    {
-        state.event[48..56].copy_from_slice(&source.end.to_le_bytes());
-        state.event[56..58].copy_from_slice(&source.pid.to_le_bytes());
-        state.event[58..60].copy_from_slice(&source.stride.to_le_bytes());
-        state.event[60] = source.prefix;
-    }
+    write_packet_event(&mut state.event, &packet, source);
     state.event.as_ptr() as u32
 }
 
-fn write_packet_event(event: &mut [u8; 64], packet: Packet) {
+/// Fill a single host work quantum in the idle input window. This view expires
+/// before the next packet read, snapshot transfer or call that writes input.
+#[no_mangle]
+pub extern "C" fn demux_packet_batch(first: u32, count: u32) -> u32 {
+    let Ok(mut state) = abi().lock() else {
+        return 0;
+    };
+    let Some(session) = state.session.as_mut() else {
+        return 0;
+    };
+    if !(1..=256).contains(&count)
+        || session.status != Status::Complete
+        || session.compact_index.is_some()
+        || session.ts_reassembly.is_some()
+        || session.snapshot_import.is_some()
+        || session
+            .snapshot_export
+            .as_ref()
+            .is_some_and(|export| !export.finished())
+    {
+        return 0;
+    }
+    let Some(end) = first.checked_add(count) else {
+        return 0;
+    };
+    let range = first as usize..end as usize;
+    let Some(packets) = session
+        .track
+        .as_ref()
+        .and_then(|track| track.packets.get(range.clone()))
+    else {
+        return 0;
+    };
+    if session.format == Format::Ts && session.ts_sources.len() < range.end {
+        return 0;
+    }
+    let events = session.input.as_chunks_mut::<64>().0;
+    let Some(events) = events.get_mut(..packets.len()) else {
+        return 0;
+    };
+    for (index, (event, packet)) in events.iter_mut().zip(packets).enumerate() {
+        write_packet_event(
+            event,
+            packet,
+            session.ts_sources.get(range.start + index).copied(),
+        );
+    }
+    session.input_ptr() as u32
+}
+
+fn write_packet_event(event: &mut [u8; 64], packet: &Packet, source: Option<ts::TsPacketSource>) {
     event.fill(0);
     event[0..4].copy_from_slice(&5u32.to_le_bytes());
     event[8..16].copy_from_slice(&packet.offset.to_le_bytes());
@@ -1356,6 +1401,12 @@ fn write_packet_event(event: &mut [u8; 64], packet: Packet) {
     event[24..32].copy_from_slice(&packet.dts.to_le_bytes());
     event[32..40].copy_from_slice(&packet.pts.to_le_bytes());
     event[40..48].copy_from_slice(&packet.duration.to_le_bytes());
+    if let Some(source) = source {
+        event[48..56].copy_from_slice(&source.end.to_le_bytes());
+        event[56..58].copy_from_slice(&source.pid.to_le_bytes());
+        event[58..60].copy_from_slice(&source.stride.to_le_bytes());
+        event[60] = source.prefix;
+    }
 }
 
 /// Begin a CTTS packet lookup. A seek may need this lookup to verify a
@@ -1392,7 +1443,7 @@ pub extern "C" fn demux_query_packet_step(credit: u32) -> u32 {
     };
     let result = index.query_step(credit);
     match result {
-        Ok(Some(packet)) => write_packet_event(&mut state.event, packet),
+        Ok(Some(packet)) => write_packet_event(&mut state.event, &packet, None),
         other => {
             let (kind, value) = match other {
                 Ok(None) => (1u32, 0u32),

@@ -14,6 +14,7 @@ function fakeCompactWasm(
     liveIndexBytes?: number;
     seekWorkspaceBytes?: number;
     flags?: number;
+    onBatch?: (first: number, count: number) => number | undefined;
     onWork?: () => void;
     onQueryWork?: () => void;
     queryWorkSteps?: number;
@@ -21,11 +22,25 @@ function fakeCompactWasm(
   } = {}
 ): {
   module: WebAssembly.Module;
-  calls: { packet: number; seekEnd: number; steps: number; queryEnd: number; querySteps: number };
+  calls: {
+    batches: number[];
+    packet: number;
+    seekEnd: number;
+    steps: number;
+    queryEnd: number;
+    querySteps: number;
+  };
 } {
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 1024 });
   const view = new DataView(memory.buffer);
-  const calls = { packet: 0, seekEnd: 0, steps: 0, queryEnd: 0, querySteps: 0 };
+  const calls = {
+    batches: [] as number[],
+    packet: 0,
+    seekEnd: 0,
+    steps: 0,
+    queryEnd: 0,
+    querySteps: 0,
+  };
   let queriedIndex: number | null = null;
   let cachedIndex: number | null = null;
   const event = (pointer: number, tag: number): number => {
@@ -79,6 +94,17 @@ function fakeCompactWasm(
     demux_packet: (index: number) => {
       calls.packet++;
       return (options.flags ?? 0) & 2 && cachedIndex !== index ? 0 : writePacket(index);
+    },
+    demux_packet_batch: (first: number, count: number) => {
+      calls.batches.push(count);
+      const address = options.onBatch?.(first, count);
+      if (address !== undefined) return address;
+      const data = new Uint8Array(memory.buffer);
+      for (let i = 0; i < count; i++) {
+        const at = writePacket(first + i);
+        data.copyWithin(512 + i * 64, at, at + 64);
+      }
+      return 512;
     },
     demux_query_packet_begin: (index: number) => {
       if (queriedIndex !== null) return 0;
@@ -157,11 +183,41 @@ describe('ABI4 compact demux host', () => {
     const session = new OwnedDemuxSession(source.buffer, module);
     try {
       await session.analyze();
-      expect(calls.packet).toBe(2);
+      expect(calls.packet).toBe(0);
+      expect(calls.batches).toEqual([2]);
       expect(session.seekWorkspaceBytes).toBe(24);
     } finally {
       session.release();
     }
+  });
+
+  it('checks the last descriptor of a partial second batch and the complete memory range', async () => {
+    const { module, calls } = fakeCompactWasm({
+      mode: 0,
+      count: 258,
+      packet: (index) => ({ offset: index === 257 ? 9 : 5, key: false, pts: 1n }),
+    });
+    const session = new OwnedDemuxSession(source.buffer, module);
+    await expect(session.analyze()).rejects.toThrow('packet range invalid');
+    expect(calls.batches).toEqual([256, 2]);
+    const overflow = fakeCompactWasm({ mode: 0, count: 2, onBatch: () => 65536 - 64 });
+    const truncated = new OwnedDemuxSession(source.buffer, overflow.module);
+    await expect(truncated.analyze()).rejects.toThrow('invalid ABI event pointer');
+  });
+
+  it('honors cancellation before requesting another expanded batch', async () => {
+    const controller = new AbortController();
+    const { module, calls } = fakeCompactWasm({
+      mode: 0,
+      count: 257,
+      onBatch: () => {
+        controller.abort();
+        return undefined;
+      },
+    });
+    const session = new OwnedDemuxSession(source.buffer, module);
+    await expect(session.analyze(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(calls.batches).toEqual([256]);
   });
 
   it('verifies expanded key hints in signed presentation order and breaks ties by packet index', async () => {
@@ -220,6 +276,7 @@ describe('ABI4 compact demux host', () => {
       await expect(session.exportIndex()).resolves.toBeNull();
       await expect(session.findVerifiedKey(9)).resolves.toBe(PACKET_COUNT - 2);
       expect(calls.packet).toBe(4);
+      expect(calls.batches).toEqual([]);
       expect(calls.seekEnd).toBe(1);
       expect(calls.steps).toBe(3);
     } finally {

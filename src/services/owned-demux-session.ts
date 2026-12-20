@@ -28,6 +28,7 @@ const MAX_WASM_CAPACITY_BYTES = 64 * 1024 * 1024;
 const MAX_INDEX_BYTES = 32 * 1024 * 1024;
 const MAX_TRACK_PACKETS = 100_000_000;
 const EVENT_BYTES = 64;
+const PACKETS_PER_BATCH = 256;
 const SEEK_KEY_BYTES = Uint32Array.BYTES_PER_ELEMENT + Float64Array.BYTES_PER_ELEMENT;
 const MAX_STEPS = 2_000_000;
 let nextSessionId = 1;
@@ -44,6 +45,7 @@ type DemuxExports = {
   demux_codec_ptr(): number;
   demux_packet_count(): number;
   demux_packet(index: number): number;
+  demux_packet_batch(first: number, count: number): number;
   demux_query_packet_begin(index: number): number;
   demux_query_packet_step(credit: number): number;
   demux_query_packet_end(): number;
@@ -261,16 +263,16 @@ export async function verifyOwnedVideoKey(
   return false;
 }
 
-function eventView(wasm: DemuxExports, pointer: number): DataView {
+function eventView(wasm: DemuxExports, pointer: number, length = EVENT_BYTES): DataView {
   if (wasm.memory.buffer.byteLength > MAX_WASM_CAPACITY_BYTES)
     throw new Error('Owned demux WASM capacity limit exceeded');
   if (
     !Number.isInteger(pointer) ||
     pointer <= 0 ||
-    pointer + EVENT_BYTES > wasm.memory.buffer.byteLength
+    pointer + length > wasm.memory.buffer.byteLength
   )
     throw new Error('Owned demux invalid ABI event pointer');
-  return new DataView(wasm.memory.buffer, pointer, EVENT_BYTES);
+  return new DataView(wasm.memory.buffer, pointer, length);
 }
 
 function safeOffset(value: bigint): number {
@@ -401,6 +403,7 @@ export class OwnedDemuxSession {
           'demux_codec_ptr',
           'demux_packet_count',
           'demux_packet',
+          'demux_packet_batch',
           'demux_query_packet_begin',
           'demux_query_packet_step',
           'demux_query_packet_end',
@@ -678,17 +681,11 @@ export class OwnedDemuxSession {
     let keyCount = 0;
     let observedMax = 0;
     let observedReconstruction = false;
-    for (let index = 0; index < info.packetCount; index++) {
-      if (index % 256 === 0) {
-        signal?.throwIfAborted();
-        if (!this.active) throw new Error('Owned demux session released');
-        await nextTask();
-      }
-      const packet = this.readPacketRecord(index);
+    await this.scanExpandedIndex(info.packetCount, signal, (packet) => {
       if (packet.key) keyCount++;
       observedMax = Math.max(observedMax, packet.byteLength);
       observedReconstruction ||= packet.sourceEnd !== null;
-    }
+    });
     if (observedMax !== info.maxPacketBytes || observedReconstruction !== info.reconstructs)
       throw new Error('Owned demux index ABI summary mismatch');
     return { ...info, seekWorkspaceBytes: keyCount * SEEK_KEY_BYTES };
@@ -804,12 +801,35 @@ export class OwnedDemuxSession {
     return this.packetFromEvent(index, view);
   }
 
-  private packetFromEvent(index: number, view: DataView): OwnedDemuxPacket {
-    if (view.getUint32(0, true) !== 5) throw new Error('Owned demux packet unavailable');
-    const offset = view.getBigUint64(8, true);
-    const byteLength = view.getUint32(16, true);
-    const key = view.getUint32(20, true);
-    const sourceEnd = view.getBigUint64(48, true);
+  // Consume the input window synchronously before any other operation can reuse it.
+  private async scanExpandedIndex(
+    total: number,
+    signal: AbortSignal | undefined,
+    visit: (packet: OwnedDemuxPacket) => void
+  ): Promise<void> {
+    for (let first = 0; first < total; first += PACKETS_PER_BATCH) {
+      signal?.throwIfAborted();
+      await nextTask();
+      signal?.throwIfAborted();
+      if (!this.active) throw new Error('Owned demux session released');
+      const count = Math.min(PACKETS_PER_BATCH, total - first);
+      const view = eventView(
+        this.wasm,
+        this.wasm.demux_packet_batch(first, count),
+        count * EVENT_BYTES
+      );
+      for (let slot = 0; slot < count; slot++) {
+        visit(this.packetFromEvent(first + slot, view, slot * EVENT_BYTES));
+      }
+    }
+  }
+
+  private packetFromEvent(index: number, view: DataView, base = 0): OwnedDemuxPacket {
+    if (view.getUint32(base, true) !== 5) throw new Error('Owned demux packet unavailable');
+    const offset = view.getBigUint64(base + 8, true);
+    const byteLength = view.getUint32(base + 16, true);
+    const key = view.getUint32(base + 20, true);
+    const sourceEnd = view.getBigUint64(base + 48, true);
     if (
       key > 1 ||
       byteLength < 1 ||
@@ -828,9 +848,9 @@ export class OwnedDemuxSession {
       byteLength,
       sourceEnd: sourceEnd === 0n ? null : sourceEnd,
       key: key === 1,
-      dtsTicks: view.getBigInt64(24, true),
-      ptsTicks: view.getBigInt64(32, true),
-      durationTicks: view.getBigUint64(40, true),
+      dtsTicks: view.getBigInt64(base + 24, true),
+      ptsTicks: view.getBigInt64(base + 32, true),
+      durationTicks: view.getBigUint64(base + 40, true),
     };
   }
 
@@ -1166,17 +1186,11 @@ export class OwnedDemuxSession {
         presentationTicks[b] = ticks;
         indices[b] = index;
       };
-      for (let index = 0; index < track.packetCount; index++) {
-        if (index % 256 === 0) {
-          signal?.throwIfAborted();
-          if (!this.active) throw new Error('Owned demux session released');
-          await nextTask();
-        }
-        const packet = this.packet(index);
+      await this.scanExpandedIndex(track.packetCount, signal, (packet) => {
         const ticks = Number(packet.ptsTicks);
         if (!Number.isSafeInteger(ticks))
           throw new Error('Owned demux seek timestamp out of range');
-        if (!packet.key || ticks > target) continue;
+        if (!packet.key || ticks > target) return;
         if (count >= keyCapacity) throw new Error('Owned demux seek key count exceeded');
         let at = count++;
         // We scan in ascending index order, so this candidate wins equal-PTS ties.
@@ -1188,8 +1202,8 @@ export class OwnedDemuxSession {
           at = parent;
         }
         presentationTicks[at] = ticks;
-        indices[at] = index;
-      }
+        indices[at] = packet.index;
+      });
       while (count > 0) {
         signal?.throwIfAborted();
         if (!this.active) throw new Error('Owned demux session released');
