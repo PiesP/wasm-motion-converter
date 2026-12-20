@@ -29,11 +29,15 @@ pub struct PaletteScratch {
 }
 
 impl PaletteScratch {
-    // A completed palette is independent of its histogram. Subsequent
-    // quantization ignores these high words or clears them before use.
-    pub(crate) fn work_words<const N: usize>(&mut self) -> &mut [u32; N] {
+    // The palette has been copied out before LZW starts. The next
+    // histogram clears sums and clears high whenever it will read it.
+    pub(crate) fn lzw_tables<const N: usize>(&mut self) -> (&mut [u32; N], &mut [u16]) {
         const { assert!(N > 0 && N <= PREFIX_LEN) };
-        &mut self.prefix.high.as_flattened_mut().as_chunks_mut::<N>().0[0]
+        let slots = &mut self.prefix.high.as_flattened_mut().as_chunks_mut::<N>().0[0];
+        // SAFETY: u64 storage is aligned for u16. Both integer types accept
+        // every bit pattern and this borrow exclusively owns the sum array.
+        let (_, entries, _) = unsafe { self.prefix.sums.as_flattened_mut().align_to_mut::<u16>() };
+        (slots, entries)
     }
 
     pub const EMPTY: Self = Self {
