@@ -18,6 +18,7 @@ import {
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { rgbEvidence } from './owned-vp8-rgb.ts';
 import { compileVp8, Vp8TestJob } from './owned-vp8-v2-abi.ts';
 import {
   CORRECTION_HELDOUT,
@@ -657,6 +658,7 @@ export async function compare(options: {
   regression?: boolean;
   fixtureIds?: readonly string[];
   candidateRoot?: string;
+  keepRgb?: boolean;
 }): Promise<object> {
   const cohort = options.cohort ?? 'initial-v1';
   const selected = selectFixtureCohort(
@@ -1055,6 +1057,7 @@ export async function compare(options: {
       readFileSync(join(ROOT, 'docs/experiments/501-owned-vp8-v2-fixtures.json'))
     ),
     harnessSha256: digest(readFileSync(fileURLToPath(import.meta.url))),
+    rgbStorageSha256: digest(readFileSync(new URL('./owned-vp8-rgb.ts', import.meta.url))),
     abiDriverSha256: digest(readFileSync(new URL('./owned-vp8-v2-abi.ts', import.meta.url))),
     metrics:
       'PSNR on all RGB bytes; FFmpeg ssim on gbrp, nearest replication to minimum8x8 for tiny metrics only',
@@ -1073,7 +1076,8 @@ export async function compare(options: {
   writeFileSync(join(output, 'identities.json'), `${JSON.stringify(identities, null, 2)}\n`, {
     flag: 'wx',
   });
-  const results: object[] = [];
+  const frames = rgbEvidence(output);
+  const results = [];
   for (const spec of selected) {
     const freshV13 = V13_HELDOUT.some((entry) => entry.id === spec.id);
     const freshV7 = V7_HELDOUT.some((entry) => entry.id === spec.id);
@@ -1111,8 +1115,7 @@ export async function compare(options: {
       frozen.fixtures.find((entry) => entry.id === spec.id)?.sha256
     );
     const rgb = rgbPixels(fixture);
-    const original = join(output, `${spec.id}-source.rgb`);
-    writeFileSync(original, rgb, { flag: 'wx' });
+    const original = frames.write(`${spec.id}-source.rgb`, rgb, spec.width, spec.height);
     for (const quality of QUALITIES) {
       const stem = `${spec.id}-q${quality}`;
       const reference = oracle.encodeRGB(rgb, spec.width, spec.height, quality)?.slice();
@@ -1139,8 +1142,7 @@ export async function compare(options: {
         ['candidate', second],
       ] as const) {
         const decoded = decode(file, spec.width, spec.height);
-        const pixels = join(output, `${stem}-${name}.rgb`);
-        writeFileSync(pixels, decoded, { flag: 'wx' });
+        const pixels = frames.write(`${stem}-${name}.rgb`, decoded, spec.width, spec.height);
         metrics.push({
           name,
           psnr: psnr(rgb, decoded),
@@ -1184,6 +1186,11 @@ export async function compare(options: {
   writeFileSync(join(output, 'results.json'), `${JSON.stringify(report, null, 2)}\n`, {
     flag: 'wx',
   });
+  frames.finish(
+    selection.completeCohort,
+    results.every(({ gates }) => gates.psnr && gates.ssim && gates.size),
+    options.keepRgb === true
+  );
   return report;
 }
 
@@ -1237,6 +1244,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     );
   const report = await compare({
     output,
+    keepRgb: args.includes('--keep-rgb'),
     split: acceptance || regression ? 'held-out' : 'tuning',
     cohort,
     regression,
