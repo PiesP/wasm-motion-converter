@@ -112,6 +112,8 @@ For an optional local input inspection, use the [media diagnosis procedure](../C
 
 ## CI coverage
 
+See [Hosted GIF and VP8 comparison](../validation/performance/README.md) for the advisory same-runner benchmark and its controls.
+
 Inspect the [CI workflow](../.github/workflows/ci.yaml) for the selected jobs and
 fixture prerequisites. Use the exact run's results when reporting scope.
 
