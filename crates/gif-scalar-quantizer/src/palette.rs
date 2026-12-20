@@ -30,7 +30,7 @@ pub struct PaletteScratch {
 
 impl PaletteScratch {
     // A completed palette is independent of its histogram. Subsequent
-    // quantization clears every bin before reading it.
+    // quantization ignores these high words or clears them before use.
     pub(crate) fn work_words<const N: usize>(&mut self) -> &mut [u32; N] {
         const { assert!(N > 0 && N <= PREFIX_LEN) };
         &mut self.prefix.high.as_flattened_mut().as_chunks_mut::<N>().0[0]
@@ -38,6 +38,7 @@ impl PaletteScratch {
 
     pub const EMPTY: Self = Self {
         prefix: Prefix {
+            wide: false,
             high: [[0; 3]; PREFIX_LEN],
             sums: [[0; 2]; PREFIX_LEN],
         },
@@ -97,7 +98,7 @@ pub fn build_palette(
         }
     }
 
-    let (bounds, total) = prefix.accumulate(wide);
+    let (bounds, total) = prefix.accumulate();
     leaves[0] = Leaf::new(prefix, bounds, total, method, limit > 1);
 
     let mut count = 1;
@@ -212,6 +213,7 @@ impl Bounds {
 // so ordinary frame histograms and prefix sums need only two additions.
 // Larger inputs retain the upper eight bits of each sum in a side array.
 struct Prefix {
+    wide: bool,
     // Keep the original scratch extent and lend these words to LZW between frames.
     high: [[u32; 3]; PREFIX_LEN],
     sums: [[u64; 2]; PREFIX_LEN],
@@ -220,14 +222,15 @@ struct Prefix {
 impl Prefix {
     fn get(&self, index: usize) -> Moments {
         let [cr, gb] = self.sums[index];
-        let [r, g, b] = self.high[index].map(u64::from);
+        let mut sums = [cr >> 32, gb & 0xffff_ffff, gb >> 32];
+        if self.wide {
+            for (sum, upper) in sums.iter_mut().zip(self.high[index]) {
+                *sum |= u64::from(upper) << 32;
+            }
+        }
         Moments {
             count: cr as u32,
-            sums: [
-                (cr >> 32) | (r << 32),
-                (gb & 0xffff_ffff) | (g << 32),
-                (gb >> 32) | (b << 32),
-            ],
+            sums,
         }
     }
 
@@ -241,7 +244,10 @@ impl Prefix {
     }
 
     fn populate(&mut self, prepared_rgba: &[u8], wide: bool) {
-        self.high.fill([0; 3]);
+        self.wide = wide;
+        if wide {
+            self.high.fill([0; 3]);
+        }
         self.sums.fill([0; 2]);
         for &[r, g, b, _] in prepared_rgba.as_chunks::<4>().0 {
             let index = (usize::from(r >> 3) + 1) * STRIDES[0]
@@ -297,7 +303,7 @@ impl Prefix {
         Some(occupied)
     }
 
-    fn accumulate(&mut self, wide: bool) -> (Bounds, Moments) {
+    fn accumulate(&mut self) -> (Bounds, Moments) {
         let mut min = [RED_DIM as u8, GREEN_DIM as u8, BLUE_DIM as u8];
         let mut max = [0; 3];
         for red in 1..RED_DIM {
@@ -318,7 +324,7 @@ impl Prefix {
                         }
                     }
 
-                    if wide {
+                    if self.wide {
                         full_row = full_row.plus(self.get(index));
                         full_plane[blue] = full_plane[blue].plus(full_row);
                         self.put(index, full_plane[blue].plus(self.get(index - STRIDES[0])));
@@ -547,11 +553,12 @@ mod tests {
             sums: [u64::from(u32::MAX); 3],
         };
         prefix.put(index, full);
-        let (_, total) = prefix.accumulate(true);
+        let (_, total) = prefix.accumulate();
         assert_eq!(total.count, count + 1);
         assert_eq!(total.sums, [u64::from(u32::MAX) + 255; 3]);
+        prefix.high.fill([u32::MAX; 3]);
         prefix.populate(&[1, 2, 3, 0], false);
-        let (_, total) = prefix.accumulate(false);
+        let (_, total) = prefix.accumulate();
         assert_eq!(total.count, 1);
         assert_eq!(total.sums, [1, 2, 3]);
     }
