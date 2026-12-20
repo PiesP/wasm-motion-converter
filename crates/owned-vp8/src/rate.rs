@@ -121,47 +121,38 @@ impl BoolSink for SymbolCounter {
 /// changes earlier byte values but never the number of bytes emitted.
 pub(crate) struct CountingBoolSink {
     range: u32,
-    bottom: u32,
-    bit_count: u32,
-    bytes: usize,
+    shifts: u64,
 }
 
 impl Default for CountingBoolSink {
     fn default() -> Self {
         Self {
             range: 255,
-            bottom: 0,
-            bit_count: 24,
-            bytes: 0,
+            shifts: 0,
         }
     }
 }
 
 impl CountingBoolSink {
     pub(crate) fn finish_size(&self) -> Result<usize, EncodeError> {
-        self.bytes.checked_add(4).ok_or(EncodeError::OutputLimit)
+        // The writer emits its first byte after 24 shifts, then one per eight.
+        // Finalization always appends four bytes.
+        usize::try_from((self.shifts / 8).saturating_sub(2) + 4)
+            .map_err(|_| EncodeError::OutputLimit)
     }
 }
 
 impl BoolSink for CountingBoolSink {
     fn write(&mut self, probability_of_zero: u8, bit: bool) -> Result<(), EncodeError> {
         let split = 1 + (((self.range - 1) * u32::from(probability_of_zero)) >> 8);
-        if bit {
-            self.bottom = self.bottom.wrapping_add(split);
-            self.range -= split;
-        } else {
-            self.range = split;
-        }
-        while self.range < 128 {
-            self.range <<= 1;
-            self.bottom <<= 1;
-            self.bit_count -= 1;
-            if self.bit_count == 0 {
-                self.bytes = self.bytes.checked_add(1).ok_or(EncodeError::OutputLimit)?;
-                self.bottom &= (1 << 24) - 1;
-                self.bit_count = 8;
-            }
-        }
+        let range = if bit { self.range - split } else { split };
+        // Both partitions are nonempty. Normalize directly into 128..=255.
+        let shifts = (range as u8).leading_zeros();
+        self.range = range << shifts;
+        self.shifts = self
+            .shifts
+            .checked_add(u64::from(shifts))
+            .ok_or(EncodeError::OutputLimit)?;
         Ok(())
     }
 }
@@ -243,6 +234,35 @@ mod tests {
         counter.cost = 0;
         counter.write(192, true).unwrap();
         assert!(counter.cost > likely);
+    }
+
+    #[test]
+    fn counter_matches_writer_for_every_partition_and_byte_boundary() {
+        for range in 128..=255 {
+            for probability in 0..=255 {
+                for bit in [false, true] {
+                    let mut counted = CountingBoolSink { range, shifts: 0 };
+                    let mut writer = BoolWriter::new();
+                    writer.range = range;
+                    counted.write(probability, bit).unwrap();
+                    writer.write(probability, bit).unwrap();
+                    assert_eq!(counted.range, writer.range);
+                    assert_eq!(counted.shifts, u64::from(24 - writer.bit_count));
+                }
+            }
+        }
+        // At probability 128, a zero bit takes exactly one shift from range 128.
+        let mut counted = CountingBoolSink {
+            range: 128,
+            shifts: 0,
+        };
+        let mut writer = BoolWriter::new();
+        writer.range = 128;
+        for _ in 0..64 {
+            assert_eq!(counted.finish_size().unwrap(), writer.bytes.len() + 4);
+            counted.write(128, false).unwrap();
+            writer.write(128, false).unwrap();
+        }
     }
 
     #[test]

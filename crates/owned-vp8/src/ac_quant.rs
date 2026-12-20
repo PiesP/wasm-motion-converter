@@ -93,7 +93,6 @@ const MATRIX_PRECISION: u32 = 17;
 struct MatrixCoefficient {
     reciprocal: u32,
     bias: u32,
-    zero_threshold: u32,
     level_limit: u32,
 }
 
@@ -105,16 +104,12 @@ impl MatrixCoefficient {
         Self {
             reciprocal,
             bias,
-            zero_threshold: ((1 << MATRIX_PRECISION) - 1 - bias) / reciprocal,
             level_limit: 2047.min(i16::MAX as u32 / step),
         }
     }
 
     fn quantize(self, value: i32, sharpen: u8) -> i16 {
         let magnitude = value.unsigned_abs() + u32::from(sharpen);
-        if magnitude <= self.zero_threshold {
-            return 0;
-        }
         // A full signed i32 coefficient is permitted by the owned scalar
         // contract. Use a wide product before the existing signed-level cap.
         let scaled = u64::from(magnitude) * u64::from(self.reciprocal) + u64::from(self.bias);

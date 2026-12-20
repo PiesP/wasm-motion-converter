@@ -29,7 +29,7 @@
     "crates/owned-vp8/PATENTS.rfc6386": "fce5d220eab70047a235e4bf6f564c8305f2a66a4f375c436853eafa717aae78",
     "crates/owned-vp8/README.md": "ee7542d1902389f1f8c28a56f54f315eb207ce85984b1c28b72629aac1d91c06",
     "crates/owned-vp8/src/abi.rs": "79b9c11bba23c0337c6016c4f6c869a28ef6b3d6c990c3c3fbaec2c042ea84f2",
-    "crates/owned-vp8/src/ac_quant.rs": "3b90e4ba84448bcf00f1faa33e23982b9539645606842eebb388f91a892baa56",
+    "crates/owned-vp8/src/ac_quant.rs": "25bcfab9365411443f5477f4da33ba55ea06efa483f2211753592116a78f08d2",
     "crates/owned-vp8/src/activity.rs": "567c7c46892aac133cdca2c1da7a8063dc3f104005a9ee1ccb792f33d34da82c",
     "crates/owned-vp8/src/bmode_probs.rs": "a5ad7859e6d73b2cc5d983326e3aaa9258abd69da068d9e6da70b026cc4b38ef",
     "crates/owned-vp8/src/coeff_update_probs.rs": "db3e38ff8c9107bb151f7b556aa4402d9fe2c19aaec70bc50d35ca3732e43b8f",
@@ -46,7 +46,7 @@
     "crates/owned-vp8/src/presets.rs": "4c95f3b7aee1eb7ed25b9a5c8ddbc7d5653b72ac212aae9ffbb67d9c5f628b0f",
     "crates/owned-vp8/src/probability.rs": "eba444bff2dee219f86d4be35f569fe3d344a24176ea3f0e7d526d288750f3d2",
     "crates/owned-vp8/src/qindices.rs": "6efaa7ddfb949ddadf005327758ce6026b54636d8218e9d7f7d152da6cbfc34a",
-    "crates/owned-vp8/src/rate.rs": "8056f94b8e86cbdf6a9a99da1f22c7d08ef0e3bbd4f42c0afed0f980545ca882",
+    "crates/owned-vp8/src/rate.rs": "494dc0aab81f57d0181f3e3dda83586d2aa2af63f9632e7d52740152ca717113",
     "crates/owned-vp8/src/residual.rs": "4c06cec98e5278fcb5cfb6b42f7d191add296d0b66d78695be27697cba1151df",
     "crates/owned-vp8/src/segmentation.rs": "d100694a2e5ed4a4413c8f8b6da7d2861d7daac9cfb4bc9e7e9c2db4b8c19ee9",
     "crates/owned-vp8/src/textured.rs": "7fb61cbbafd072544672ddda4f1f9ce55fa6f5051274a3ddae497fd06717a71d",
@@ -55,9 +55,9 @@
     "scripts/build/build-gif-scalar-wasm.ts": "f3339b35a9edd209a3c0af76db1c7debb3235a4bd9d375eb669dd8b2b509b4e8"
   },
   "artifact": {
-    "sha256": "32f3041081c6f0ee6be6cd3d020144f41e3e5c8dd516f0b713367784a30df1d4",
-    "rawBytes": 308935,
-    "gzipBytes": 106461,
+    "sha256": "17932007ac481f362d8eaf5b459270a8a250ab8c7faa2e976a31a9449f1bab98",
+    "rawBytes": 295471,
+    "gzipBytes": 104830,
     "gzipMethod": "gzip level 9, mtime 0",
     "initialLinearBytes": 1114112,
     "maxLinearBytes": 201326592
