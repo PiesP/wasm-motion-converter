@@ -30,11 +30,13 @@ function mountControllablePreview() {
   document.body.appendChild(container);
   vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
   const [url, setUrl] = createSignal('blob:first');
+  const [busy, setBusy] = createSignal(false);
   const dispose = render(
     () => (
       <FileDropzone
         onFileSelected={() => {}}
         previewUrl={url()}
+        busy={busy()}
         duration={10}
         trimStart={2}
         trimEnd={3}
@@ -61,7 +63,7 @@ function mountControllablePreview() {
   });
   const unavailable = () =>
     container.querySelector('[data-testid="selection-preview-unavailable"]') !== null;
-  return { container, video, button, attempts, setUrl, dispose, unavailable };
+  return { container, video, button, attempts, setUrl, setBusy, dispose, unavailable };
 }
 
 describe('FileDropzone', () => {
@@ -74,6 +76,30 @@ describe('FileDropzone', () => {
     vi.useRealTimers();
     document.body.innerHTML = '';
   });
+
+  it.each(['resolve', 'reject'] as const)(
+    'ignores a retired play attempt when the same selection returns (%s)',
+    async (outcome) => {
+      const { container, video, button, attempts, setBusy, dispose, unavailable } =
+        mountControllablePreview();
+      try {
+        button.click();
+        expect(button.getAttribute('aria-pressed')).toBe('true');
+        setBusy(true);
+        expect(video.isConnected).toBe(false);
+        if (outcome === 'reject') attempts[0]!.reject(new Error('retired preview'));
+        else attempts[0]!.resolve();
+        await Promise.resolve();
+        setBusy(false);
+        const restored = container.querySelector('[data-testid="trim-preview-button"]')!;
+        expect(restored).not.toBe(button);
+        expect(restored.getAttribute('aria-pressed')).toBe('false');
+        expect(unavailable()).toBe(false);
+      } finally {
+        dispose();
+      }
+    }
+  );
 
   it('unloads interactive and busy videos before revoking the replaced input preview', async () => {
     const container = document.createElement('div');
