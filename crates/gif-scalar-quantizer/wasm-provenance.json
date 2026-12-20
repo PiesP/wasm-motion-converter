@@ -21,15 +21,15 @@
     "crates/gif-scalar-quantizer/NOTICE.md": "bed2957c4a6ca7d3d9f969fc634cbaf40423b4082ff3a60b18213ce961caf10e",
     "crates/gif-scalar-quantizer/rust-toolchain.toml": "280e26d220c2f11e1ab937fe810f4e7d2a53754f29c662457a6ca6b9f622a95e",
     "crates/gif-scalar-quantizer/src/lib.rs": "da34dd8e4ec868d4dcd073afc01c7daab2fabae7d89ce7dd1f4533f2a7d8d0ed",
-    "crates/gif-scalar-quantizer/src/lzw.rs": "ae700d9c588965246500036253959fea7df2f0b74e8ec56a4db14b4a2142b387",
+    "crates/gif-scalar-quantizer/src/lzw.rs": "dfecaec3fcd7b2ee5dea360ca21b7e18fe9d75e8119494acbb84667c928e6988",
     "crates/gif-scalar-quantizer/src/mapper.rs": "d22ab24fe0fd9571b3853f40885abb2129a703891519d38ef76670fbadb77a00",
-    "crates/gif-scalar-quantizer/src/palette.rs": "74c32b4223edad8ca576e04bbd0d476d7fe3affa2ee6a8500cb0cf489fc24850",
+    "crates/gif-scalar-quantizer/src/palette.rs": "ed99fa3aa779d9657359ef08af27896eea4e9162055e60c9bd8e90a897af07ab",
     "scripts/build/build-gif-scalar-wasm.ts": "f3339b35a9edd209a3c0af76db1c7debb3235a4bd9d375eb669dd8b2b509b4e8"
   },
-  "matchingSourceSha256": "49ec84a7ee4822e6bfafe3f63d4e7504dc6ecd746b740314a124b4c319ad9366",
+  "matchingSourceSha256": "1b912e88edc347e9dc43051016fb64a0b93450cef177d93803c62aa2fdec932e",
   "artifact": {
-    "sha256": "4e71e772bcc21944f2599c133194df9e6444b1468f6253de05e79f7b3934669a",
-    "rawBytes": 32800,
-    "gzipBytes": 13879
+    "sha256": "75e5d6ec2d2b58e9ffa91284d57f7583d02fbcbd321a3c3db61b1993b9179fe0",
+    "rawBytes": 34249,
+    "gzipBytes": 14409
   }
 }

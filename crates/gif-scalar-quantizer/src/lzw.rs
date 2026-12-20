@@ -29,6 +29,18 @@ fn lookup(slots: &[u32; SLOT_COUNT], key: u32) -> (usize, u32) {
     }
 }
 
+// A depth-d literal is valid exactly when every bit above the low d
+// bits is clear. Replicate that mask across complete words, then check
+// the tail without reading beyond the input.
+fn valid_indices(indices: &[u8], clear: u16) -> bool {
+    let (words, tail) = indices.as_chunks::<8>();
+    let mask = u64::from_le_bytes([!((clear - 1) as u8); 8]);
+    words
+        .iter()
+        .all(|word| u64::from_le_bytes(*word) & mask == 0)
+        && tail.iter().all(|&index| u16::from(index) < clear)
+}
+
 /// Writes the minimum code size, GIF LZW sub-blocks and zero terminator.
 ///
 /// Accepts depths 2 through 8 and indices below 2 to the power of depth.
@@ -47,7 +59,7 @@ pub fn encode_lzw(
     }
 
     let clear = 1_u16 << depth;
-    if depth < 8 && indices.iter().any(|&index| u16::from(index) >= clear) {
+    if depth < 8 && !valid_indices(indices, clear) {
         return Err(LzwError::InvalidIndex);
     }
 
@@ -278,6 +290,28 @@ mod tests {
         let next = encoded(&indices, 8);
         assert_eq!(unpack(&next).1, [254, 1]);
         assert_eq!(decoded(&next).0, indices);
+    }
+
+    #[test]
+    fn index_validation_checks_every_lane_and_tail_before_writing() {
+        let mut scratch = [0; SLOT_COUNT];
+        for depth in 2..8 {
+            let clear = 1u8 << depth;
+            for len in 1..=24 {
+                let mut input = vec![clear - 1; len];
+                assert!(valid_indices(&input, u16::from(clear)));
+                for i in 0..len {
+                    input[i] = clear;
+                    let mut output = [0xab; 64];
+                    assert_eq!(
+                        encode_lzw(&input, depth, &mut output, &mut scratch),
+                        Err(LzwError::InvalidIndex)
+                    );
+                    assert_eq!(output, [0xab; 64]);
+                    input[i] = clear - 1;
+                }
+            }
+        }
     }
 
     #[test]
