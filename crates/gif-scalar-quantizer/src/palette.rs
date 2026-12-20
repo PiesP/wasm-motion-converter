@@ -378,7 +378,6 @@ impl Plane {
         }
     }
 
-    #[inline(always)]
     fn at(&self, prefix: &Prefix, boundary: u8) -> Moments {
         let base = usize::from(boundary) * self.stride;
         // Each difference subtracts a subset. Neither low lane (count
@@ -390,6 +389,11 @@ impl Plane {
             let ll = prefix.sums[base + self.low_low];
             return Moments::unpack(core::array::from_fn(|k| (hh[k] - lh[k]) - (hl[k] - ll[k])));
         }
+        self.wide_area(prefix, base)
+    }
+
+    #[cold]
+    fn wide_area(&self, prefix: &Prefix, base: usize) -> Moments {
         prefix
             .get(base + self.high_high)
             .minus(prefix.get(base + self.low_high))
