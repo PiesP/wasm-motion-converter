@@ -7,6 +7,29 @@ use crate::{default_coeff_probs::DEFAULT_COEFF_PROBS, rate::BoolSink, EncodeErro
 pub(crate) const SCAN: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn scan_end(values: &[i16; 16], start: usize) -> usize {
+    (start..16)
+        .rfind(|&i| values[SCAN[i]] != 0)
+        .map_or(start, |i| i + 1)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn scan_end(values: &[i16; 16], start: usize) -> usize {
+    use core::arch::wasm32::{
+        i16x8, i8x16_bitmask, i8x16_narrow_i16x8, i8x16_ne, i8x16_splat, i8x16_swizzle, u8x16,
+    };
+    let lanes = |[a, b, c, d, e, f, g, h]: [i16; 8]| i16x8(a, b, c, d, e, f, g, h);
+    let halves = values.as_chunks::<8>().0;
+    // Signed saturation preserves zero and nonzero, including both i16 extremes.
+    let levels = i8x16_narrow_i16x8(lanes(halves[0]), lanes(halves[1]));
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = SCAN.map(|index| index as u8);
+    let order = u8x16(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p);
+    let nonzero = i8x16_ne(i8x16_swizzle(levels, order), i8x16_splat(0));
+    let mask = i8x16_bitmask(nonzero);
+    (16 - mask.leading_zeros() as usize).max(start)
+}
+
 /// Coefficients are in raster order. `plane=0` omits DC (supplied by Y2).
 /// A zero token guarantees a later nonzero, so its successor omits the EOB node.
 pub(crate) fn encode_block(
@@ -16,9 +39,7 @@ pub(crate) fn encode_block(
     mut context: usize,
 ) -> Result<bool, EncodeError> {
     let start = usize::from(plane == 0);
-    let end = (start..16)
-        .rfind(|&i| values[SCAN[i]] != 0)
-        .map_or(start, |i| i + 1);
+    let end = scan_end(values, start);
     let mut previous_zero = false;
     for position in start..16 {
         let group = (plane * 8 + BANDS[position]) * 3 + context;
