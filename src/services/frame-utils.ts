@@ -581,6 +581,23 @@ export function computeMotionSignature(
   minima.fill(255);
 
   const means = new Uint8Array(sums.length);
+  function storeChannel(
+    index: number,
+    count: number,
+    sum: number,
+    horizontal: number,
+    vertical: number,
+    min: number,
+    max: number
+  ) {
+    sums[index] = sum;
+    horizontalMoments[index] = horizontal;
+    verticalMoments[index] = vertical;
+    minima[index] = min;
+    maxima[index] = max;
+    means[index] = Math.round(sum / count);
+  }
+
   // Invert floor(pixel * 16 / size) once per tile. Equal endpoints leave
   // empty tiles untouched when a dimension is smaller than the grid.
   for (let tileRow = 0; tileRow < MOTION_TILE_COLUMNS; tileRow++) {
@@ -593,33 +610,58 @@ export function computeMotionSignature(
       if (count === 0) continue;
       const tile = tileRow * MOTION_TILE_COLUMNS + tileColumn;
       counts[tile] = count;
-      for (let channel = 0; channel < MOTION_CHANNELS; channel++) {
-        let sum = 0;
-        let horizontal = 0;
-        let vertical = 0;
-        let min = 255;
-        let max = 0;
-        for (let y = top; y < bottom; y++) {
-          let rowSum = 0;
-          let offset = (y * width + left) * pixelStride + channel;
-          for (let x = left; x < right; x++, offset += pixelStride) {
-            const value = pixelData[offset]!;
-            rowSum += value;
-            horizontal += value * (x - left);
-            if (value < min) min = value;
-            if (value > max) max = value;
-          }
-          sum += rowSum;
-          vertical += rowSum * (y - top);
+      // Read interleaved RGB together. Keep the three channels in local
+      // accumulators so each pixel needs only one offset and tile coordinate.
+      let redSum = 0,
+        greenSum = 0,
+        blueSum = 0;
+      let redX = 0,
+        greenX = 0,
+        blueX = 0;
+      let redY = 0,
+        greenY = 0,
+        blueY = 0;
+      let redMin = 255,
+        greenMin = 255,
+        blueMin = 255;
+      let redMax = 0,
+        greenMax = 0,
+        blueMax = 0;
+      for (let y = top; y < bottom; y++) {
+        let rowRed = 0,
+          rowGreen = 0,
+          rowBlue = 0;
+        let offset = (y * width + left) * pixelStride;
+        for (let x = left; x < right; x++, offset += pixelStride) {
+          const dx = x - left;
+          const red = pixelData[offset]!;
+          const green = pixelData[offset + 1]!;
+          const blue = pixelData[offset + 2]!;
+          rowRed += red;
+          rowGreen += green;
+          rowBlue += blue;
+          redX += red * dx;
+          greenX += green * dx;
+          blueX += blue * dx;
+          redMin = Math.min(redMin, red);
+          greenMin = Math.min(greenMin, green);
+          blueMin = Math.min(blueMin, blue);
+          redMax = Math.max(redMax, red);
+          greenMax = Math.max(greenMax, green);
+          blueMax = Math.max(blueMax, blue);
         }
-        const index = tile * MOTION_CHANNELS + channel;
-        sums[index] = sum;
-        horizontalMoments[index] = horizontal;
-        verticalMoments[index] = vertical;
-        minima[index] = min;
-        maxima[index] = max;
-        means[index] = Math.round(sum / count);
+        const dy = y - top;
+        redSum += rowRed;
+        greenSum += rowGreen;
+        blueSum += rowBlue;
+        redY += rowRed * dy;
+        greenY += rowGreen * dy;
+        blueY += rowBlue * dy;
       }
+      const index = tile * MOTION_CHANNELS;
+      storeChannel(index, count, redSum, redX, redY, redMin, redMax);
+      storeChannel(index + 1, count, greenSum, greenX, greenY, greenMin, greenMax);
+      storeChannel(index + 2, count, blueSum, blueX, blueY, blueMin, blueMax);
     }
   }
   return {
