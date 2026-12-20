@@ -1358,6 +1358,9 @@ fn write_packet_event(event: &mut [u8; 64], packet: Packet) {
     event[40..48].copy_from_slice(&packet.duration.to_le_bytes());
 }
 
+/// Begin a CTTS packet lookup. A seek may need this lookup to verify a
+/// candidate, so an active seek does not block it. A second lookup must
+/// wait for the host to end the first one.
 #[no_mangle]
 pub extern "C" fn demux_query_packet_begin(index: u32) -> u32 {
     let Ok(mut state) = abi().lock() else {
@@ -1366,10 +1369,7 @@ pub extern "C" fn demux_query_packet_begin(index: u32) -> u32 {
     let Some(session) = state.session.as_mut() else {
         return 0;
     };
-    if session.status != Status::Complete
-        || session.snapshot_export.is_some()
-        || session.snapshot_import.is_some()
-    {
+    if !session.can_begin_compact_operation() {
         return 0;
     }
     session
@@ -1420,6 +1420,9 @@ pub extern "C" fn demux_query_packet_end() -> u32 {
         .is_some_and(mp4_compact::CompactIndex::query_end) as u32
 }
 
+/// Begin a compact seek using a signed target split into two words.
+/// The host may query candidate packets before ending the seek. Reject
+/// a second seek without disturbing the existing candidate heap.
 #[no_mangle]
 pub extern "C" fn demux_seek_begin(lo: u32, hi: u32, before: u32) -> u32 {
     let Ok(mut state) = abi().lock() else {
@@ -1428,10 +1431,7 @@ pub extern "C" fn demux_seek_begin(lo: u32, hi: u32, before: u32) -> u32 {
     let Some(session) = state.session.as_mut() else {
         return 0;
     };
-    if session.status != Status::Complete
-        || session.snapshot_export.is_some()
-        || session.snapshot_import.is_some()
-    {
+    if !session.can_begin_compact_operation() {
         return 0;
     }
     let target = ((u64::from(hi) << 32) | u64::from(lo)) as i64;
@@ -1476,6 +1476,14 @@ pub extern "C" fn demux_seek_end() -> u32 {
         .as_mut()
         .and_then(|session| session.compact_index.as_mut())
         .is_some_and(mp4_compact::CompactIndex::seek_end) as u32
+}
+
+impl Mp4Session {
+    fn can_begin_compact_operation(&self) -> bool {
+        self.status == Status::Complete
+            && self.snapshot_export.is_none()
+            && self.snapshot_import.is_none()
+    }
 }
 
 #[no_mangle]
