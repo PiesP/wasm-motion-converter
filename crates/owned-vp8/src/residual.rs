@@ -21,16 +21,27 @@ pub(crate) fn encode_block(
         .map_or(start, |i| i + 1);
     let mut previous_zero = false;
     for position in start..16 {
-        let base = ((plane * 8 + BANDS[position]) * 3 + context) * 11;
+        let group = (plane * 8 + BANDS[position]) * 3 + context;
+        let base = group * 11;
         let probs = &DEFAULT_COEFF_PROBS[base..][..11];
-        if !previous_zero {
-            writer.write_coeff(base, probs[0], position < end)?;
-            if position == end {
-                break;
-            }
+        // The last nonzero cannot leave EOB suppressed.
+        if position == end {
+            writer.write_coeff(base, probs[0], false)?;
+            break;
         }
         let value = values[SCAN[position]];
         let abs = i32::from(value).unsigned_abs() as usize;
+        if writer.price_small_token(group, abs) {
+            if position == start && context == 0 {
+                writer.write_coeff(base, probs[0], true)?;
+            }
+            context = abs.min(2);
+            previous_zero = abs == 0;
+            continue;
+        }
+        if !previous_zero {
+            writer.write_coeff(base, probs[0], true)?;
+        }
         writer.write_coeff(base + 1, probs[1], abs != 0)?;
         if abs == 0 {
             context = 0;
@@ -78,4 +89,44 @@ pub(crate) fn encode_block(
         context = abs.min(2);
     }
     Ok(end > start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rate::RateCounter;
+
+    #[derive(Default)]
+    struct BitRate(RateCounter);
+
+    impl BoolSink for BitRate {
+        fn write(&mut self, p: u8, bit: bool) -> Result<(), EncodeError> {
+            self.0.write(p, bit)
+        }
+    }
+
+    #[test]
+    fn small_token_rates_match_bit_walk() {
+        for plane in 0..4 {
+            for context in 0..3 {
+                for index in SCAN {
+                    for level in [
+                        -2115, -2114, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 2114, 2115,
+                    ] {
+                        for fill in [0, 1, 2] {
+                            let mut block = [fill; 16];
+                            block[index] = level;
+                            let mut direct = RateCounter::default();
+                            let mut bits = BitRate::default();
+                            assert_eq!(
+                                encode_block(&mut direct, &block, plane, context),
+                                encode_block(&mut bits, &block, plane, context)
+                            );
+                            assert_eq!(direct.cost, bits.0.cost);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

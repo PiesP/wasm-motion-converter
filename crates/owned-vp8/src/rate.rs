@@ -7,6 +7,12 @@ use crate::{BoolWriter, EncodeError};
 pub(crate) trait BoolSink {
     fn write(&mut self, probability_of_zero: u8, bit: bool) -> Result<(), EncodeError>;
 
+    /// Only the default rate estimator can combine these decisions. Context
+    /// zero excludes the EOB node, which the first token still needs.
+    fn price_small_token(&mut self, _group: usize, _magnitude: usize) -> bool {
+        false
+    }
+
     fn write_coeff(
         &mut self,
         _index: usize,
@@ -90,13 +96,21 @@ impl BoolSink for OpBuffer {
 }
 
 /// Cost is measured in 1/256 bit. No floating point or mutable statistics are
-/// involved in selection. The same token path is used by the real writer.
+/// involved in selection. Small token prices are checked against the writer's bit path.
 #[derive(Default)]
 pub(crate) struct RateCounter {
     pub cost: u64,
 }
 
 impl BoolSink for RateCounter {
+    fn price_small_token(&mut self, group: usize, magnitude: usize) -> bool {
+        if magnitude > 4 {
+            return false;
+        }
+        self.cost += u64::from(SMALL_TOKEN_COSTS[group][magnitude]);
+        true
+    }
+
     fn write(&mut self, probability_of_zero: u8, bit: bool) -> Result<(), EncodeError> {
         self.cost += u64::from(probability_cost(probability_of_zero, bit));
         Ok(())
@@ -121,47 +135,38 @@ impl BoolSink for SymbolCounter {
 /// changes earlier byte values but never the number of bytes emitted.
 pub(crate) struct CountingBoolSink {
     range: u32,
-    bottom: u32,
-    bit_count: u32,
-    bytes: usize,
+    shifts: u64,
 }
 
 impl Default for CountingBoolSink {
     fn default() -> Self {
         Self {
             range: 255,
-            bottom: 0,
-            bit_count: 24,
-            bytes: 0,
+            shifts: 0,
         }
     }
 }
 
 impl CountingBoolSink {
     pub(crate) fn finish_size(&self) -> Result<usize, EncodeError> {
-        self.bytes.checked_add(4).ok_or(EncodeError::OutputLimit)
+        // The writer emits its first byte after 24 shifts, then one per eight.
+        // Finalization always appends four bytes.
+        usize::try_from((self.shifts / 8).saturating_sub(2) + 4)
+            .map_err(|_| EncodeError::OutputLimit)
     }
 }
 
 impl BoolSink for CountingBoolSink {
     fn write(&mut self, probability_of_zero: u8, bit: bool) -> Result<(), EncodeError> {
         let split = 1 + (((self.range - 1) * u32::from(probability_of_zero)) >> 8);
-        if bit {
-            self.bottom = self.bottom.wrapping_add(split);
-            self.range -= split;
-        } else {
-            self.range = split;
-        }
-        while self.range < 128 {
-            self.range <<= 1;
-            self.bottom <<= 1;
-            self.bit_count -= 1;
-            if self.bit_count == 0 {
-                self.bytes = self.bytes.checked_add(1).ok_or(EncodeError::OutputLimit)?;
-                self.bottom &= (1 << 24) - 1;
-                self.bit_count = 8;
-            }
-        }
+        let range = if bit { self.range - split } else { split };
+        // Both partitions are nonempty. Normalize directly into 128..=255.
+        let shifts = (range as u8).leading_zeros();
+        self.range = range << shifts;
+        self.shifts = self
+            .shifts
+            .checked_add(u64::from(shifts))
+            .ok_or(EncodeError::OutputLimit)?;
         Ok(())
     }
 }
@@ -198,15 +203,46 @@ const COSTS: [u16; 257] = {
     result
 };
 
-fn bit_cost(probability: u32) -> u32 {
-    u32::from(COSTS[probability as usize])
+// A zero predecessor omits the EOB bit. The first token may have context
+// zero from its neighbours instead, so the caller handles that case.
+// The sign bit has equal cost for either sign.
+const COEFF_GROUPS: usize = crate::default_coeff_probs::DEFAULT_COEFF_PROBS.len() / 11;
+static SMALL_TOKEN_COSTS: [[u16; 5]; COEFF_GROUPS] = {
+    let p = &crate::default_coeff_probs::DEFAULT_COEFF_PROBS;
+    let mut table = [[0; 5]; COEFF_GROUPS];
+    let mut group = 0;
+    while group < table.len() {
+        let i = group * 11;
+        let more = if group % 3 == 0 {
+            0
+        } else {
+            probability_cost(p[i], true)
+        };
+        let signed = more + probability_cost(p[i + 1], true) + probability_cost(128, false);
+        let many = signed + probability_cost(p[i + 2], true) + probability_cost(p[i + 3], false);
+        let last = many + probability_cost(p[i + 4], true);
+        // At most seven costs, each bounded by 4096.
+        table[group] = [
+            (more + probability_cost(p[i + 1], false)) as u16,
+            (signed + probability_cost(p[i + 2], false)) as u16,
+            (many + probability_cost(p[i + 4], false)) as u16,
+            (last + probability_cost(p[i + 5], false)) as u16,
+            (last + probability_cost(p[i + 5], true)) as u16,
+        ];
+        group += 1;
+    }
+    table
+};
+
+const fn bit_cost(probability: u32) -> u32 {
+    COSTS[probability as usize] as u32
 }
 
-pub(crate) fn probability_cost(probability_of_zero: u8, bit: bool) -> u32 {
+pub(crate) const fn probability_cost(probability_of_zero: u8, bit: bool) -> u32 {
     bit_cost(if bit {
-        256 - u32::from(probability_of_zero)
+        256 - probability_of_zero as u32
     } else {
-        u32::from(probability_of_zero)
+        probability_of_zero as u32
     })
 }
 
@@ -243,6 +279,35 @@ mod tests {
         counter.cost = 0;
         counter.write(192, true).unwrap();
         assert!(counter.cost > likely);
+    }
+
+    #[test]
+    fn counter_matches_writer_for_every_partition_and_byte_boundary() {
+        for range in 128..=255 {
+            for probability in 0..=255 {
+                for bit in [false, true] {
+                    let mut counted = CountingBoolSink { range, shifts: 0 };
+                    let mut writer = BoolWriter::new();
+                    writer.range = range;
+                    counted.write(probability, bit).unwrap();
+                    writer.write(probability, bit).unwrap();
+                    assert_eq!(counted.range, writer.range);
+                    assert_eq!(counted.shifts, u64::from(24 - writer.bit_count));
+                }
+            }
+        }
+        // At probability 128, a zero bit takes exactly one shift from range 128.
+        let mut counted = CountingBoolSink {
+            range: 128,
+            shifts: 0,
+        };
+        let mut writer = BoolWriter::new();
+        writer.range = 128;
+        for _ in 0..64 {
+            assert_eq!(counted.finish_size().unwrap(), writer.bytes.len() + 4);
+            counted.write(128, false).unwrap();
+            writer.write(128, false).unwrap();
+        }
     }
 
     #[test]
