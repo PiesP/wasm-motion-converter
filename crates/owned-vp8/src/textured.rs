@@ -2117,6 +2117,8 @@ fn refine_selected_uv(
                 }
                 let bounds = frame.affected(bx, by);
                 let predictor = prediction_patch::<8, 64>(&predicted, bx, by);
+                let baseline_tile = if plane == 0 { &uv.u_tile } else { &uv.v_tile };
+                let baseline_patch = prediction_patch::<8, 64>(baseline_tile, bx, by);
                 for coefficient_index in positions.into_iter().flatten() {
                     let step = if coefficient_index == 0 {
                         steps.dc
@@ -2142,7 +2144,10 @@ fn refine_selected_uv(
                         let mut trial_coefficients = coefficients;
                         trial_coefficients[coefficient_index] = level;
                         let patch = reconstructed_patch(&trial_coefficients, &predictor, steps);
-                        let baseline_tile = if plane == 0 { &uv.u_tile } else { &uv.v_tile };
+                        // Identical reconstruction cannot win a strict positive gain.
+                        if patch == baseline_patch {
+                            continue;
+                        }
                         if !uv_frontier_preserved(
                             baseline_tile,
                             &patch,
