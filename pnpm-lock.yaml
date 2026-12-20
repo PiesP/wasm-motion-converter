@@ -221,8 +221,8 @@ importers:
         specifier: ^4.14.1
         version: 4.14.1(playwright-core@1.66.0(patch_hash=7e61cb7b5ddea522ee77a0807f8407a06ffc813eed75af081d501e59f488d62d))
       '@babel/parser':
-        specifier: 8.1.6
-        version: 8.1.6
+        specifier: 8.1.9
+        version: 8.1.9
       '@babel/types':
         specifier: 8.1.8
         version: 8.1.8
@@ -363,8 +363,8 @@ packages:
     engines: {node: '>=6.0.0'}
     hasBin: true
 
-  '@babel/parser@8.1.6':
-    resolution: {integrity: sha512-ewaBwtMMn8yE9QWL1HFqeLuUYn+x99czIYeK+zy0Be6RvVsSLbXf8T9/MO4u9WUHBtmAfjLbIBNbQUvPuDRE/Q==}
+  '@babel/parser@8.1.9':
+    resolution: {integrity: sha512-TzWdWYNtpmAFzJ/CVivK0FpOSUuh0DpYrPYFPp7jFv3TzNEmPJwLDtPXLx/4owCcQPQTdvIFJDRIl6Xpf5fmXw==}
     engines: {node: ^22.18.0 || >=24.11.0}
     hasBin: true
 
@@ -2362,7 +2362,7 @@ snapshots:
     dependencies:
       '@babel/types': 7.29.18
 
-  '@babel/parser@8.1.6':
+  '@babel/parser@8.1.9':
     dependencies:
       '@babel/types': 8.1.8
 
