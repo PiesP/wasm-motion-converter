@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-/**
- * Tests for StreamingWebpMuxer — chunk release and peak memory reduction.
- *
- * Verifies that finish() releases chunk references before arrayBuffer()
- * to reduce peak memory during finalization.
- */
-
 import { StreamingWebpMuxer } from '@services/streaming-webp-encoder';
-import { describe, expect, it } from 'vite-plus/test';
+import { describe, expect, it, vi } from 'vite-plus/test';
 
 /** Create a minimal dummy VP8 bitstream for testing muxer structure only. */
 function dummyBitstream(size = 100, seed = 0): Uint8Array {
@@ -20,6 +13,32 @@ function dummyBitstream(size = 100, seed = 0): Uint8Array {
 }
 
 describe('StreamingWebpMuxer', () => {
+  it.each(['resolve', 'reject'])(
+    'keeps late serial readback settlement observable after cancellation (%s)',
+    async (outcome) => {
+      const muxer = new StreamingWebpMuxer(16, 16);
+      muxer.addFrame(dummyBitstream(), 100);
+      const controller = new AbortController();
+      const read = Promise.withResolvers<ArrayBuffer>();
+      const spy = vi.spyOn(Blob.prototype, 'arrayBuffer').mockReturnValueOnce(read.promise);
+      try {
+        const finishing = muxer.finish(controller.signal);
+        expect(spy).toHaveBeenCalledOnce();
+        controller.abort();
+        if (outcome === 'resolve') {
+          read.resolve(new ArrayBuffer(64));
+          await expect(finishing).rejects.toMatchObject({ name: 'AbortError' });
+        } else {
+          const error = new Error('Late Blob read failure');
+          read.reject(error);
+          await expect(finishing).rejects.toBe(error);
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  );
+
   it('publishes the exact animated bytes without reading back the Blob', async () => {
     const operations: string[] = [];
     const createMuxer = () => {
@@ -385,11 +404,7 @@ describe('StreamingWebpMuxer', () => {
       });
     });
 
-    it('releases chunk references before arrayBuffer completes (peak memory reduction)', async () => {
-      // This test verifies the behavioral property: after Blob construction
-      // and before arrayBuffer(), the internal chunk array should be empty.
-      // We can't inspect private fields, but we can verify the output is
-      // correct with many frames, confirming the early release didn't corrupt.
+    it('preserves the RIFF container across 50 frames', async () => {
       const muxer = new StreamingWebpMuxer(16, 16);
 
       // Add enough frames to create a non-trivial output

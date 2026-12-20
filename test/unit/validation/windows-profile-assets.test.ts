@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, join, normalize, resolve } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { RETIREMENT_PARSER_ROOT } from '../../../scripts/test/retired-webp-worker.ts';
 import {
   installCancellationInspector,
   readCancellationInspector,
@@ -17,10 +18,22 @@ import {
 const root = process.cwd();
 
 describe('Windows media profile package', () => {
+  const manifest = JSON.parse(
+    readFileSync(resolve(root, 'validation/windows/profile.json'), 'utf8')
+  ) as { entry: string; assets: string[] };
+
+  it('packages the offline retirement parser from one installed package', () => {
+    const files = manifest.assets.filter((path) => path.includes('/@babel/parser/')).sort();
+    expect(files).toEqual([
+      `${RETIREMENT_PARSER_ROOT}/lib/index.js`,
+      `${RETIREMENT_PARSER_ROOT}/package.json`,
+    ]);
+    for (const file of files) {
+      expect(lstatSync(resolve(root, file)).isFile(), file).toBe(true);
+    }
+  });
+
   it('declares the transitive local TypeScript imports needed by its entrypoint', () => {
-    const manifest = JSON.parse(
-      readFileSync(resolve(root, 'validation/windows/profile.json'), 'utf8')
-    ) as { entry: string; assets: string[] };
     const declared = new Set([manifest.entry, ...manifest.assets]);
     const pending = [manifest.entry];
     const visited = new Set<string>();

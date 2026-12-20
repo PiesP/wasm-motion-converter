@@ -16,6 +16,7 @@ import {
 } from '../../scripts/test/retired-webp-assets.ts';
 import { hasLegacyWebpInRetiredBuild } from '../../scripts/test/retired-webp-worker.ts';
 import {
+  assertPredecessorCacheSettlement,
   assertRemovalUpgradeEvidence,
   assertWorkerUpdateOutcome,
   hasLegacyWebpLoader,
@@ -133,6 +134,69 @@ test('predecessor inventory distinguishes absent assets, exact shared files and 
   assert.throws(
     () => selectPredecessorAssetSet(priorAssets, [demux, demux]),
     /Duplicate current hashed path/
+  );
+});
+
+test('retirement preserves every resident shared key, or the current entry for disjoint builds', () => {
+  const main = { path: 'assets/index.ABCDEFGH.js', size: 318, sha256: current };
+  const key = { ...main, path: '/' + main.path, search: '', cache: 'dropconvert-static-demo' };
+  const html = { ...key, path: '/', size: 123, sha256: 'c'.repeat(64) };
+  const build = { main, indexSha256: html.sha256 };
+  const shared = {
+    ...demux,
+    path: '/' + demux.path,
+    search: '?warm=1',
+    cache: 'dropconvert-dynamic-demo',
+  };
+  type Snapshot = Parameters<typeof assertPredecessorCacheSettlement>[0];
+  const snapshot: Snapshot = {
+    cacheNames: [key.cache, shared.cache],
+    oldKeys: [],
+    sharedKeys: [],
+    currentEntryKeys: [key],
+    navigation: [html],
+  };
+  const overlap = selectPredecessorAssetSet([demux, legacy], [demux, main]);
+  const withShared = { ...snapshot, sharedKeys: [shared] };
+  assertPredecessorCacheSettlement(withShared, withShared, overlap, prior, build);
+  assert.throws(
+    () => assertPredecessorCacheSettlement(snapshot, snapshot, overlap, prior, build),
+    /shared asset/
+  );
+  const both = { ...withShared, sharedKeys: [shared, { ...shared, search: '' }] };
+  assert.throws(
+    () => assertPredecessorCacheSettlement(withShared, both, overlap, prior, build),
+    /changed or disappeared/
+  );
+
+  const disjoint = selectPredecessorAssetSet([...RETIRED_WEBP_CALLERS, legacy], [main, owned]);
+  assert.deepEqual(disjoint.shared, []);
+  const check = (after: Snapshot, before = snapshot) =>
+    assertPredecessorCacheSettlement(after, before, disjoint, prior, build);
+  check(snapshot);
+  for (const fields of [
+    { path: '/unrelated.js' },
+    { cache: 'dropconvert-dynamic-demo' },
+    { cache: 'dropconvert-static-stale' },
+    { search: '?other' },
+    { search: '?' },
+    { size: key.size + 1 },
+    { sha256: prior },
+  ]) {
+    const wrong = { ...snapshot, currentEntryKeys: [{ ...key, ...fields }] };
+    assert.throws(() => check(wrong, wrong), /current entry/);
+    assert.throws(() => check(wrong), /changed or disappeared/);
+  }
+  const missing = { ...snapshot, currentEntryKeys: [] };
+  assert.throws(() => check(missing, missing), /current entry/);
+  assert.throws(() => check(missing), /changed or disappeared/);
+  assert.throws(() => check({ ...snapshot, oldKeys: [key] }), /archived-only key/);
+  assert.throws(() => check({ ...snapshot, navigation: [] }), /offline shell/);
+  const moved = { ...html, cache: 'dropconvert-static-stale' };
+  assert.throws(() => check({ ...snapshot, navigation: [moved] }), /offline shell/);
+  assert.throws(
+    () => check({ ...snapshot, navigation: [html, { ...html, sha256: prior }] }),
+    /archived document/
   );
 });
 

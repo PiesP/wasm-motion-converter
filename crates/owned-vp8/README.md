@@ -113,7 +113,12 @@ define the original module control, byte comparisons and performance limits.
 
 Textured allocation uses a per-frame flag that is true only when every imported,
 padded U/V sample is exactly 128, accumulated during bounded RGB-to-YUV conversion.
-The current exploratory colored and neutral qindices are defined in `src/presets.rs`.
+The exploratory colored and neutral quantizer grids live in `src/qindices.rs`.
+This module selects values by quality and chroma neutrality without reading
+class counts or encoder state. `src/segmentation.rs` owns the class IDs,
+curvature measurements and mapping from IDs to grid slots. It uses the grid
+directly when constructing the wire configuration. `src/presets.rs` uses the
+same grid and source facts to choose frame adjustments.
 The neutral allocation preserves the earlier grayscale control. Per-preset
 fixed-pixel results against the shipped baseline are recorded in the linked
 source-bound result; product performance and lifecycle gates remain open.

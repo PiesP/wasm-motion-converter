@@ -336,6 +336,23 @@ describe('createStreamingWebpEncoder tail timing', () => {
     encoder.dispose();
   });
 
+  it('publishes the parallel Blob without a full readback', async () => {
+    const encoder = createStreamingWebpEncoder(createWorkerPool(), 16, 16, 'medium', 1);
+    const read = vi.spyOn(Blob.prototype, 'arrayBuffer');
+    try {
+      await encoder.submit(new Uint8Array(16), 100);
+      mocks.pending.get(0)!.resolve({ id: 0, bitstream: new Uint8Array(8) });
+      const output = await encoder.finish();
+      expect(output).toBeInstanceOf(Blob);
+      expect(output.type).toBe('image/webp');
+      expect(output.size).toBeGreaterThan(16);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      encoder.dispose();
+    }
+  });
+
   it('cancels finish without waiting for a hung worker task', async () => {
     const controller = new AbortController();
     const budget = new WebpFrameMemoryBudget({

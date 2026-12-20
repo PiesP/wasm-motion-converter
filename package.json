@@ -77,17 +77,17 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
-    "@babel/parser": "8.1.6",
-    "@babel/types": "8.1.6",
+    "@babel/parser": "8.1.9",
+    "@babel/types": "8.1.8",
     "@playwright/test": "^1.66.0",
     "@tailwindcss/vite": "4.3.5",
     "@types/dom-webcodecs": "^0.1.19",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@vitest/browser-playwright": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "cf": "1.1.0",
     "gifenc": "1.0.3",
-    "magic-string": "1.4.5",
+    "magic-string": "1.5.0",
     "mediabunny": "1.66.5",
     "parse5": "8.1.1",
     "playwright": "1.66.0",
@@ -97,6 +97,6 @@
     "vite-plus": "catalog:",
     "vitest": "catalog:",
     "wasm-webp": "0.1.0",
-    "wrangler": "4.173.1"
+    "wrangler": "4.176.0"
   }
 }

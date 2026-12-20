@@ -5,7 +5,7 @@
 
 use crate::{
     ac_quant::{steps, Deltas, Plane},
-    presets,
+    qindices,
     rate::{BoolSink, RateCounter},
     EncodeError,
 };
@@ -146,7 +146,7 @@ impl Config {
         let neutral_smooth_grid = near_neutral_smooth && fine > 0 && flat == 0 && ramp == 0;
         if neutral_smooth_grid {
             let index = FINE_SMOOTH as usize;
-            let texture_grid = presets::textured_qindex(quality, true);
+            let texture_grid = qindices::textured(quality, true);
             // At the finest preset, reserve the midpoint for wholly smooth fields.
             qindex[index] = if quality == 85 && counts[TEXTURED as usize] > 0 {
                 texture_grid
@@ -302,7 +302,7 @@ impl Config {
 
     pub(crate) fn with_high_chroma_loss_luma(mut self, high_loss: bool) -> Self {
         if high_loss {
-            let reduction = presets::HIGH_CHROMA_LOSS_QINDEX_REDUCTION;
+            let reduction = qindices::HIGH_CHROMA_LOSS_QINDEX_REDUCTION;
             self.base_qindex = self
                 .base_qindex
                 .checked_sub(reduction)
@@ -318,7 +318,7 @@ impl Config {
 
     pub(crate) fn with_medium_textured_luma(mut self, selected: bool) -> Self {
         if selected {
-            let reduction = presets::medium_luma_reduction();
+            let reduction = qindices::MEDIUM_LUMA_REDUCTION;
             self.base_qindex -= reduction;
             self.qindex = self.qindex.map(|qindex| qindex - reduction);
         }
@@ -341,10 +341,10 @@ impl Config {
     }
 
     fn with_raised_qindices(mut self) -> Self {
-        self.base_qindex += presets::MIXED_Y1_AC_QINDEX_INCREASE;
+        self.base_qindex += qindices::MIXED_Y1_AC_QINDEX_INCREASE;
         self.qindex = self
             .qindex
-            .map(|qindex| qindex + presets::MIXED_Y1_AC_QINDEX_INCREASE);
+            .map(|qindex| qindex + qindices::MIXED_Y1_AC_QINDEX_INCREASE);
         self
     }
 
@@ -354,7 +354,7 @@ impl Config {
         }
         let raised = self.with_raised_qindices();
         if smooth_pair_only(counts) || raised.map_exceeds_rate_allowance(counts) {
-            raised.with_uniform_qindex(counts, presets::chromatic_ramp_qindex(60))
+            raised.with_uniform_qindex(counts, qindices::chromatic_ramp(60))
         } else {
             raised
         }
@@ -362,7 +362,7 @@ impl Config {
 
     pub(crate) fn with_mixed_q75_allocation(self, counts: [usize; 4]) -> Self {
         self.with_raised_qindices()
-            .with_uniform_qindex(counts, presets::chromatic_ramp_qindex(75))
+            .with_uniform_qindex(counts, qindices::chromatic_ramp(75))
     }
 
     pub(crate) fn with_q85_smooth_pair_allocation(
@@ -530,10 +530,10 @@ impl Config {
 
 pub(crate) fn class_qindices(quality: u32, neutral_chroma: bool) -> [usize; 4] {
     [
-        presets::smooth_qindex(quality),
-        presets::chromatic_flat_qindex(quality),
-        presets::chromatic_ramp_qindex(quality),
-        presets::textured_qindex(quality, neutral_chroma),
+        qindices::SMOOTH,
+        qindices::chromatic_flat(quality),
+        qindices::chromatic_ramp(quality),
+        qindices::textured(quality, neutral_chroma),
     ]
 }
 
@@ -690,6 +690,7 @@ pub(crate) fn classify_with_curvature(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presets;
 
     #[test]
     fn high_mixed_neutral_grid_retains_the_uniform_midpoint() {
@@ -712,7 +713,7 @@ mod tests {
         assert!(shifted.enabled);
         assert_eq!(shifted.base_qindex, 10);
         assert_eq!(shifted.qindex, [10, 22, 36, 36]);
-        let ramp = presets::chromatic_ramp_qindex(60);
+        let ramp = qindices::chromatic_ramp(60);
         for (counts, qindex) in [
             ([1, 1, 1, 1], ramp),
             ([3, 0, 3, 0], ramp),
@@ -759,7 +760,7 @@ mod tests {
             assert!(!source.map_exceeds_rate_allowance(counts));
             let wire = source.with_mixed_q60_allocation(counts, true);
             assert!(!wire.enabled);
-            assert_eq!(wire.qindex, [presets::chromatic_ramp_qindex(60); 4]);
+            assert_eq!(wire.qindex, [qindices::chromatic_ramp(60); 4]);
             assert_eq!(source.qindex, [6, 18, 32, 32]);
             let inactive = source.with_mixed_q60_allocation(counts, false);
             assert!(inactive.enabled);
@@ -1151,13 +1152,14 @@ mod tests {
 
     #[test]
     fn frame_class_counts_collapse_or_signal_four_absolute_qindices() {
+        assert_eq!(
+            [FINE_SMOOTH, CHROMATIC_FLAT, CHROMATIC_RAMP, TEXTURED],
+            [0, 1, 2, 3]
+        );
         for (quality, flat, ramp, textured) in
             [(60, 18, 32, 32), (75, 19, 27, 28), (85, 15, 15, 14)]
         {
-            for (id, qindex) in [presets::smooth_qindex(quality), flat, ramp, textured]
-                .into_iter()
-                .enumerate()
-            {
+            for (id, qindex) in [6, flat, ramp, textured].into_iter().enumerate() {
                 let mut counts = [0; 4];
                 counts[id] = 4;
                 let single = Config::from_counts(quality, counts, 4, false);
@@ -1166,10 +1168,7 @@ mod tests {
             }
             let mixed = Config::from_counts(quality, [1, 1, 1, 1], 4, false);
             assert!(mixed.enabled);
-            assert_eq!(
-                mixed.qindex,
-                [presets::smooth_qindex(quality), flat, ramp, textured]
-            );
+            assert_eq!(mixed.qindex, [6, flat, ramp, textured]);
             assert_eq!(mixed.map_probabilities, [128, 128, 128]);
         }
     }

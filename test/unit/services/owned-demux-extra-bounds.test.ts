@@ -165,3 +165,55 @@ describe('compiled demux malformed input bounds', () => {
     }
   });
 });
+
+// Reuse the AVC description and sync table with a synthetic IDR marker.
+// A single compact chunk swaps the first two timestamps with signed CTTS.
+function compactAvc(): Blob {
+  const bytes = fixture('avc-baseline.mp4');
+  const count = 200_000;
+  const data = bytes.indexOf('mdat') + 4;
+  const moov = bytes.subarray(bytes.indexOf('moov') - 4);
+  const sizes = moov.indexOf('stsz') - 4;
+  const box = (type: string, ...words: number[]) => {
+    const result = Buffer.alloc(8 + 4 * words.length);
+    result.writeUInt32BE(result.length);
+    result.write(type, 4);
+    words.forEach((word, i) => result.writeInt32BE(word, 8 + 4 * i));
+    return result;
+  };
+  const tables = Buffer.concat([
+    box('ctts', 1 << 24, 3, 1, 1, 1, -1, count - 2, 0),
+    box('stsz', 0, 5, count),
+  ]);
+  const end = sizes + moov.readUInt32BE(sizes);
+  for (const type of ['moov', 'trak', 'mdia', 'minf', 'stbl']) {
+    const at = moov.indexOf(type) - 4;
+    moov.writeUInt32BE(moov.readUInt32BE(at) + tables.length - (end - sizes), at);
+  }
+  moov.writeUInt32BE(count, moov.indexOf('stts') + 12);
+  moov.writeUInt32BE(1, moov.indexOf('stts') + 16);
+  moov.writeUInt32BE(count, moov.indexOf('stsc') + 16);
+  bytes.writeUInt32BE(8 + count * 5, data - 8);
+  const payload = new Uint8Array(count * 5);
+  payload.set([0, 0, 0, 1, 0x65]);
+  return new Blob([
+    Uint8Array.from(bytes.subarray(0, data)),
+    payload,
+    Uint8Array.from(Buffer.concat([moov.subarray(0, sizes), tables, moov.subarray(end)])),
+  ]);
+}
+
+it('allows a signed CTTS lookup inside a compact seek and releases both leases', async () => {
+  const session = new OwnedDemuxSession(compactAvc(), module);
+  try {
+    const track = await session.analyze();
+    expect(track.packetCount).toBe(200_000);
+    expect(() => session.packet(1)).toThrow('asynchronous query');
+    expect((await session.packetAsync(1)).ptsTicks).toBe(0n);
+    await expect(session.findVerifiedKey(2 / track.timescale)).resolves.toBe(0);
+    await expect(session.exportIndex()).resolves.toBeNull();
+    expect((await session.packetAsync(0)).ptsTicks).toBe(1n);
+  } finally {
+    session.release();
+  }
+});

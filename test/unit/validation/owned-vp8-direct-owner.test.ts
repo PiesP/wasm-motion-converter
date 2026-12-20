@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   assertDirectOwnerSnapshot,
+  directWorkerFactory,
   runDirectOwnerActiveTermination,
   runDirectOwnerCompletion,
   type DirectOwnerSnapshot,
@@ -43,7 +44,59 @@ describe('direct compiled Worker ABI evidence', () => {
       Reflect.deleteProperty(globalThis, key);
   });
 
-  function activeHarness(
+  it('binds one policy to the exact compiled URL across repeated direct requests', () => {
+    vi.stubGlobal('location', { origin: 'https://fixture.test' });
+    const approved = {};
+    let check!: (input: string) => string;
+    const createPolicy = vi.fn(
+      (name: string, rules: { createScriptURL(input: string): string }) => {
+        expect(name).toBe('dropconvert-conversion-worker');
+        check = rules.createScriptURL;
+        return {
+          createScriptURL(input: string) {
+            expect(check(input)).toBe('https://fixture.test/assets/worker-ABC123.js');
+            return approved;
+          },
+        };
+      }
+    );
+    vi.stubGlobal('trustedTypes', { createPolicy });
+    const urls: unknown[] = [];
+    vi.stubGlobal(
+      'Worker',
+      class {
+        constructor(url: unknown) {
+          urls.push(url);
+        }
+      }
+    );
+    expect(() => directWorkerFactory('assets/../untrusted.js')).toThrow('asset path');
+    const create = directWorkerFactory('assets/worker-ABC123.js');
+    create();
+    create();
+    expect(createPolicy).toHaveBeenCalledOnce();
+    expect(urls).toHaveLength(2);
+    expect(urls.every((url) => url === approved)).toBe(true);
+    expect(() => check('https://fixture.test/assets/worker-OTHER.js')).toThrow('Unexpected');
+  });
+
+  it('does not retry with a string when policy creation is denied', () => {
+    vi.stubGlobal('location', { origin: 'https://fixture.test' });
+    vi.stubGlobal('trustedTypes', {
+      createPolicy() {
+        throw new Error('policy denied');
+      },
+    });
+    expect(() => directWorkerFactory('assets/worker-ABC123.js')).toThrow('policy denied');
+  });
+
+  async function directWorker(page: Page) {
+    vi.stubGlobal('location', { origin: 'https://fixture.test' });
+    const workerPath = 'assets/worker-ABC123.js';
+    return { workerPath, createWorker: await page.evaluateHandle(directWorkerFactory, workerPath) };
+  }
+
+  async function activeHarness(
     mode:
       | 'live'
       | 'retired'
@@ -94,7 +147,7 @@ describe('direct compiled Worker ABI evidence', () => {
         readonly url: string,
         readonly options: WorkerOptions
       ) {
-        resolveWorker?.({ url: () => `https://fixture.test${url}`, evaluate: async (fn) => fn() });
+        resolveWorker?.({ url: () => url, evaluate: async (fn) => fn() });
         queueMicrotask(() => this.emit({ type: 'ready', requestId: '' }));
       }
       addEventListener(type: string, listener: (event: { data: unknown }) => void) {
@@ -148,10 +201,11 @@ describe('direct compiled Worker ABI evidence', () => {
     vi.stubGlobal('Worker', FakeWorker);
     const page = {
       waitForEvent: () => workerEvent,
+      evaluateHandle: (fn: typeof directWorkerFactory, path: string) => fn(path),
       evaluate: async (callback: (arg: unknown) => unknown, arg: unknown) => callback(arg),
     } as unknown as Page;
     const request = {
-      workerPath: 'assets/worker-ABC123.js',
+      ...(await directWorker(page)),
       inputBase64: Buffer.from([1, 2, 3]).toString('base64'),
       requestId: 'direct-1',
       config: { codec: 'vp09' },
@@ -161,7 +215,7 @@ describe('direct compiled Worker ABI evidence', () => {
   }
 
   it('terminates only after a live ABI step, without waiting for completed owned progress', async () => {
-    const harness = activeHarness('live');
+    const harness = await activeHarness('live');
     const result = await runDirectOwnerActiveTermination(harness.page, harness.request);
     expect(result).toMatchObject({ requestId: 'direct-1', progressCount: 0, observedStepCalls: 1 });
     expect(result.terminalBeforeAck).toBeNull();
@@ -172,7 +226,7 @@ describe('direct compiled Worker ABI evidence', () => {
   it.each(['retired', 'terminal'] as const)(
     'rejects a %s Worker before direct termination',
     async (mode) => {
-      const harness = activeHarness(mode);
+      const harness = await activeHarness(mode);
       await expect(
         runDirectOwnerActiveTermination(harness.page, harness.request)
       ).rejects.toThrow();
@@ -182,7 +236,7 @@ describe('direct compiled Worker ABI evidence', () => {
   );
 
   it('rejects retirement between the last live sample and the actual abort receipt', async () => {
-    const harness = activeHarness('retired-between');
+    const harness = await activeHarness('retired-between');
     await expect(runDirectOwnerActiveTermination(harness.page, harness.request)).rejects.toThrow(
       'retired before active termination'
     );
@@ -191,7 +245,7 @@ describe('direct compiled Worker ABI evidence', () => {
   });
 
   it('accepts pre-retirement abort evidence even when cancellation cleanup retires later', async () => {
-    const harness = activeHarness('cleanup-retire');
+    const harness = await activeHarness('cleanup-retire');
     const result = await runDirectOwnerActiveTermination(harness.page, harness.request);
     expect(result.snapshot.records[0]!.retireCalls).toBe(0);
     expect(result.observedStepCalls).toBe(1);
@@ -200,7 +254,7 @@ describe('direct compiled Worker ABI evidence', () => {
   });
 
   it('rejects an abort receipt from another request', async () => {
-    const harness = activeHarness('stale-ack');
+    const harness = await activeHarness('stale-ack');
     await expect(runDirectOwnerActiveTermination(harness.page, harness.request)).rejects.toThrow(
       'identity or payload mismatch'
     );
@@ -208,7 +262,7 @@ describe('direct compiled Worker ABI evidence', () => {
   });
 
   it('accepts a matching CANCELLED terminal that arrives before a valid abort receipt', async () => {
-    const harness = activeHarness('cancelled-first');
+    const harness = await activeHarness('cancelled-first');
     const result = await runDirectOwnerActiveTermination(harness.page, harness.request);
     expect(result.terminalBeforeAck).toEqual({
       type: 'error',
@@ -223,7 +277,7 @@ describe('direct compiled Worker ABI evidence', () => {
   it.each(['wrong-error', 'complete-first'] as const)(
     'rejects a %s response before abort receipt',
     async (mode) => {
-      const harness = activeHarness(mode);
+      const harness = await activeHarness(mode);
       await expect(
         runDirectOwnerActiveTermination(harness.page, harness.request)
       ).rejects.toThrow();
@@ -233,7 +287,7 @@ describe('direct compiled Worker ABI evidence', () => {
 
   it('rejects a CANCELLED response without the bounded private abort receipt', async () => {
     vi.useFakeTimers();
-    const harness = activeHarness('cancelled-no-ack');
+    const harness = await activeHarness('cancelled-no-ack');
     const pending = runDirectOwnerActiveTermination(harness.page, harness.request);
     for (
       let index = 0;
@@ -286,10 +340,11 @@ describe('direct compiled Worker ABI evidence', () => {
     }
     vi.stubGlobal('Worker', FakeWorker);
     const page = {
+      evaluateHandle: (fn: typeof directWorkerFactory, path: string) => fn(path),
       evaluate: (callback: (arg: unknown) => Promise<unknown>, arg: unknown) => callback(arg),
     } as unknown as Page;
     const result = await runDirectOwnerCompletion(page, {
-      workerPath: 'assets/worker-ABC123.js',
+      ...(await directWorker(page)),
       inputBase64: Buffer.from([1, 2, 3]).toString('base64'),
       requestId: 'direct-1',
       config: { codec: 'vp09' },

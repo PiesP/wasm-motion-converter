@@ -106,7 +106,11 @@ extern "C" {
 
 #[inline]
 fn input_start() -> usize {
-    addr_of!(__heap_base) as usize
+    // Keep the shipped ABI 3 arena floor. A smaller static image can otherwise
+    // admit retained indexes across a page boundary and leave too little room
+    // for the main-thread output copy. Larger images still own all their data.
+    const ABI3_INPUT_FLOOR: usize = 3_130_768;
+    (addr_of!(__heap_base) as usize).max(ABI3_INPUT_FLOOR)
 }
 
 #[no_mangle]
@@ -264,7 +268,7 @@ pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength
     if end > memory_size::<0>() * PAGE_BYTES {
         return -2;
     }
-    // The input arena begins at __heap_base and is disjoint from static State.
+    // The input arena begins at or above __heap_base, disjoint from static State.
     // No input borrow survives this synchronous ABI call.
     let rgba =
         unsafe { core::slice::from_raw_parts_mut(input_start() as *mut u8, input_len as usize) };
@@ -302,7 +306,7 @@ pub extern "C" fn quantize(input_len: u32, colors: u32) -> i32 {
     if end > memory_size::<0>() * PAGE_BYTES {
         return -2;
     }
-    // The caller owns this disjoint region from __heap_base through end.
+    // The caller owns the disjoint region [input_start(), end).
     let rgba =
         unsafe { core::slice::from_raw_parts(input_start() as *const u8, input_len as usize) };
     build_palette(
