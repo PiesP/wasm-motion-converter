@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -59,4 +67,12 @@ it('keeps all originals on changed inputs and refuses corrupt archives', () => {
   const objects = join(clean.root, 'rgb-objects');
   writeFileSync(join(objects, readdirSync(objects)[0]!), 'broken');
   expect(() => restoreRgb(clean.root, join(clean.root, 'restore'))).toThrow();
+});
+
+it('refuses a replaced frame even when it contains identical bytes', () => {
+  const { root, frames, first } = run();
+  renameSync(first, join(root, 'original'));
+  writeFileSync(first, bytes);
+  expect(() => frames.finish(true, true, false)).toThrow('RGB file changed');
+  expect([...readFileSync(first)]).toEqual([...bytes]);
 });

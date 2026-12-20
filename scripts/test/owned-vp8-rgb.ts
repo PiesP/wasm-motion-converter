@@ -4,7 +4,12 @@ import { createHash } from 'node:crypto';
 import {
   closeSync,
   fsyncSync,
-  lstatSync,
+  constants,
+  fstatSync,
+  mkdtempSync,
+  renameSync,
+  rmdirSync,
+  type Stats,
   mkdirSync,
   openSync,
   readFileSync,
@@ -47,31 +52,40 @@ function syncDirectory(path: string) {
 }
 
 export function rgbEvidence(root: string) {
-  const files = new Map<Frame, ReturnType<typeof lstatSync>>();
-  function check(frame: Frame) {
-    const path = join(root, frame.name);
+  const files = new Map<Frame, Stats>();
+  function check(frame: Frame, path: string) {
     const before = files.get(frame);
-    const stat = lstatSync(path);
-    assert(
-      before &&
-        stat.isFile() &&
-        stat.nlink === 1 &&
-        stat.dev === before.dev &&
-        stat.ino === before.ino &&
-        stat.ctimeMs === before.ctimeMs &&
-        stat.size === frame.bytes,
-      'RGB file changed'
-    );
-    const data = readFileSync(path);
-    assert.equal(hash(data), frame.sha256);
-    return data;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      assert(
+        before &&
+          stat.isFile() &&
+          stat.nlink === 1 &&
+          stat.dev === before.dev &&
+          stat.ino === before.ino &&
+          stat.size === frame.bytes &&
+          stat.mtimeMs === before.mtimeMs,
+        'RGB file changed'
+      );
+      const data = readFileSync(fd);
+      assert.equal(hash(data), frame.sha256);
+      return data;
+    } finally {
+      closeSync(fd);
+    }
   }
   return {
     write(name: string, data: Uint8Array, width: number, height: number) {
       assert.match(name, /^[a-zA-Z0-9_-]+\.rgb$/);
       const path = join(root, name);
-      writeFileSync(path, data, { flag: 'wx', mode: 0o600 });
-      files.set({ name, width, height, bytes: data.length, sha256: hash(data) }, lstatSync(path));
+      const fd = openSync(path, 'wx', 0o600);
+      try {
+        writeFileSync(fd, data);
+        files.set({ name, width, height, bytes: data.length, sha256: hash(data) }, fstatSync(fd));
+      } finally {
+        closeSync(fd);
+      }
       return path;
     },
     finish(complete: boolean, passed: boolean, keep: boolean) {
@@ -80,7 +94,7 @@ export function rgbEvidence(root: string) {
       mkdirSync(objects, { mode: 0o700 });
       const stored = new Set<string>();
       for (const frame of files.keys()) {
-        const data = check(frame);
+        const data = check(frame, join(root, frame.name));
         if (!stored.has(frame.sha256)) {
           writeFileSync(objectPath(root, frame.sha256), gzipSync(data, { level: 1 }), exclusive);
           stored.add(frame.sha256);
@@ -93,11 +107,17 @@ export function rgbEvidence(root: string) {
       assert.deepEqual(JSON.parse(readFileSync(manifest, 'utf8')), index);
       syncDirectory(objects);
       syncDirectory(root);
+      // Move first so a replacement at the original path cannot be unlinked.
+      // Leave a changed entry in the private stage for inspection.
+      const stage = mkdtempSync(join(root, '.rgb-retire-'));
       for (const frame of files.keys()) {
+        const staged = join(stage, frame.name);
+        renameSync(join(root, frame.name), staged);
+        check(frame, staged);
         verify(root, frame);
-        check(frame);
-        unlinkSync(join(root, frame.name));
+        unlinkSync(staged);
       }
+      rmdirSync(stage);
     },
   };
 }
