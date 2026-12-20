@@ -17,12 +17,12 @@ mod limits;
 mod prediction;
 mod presets;
 mod probability;
+mod qindices;
 mod rate;
 mod residual;
 mod segmentation;
 mod textured;
 mod transform;
-
 use coeff_update_probs::COEFF_UPDATE_PROBS;
 
 pub const MAX_DIMENSION: u32 = 2048;

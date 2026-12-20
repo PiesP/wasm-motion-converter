@@ -2440,7 +2440,7 @@ fn q85_source_grid(
         && segments.map_exceeds_rate_allowance(counts)
     {
         let median = segments.weighted_median_qindex(counts);
-        let floor = crate::presets::chromatic_ramp_qindex(quality);
+        let floor = crate::qindices::chromatic_ramp(quality);
         // Moving a Textured median up one step can save the map cost.
         // Preserve the fine grid on smooth-majority fades and the original
         // per-class allocation when the median already meets the floor.
@@ -2469,7 +2469,7 @@ fn q60_mixed_rate_grids(
     let [fine, flat, ramp, textured] = class_counts;
     if mixed_y1_ac
         && !segments.enabled
-        && segments.base_qindex == crate::presets::chromatic_ramp_qindex(60)
+        && segments.base_qindex == crate::qindices::chromatic_ramp(60)
         && fine > 0
         && flat > 0
         && textured > 0
@@ -2480,7 +2480,7 @@ fn q60_mixed_rate_grids(
     {
         // Only a median clipped to the chromatic floor loses the original
         // four-index relationship between the luma and chroma grids.
-        let mixed_grid_offset = crate::presets::MIXED_Y1_AC_QINDEX_INCREASE as i8;
+        let mixed_grid_offset = crate::qindices::MIXED_Y1_AC_QINDEX_INCREASE as i8;
         deltas.uv_ac = (deltas.uv_ac + mixed_grid_offset).min(15);
     } else if segments.enabled
         && !mixed_y1_ac
@@ -3854,7 +3854,7 @@ fn analyze_one(
             padded_w,
             x,
             y,
-            ac_quant::AC_QUANT[crate::presets::textured_qindex(85, false)] as u8,
+            ac_quant::AC_QUANT[crate::qindices::textured(85, false)] as u8,
         )
         && tile_range_at_most::<8>(
             source_u,
@@ -5101,12 +5101,12 @@ impl FrameEncoder {
             preview_original_score: 0,
             reset_plane: 0,
             deltas: crate::presets::deltas(request.quality),
-            segments: SegmentConfig::nonsegmented(crate::presets::qindex(request.quality)),
+            segments: SegmentConfig::nonsegmented(crate::qindices::base(request.quality)),
             method4: None,
             wire_alias: None,
             header_budget: HeaderBudget::new(
                 plan.macroblock_count as usize,
-                SegmentConfig::nonsegmented(crate::presets::qindex(request.quality)),
+                SegmentConfig::nonsegmented(crate::qindices::base(request.quality)),
                 crate::presets::deltas(request.quality),
                 filter,
                 MAX_FIRST_PARTITION_BYTES as usize,
@@ -10531,7 +10531,7 @@ mod tests {
         let plan = ResourcePlan::checked(request).unwrap();
         let first = run_engine(FrameEncoder::new(request, input.clone(), plan).unwrap());
         assert_eq!(first.class_counts, [9, 0, 0, 0]);
-        assert!(first.segments.base_qindex > crate::presets::smooth_qindex(60));
+        assert!(first.segments.base_qindex > crate::qindices::SMOOTH);
         let sync =
             encode_textured(&input, request.width, request.height, request.stride, 0, 60).unwrap();
         let second = run_engine(FrameEncoder::new(request, input, plan).unwrap());
@@ -11606,7 +11606,7 @@ mod tests {
             } else {
                 assert_eq!(
                     engine.segments.qindex,
-                    [crate::presets::chromatic_ramp_qindex(60); 4]
+                    [crate::qindices::chromatic_ramp(60); 4]
                 );
             }
             assert_eq!(engine.original_segments().qindex, [6, 18, 32, 32]);
@@ -11702,7 +11702,7 @@ mod tests {
                             assert_eq!(
                                 usize::from(qindex),
                                 usize::from(original_qindex)
-                                    + crate::presets::MIXED_Y1_AC_QINDEX_INCREASE
+                                    + crate::qindices::MIXED_Y1_AC_QINDEX_INCREASE
                             );
                         } else {
                             assert_eq!(qindex, original_qindex);
@@ -12584,7 +12584,7 @@ mod tests {
             assert_eq!(selected.enabled, !collapse, "{counts:?}");
             for class in 0..4 {
                 let expected = if collapse {
-                    crate::presets::chromatic_ramp_qindex(85)
+                    crate::qindices::chromatic_ramp(85)
                 } else {
                     original.qindex_for(class)
                 };
@@ -12941,10 +12941,10 @@ mod tests {
         assert_eq!(
             first.segments.qindex,
             [
-                crate::presets::smooth_qindex(request.quality),
-                crate::presets::chromatic_flat_qindex(request.quality),
-                crate::presets::chromatic_ramp_qindex(request.quality),
-                crate::presets::textured_qindex(request.quality, false)
+                crate::qindices::SMOOTH,
+                crate::qindices::chromatic_flat(request.quality),
+                crate::qindices::chromatic_ramp(request.quality),
+                crate::qindices::textured(request.quality, false)
             ]
         );
         assert_eq!(first.segments.map_probabilities, [128, 128, 128]);
@@ -12971,10 +12971,7 @@ mod tests {
         let fresh =
             run_engine(FrameEncoder::new(smooth_request, smooth.clone(), smooth_plan).unwrap());
         assert!(!after_mixed.segments.enabled);
-        assert_eq!(
-            after_mixed.segments.base_qindex,
-            crate::presets::smooth_qindex(request.quality)
-        );
+        assert_eq!(after_mixed.segments.base_qindex, crate::qindices::SMOOTH);
         assert_eq!(after_mixed.output(), fresh.output());
         assert_eq!(
             after_mixed.output(),
@@ -12991,7 +12988,7 @@ mod tests {
         assert!(!chromatic_engine.segments.enabled);
         assert_eq!(
             chromatic_engine.segments.base_qindex,
-            crate::presets::smooth_qindex(request.quality)
+            crate::qindices::SMOOTH
         );
         assert_eq!(
             chromatic_engine.output(),
@@ -14536,7 +14533,7 @@ mod tests {
                 engine
                     .original_segments()
                     .qindex_for(segmentation::TEXTURED),
-                crate::presets::textured_qindex(quality, false)
+                crate::qindices::textured(quality, false)
             );
             assert_eq!(
                 engine.output(),
@@ -15030,7 +15027,7 @@ mod tests {
                             _ => 10,
                         }
                     } else {
-                        crate::presets::smooth_qindex(quality)
+                        crate::qindices::SMOOTH
                     },
                 );
                 assert_eq!(
@@ -16520,11 +16517,7 @@ mod tests {
         let reconstructed = [0u8; 64];
         let contexts = CoeffContexts::new(1);
         let deltas = crate::presets::deltas(75);
-        let steps = ac_quant::steps(
-            crate::presets::chromatic_flat_qindex(75) as u8,
-            deltas,
-            Plane::UV,
-        );
+        let steps = ac_quant::steps(crate::qindices::chromatic_flat(75) as u8, deltas, Plane::UV);
         let baseline = make_uv(
             &source,
             &source,
