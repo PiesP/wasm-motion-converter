@@ -2,7 +2,10 @@
 
 const CODE_LIMIT: u16 = 4096;
 const MAX_CODE_WIDTH: u8 = 12;
-const SLOT_COUNT: usize = 8192;
+// Reuse the completed histogram for a low-load table, including after
+// dictionary resets. The wire format still has only 4096 codes.
+pub(crate) const SLOT_COUNT: usize = 32_768;
+const _: () = assert!(SLOT_COUNT.is_power_of_two() && SLOT_COUNT > CODE_LIMIT as usize);
 const KEY_BITS: u32 = 20;
 const KEY_MASK: u32 = (1 << KEY_BITS) - 1;
 const BLOCK_LIMIT: u8 = 254;
@@ -14,31 +17,15 @@ pub enum LzwError {
     OutputTooSmall,
 }
 
-/// Reusable fixed storage. Initialize directly in caller-owned static memory
-/// with `LzwScratch::EMPTY`.
-pub struct LzwScratch {
-    slots: [u32; SLOT_COUNT],
-}
-
-impl LzwScratch {
-    pub const EMPTY: Self = Self {
-        slots: [0; SLOT_COUNT],
-    };
-
-    fn reset(&mut self) {
-        self.slots.fill(0);
-    }
-
-    fn lookup(&self, key: u32) -> (usize, u32) {
-        let hash = key.wrapping_mul(0x9e37_79b1);
-        let mut slot = (hash >> (u32::BITS - SLOT_COUNT.trailing_zeros())) as usize;
-        loop {
-            let entry = self.slots[slot];
-            if entry == 0 || entry & KEY_MASK == key {
-                return (slot, entry);
-            }
-            slot = (slot + 1) & (SLOT_COUNT - 1);
+fn lookup(slots: &[u32; SLOT_COUNT], key: u32) -> (usize, u32) {
+    let hash = key.wrapping_mul(0x9e37_79b1);
+    let mut slot = (hash >> (u32::BITS - SLOT_COUNT.trailing_zeros())) as usize;
+    loop {
+        let entry = slots[slot];
+        if entry == 0 || entry & KEY_MASK == key {
+            return (slot, entry);
         }
+        slot = (slot + 1) & (SLOT_COUNT - 1);
     }
 }
 
@@ -53,7 +40,7 @@ pub fn encode_lzw(
     indices: &[u8],
     depth: u8,
     output: &mut [u8],
-    scratch: &mut LzwScratch,
+    slots: &mut [u32; SLOT_COUNT],
 ) -> Result<usize, LzwError> {
     if !(2..=8).contains(&depth) {
         return Err(LzwError::InvalidDepth);
@@ -70,13 +57,13 @@ pub fn encode_lzw(
     let mut width = depth + 1;
     writer.code(clear, width)?;
     if let Some((&first, remaining)) = indices.split_first() {
-        scratch.reset();
+        slots.fill(0);
         let mut next_code = clear + 2;
         let mut prefix = u16::from(first);
 
         for &index in remaining {
             let key = (u32::from(prefix) << 8) | u32::from(index);
-            let (slot, entry) = scratch.lookup(key);
+            let (slot, entry) = lookup(slots, key);
             if entry != 0 {
                 prefix = (entry >> KEY_BITS) as u16;
                 continue;
@@ -87,11 +74,11 @@ pub fn encode_lzw(
 
             if next_code == CODE_LIMIT {
                 writer.code(clear, width)?;
-                scratch.reset();
+                slots.fill(0);
                 width = depth + 1;
                 next_code = clear + 2;
             } else {
-                scratch.slots[slot] = (u32::from(next_code) << KEY_BITS) | key;
+                slots[slot] = (u32::from(next_code) << KEY_BITS) | key;
                 next_code += 1;
             }
             prefix = u16::from(index);
@@ -186,7 +173,7 @@ mod tests {
 
     fn encoded(indices: &[u8], depth: u8) -> Vec<u8> {
         let mut output = vec![0; indices.len() * 2 + 16];
-        let mut scratch = LzwScratch::EMPTY;
+        let mut scratch = [0u32; SLOT_COUNT];
         let count = encode_lzw(indices, depth, &mut output, &mut scratch).unwrap();
         output.truncate(count);
         output
@@ -296,7 +283,7 @@ mod tests {
     #[test]
     fn rejects_invalid_arguments_and_recovers_from_short_output() {
         let mut output = [238; 12];
-        let mut scratch = LzwScratch::EMPTY;
+        let mut scratch = [0u32; SLOT_COUNT];
         for depth in [0, 1, 9, 255] {
             assert_eq!(
                 encode_lzw(&[1], depth, &mut output, &mut scratch),

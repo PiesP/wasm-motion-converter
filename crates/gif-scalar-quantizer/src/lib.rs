@@ -9,9 +9,9 @@ mod lzw;
 mod mapper;
 mod palette;
 
-use lzw::{encode_lzw, LzwError, LzwScratch};
+use lzw::{encode_lzw, LzwError};
 
-use mapper::{map_in_place, MapperScratch};
+use mapper::{map_compact_in_place, map_in_place, CELL_COUNT};
 use palette::{build_palette, PaletteMethod, PaletteScratch};
 
 const PAGE_BYTES: usize = 65_536;
@@ -56,8 +56,7 @@ impl RetainedResult {
 
 struct State {
     scratch: PaletteScratch,
-    mapper: MapperScratch,
-    lzw: LzwScratch,
+    mapper: [u16; CELL_COUNT],
     palette: [u8; 256 * 3],
     reserved_input_len: u32,
     input_was_mapped: bool,
@@ -80,8 +79,7 @@ unsafe impl Sync for ConversionState {}
 
 static STATE: ConversionState = ConversionState(UnsafeCell::new(State {
     scratch: PaletteScratch::EMPTY,
-    mapper: MapperScratch::EMPTY,
-    lzw: LzwScratch::EMPTY,
+    mapper: [0; CELL_COUNT],
     palette: [0; 256 * 3],
     reserved_input_len: 0,
     input_was_mapped: false,
@@ -273,14 +271,17 @@ pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength
     let rgba =
         unsafe { core::slice::from_raw_parts_mut(input_start() as *mut u8, input_len as usize) };
     if strength != 0 {
-        let offsets = BAYER_8X8.map(|b| (i32::from(b - 32) * strength as i32) / 64);
+        // The largest signed offset is in -127..=123. Bias it once per
+        // phase so all three channels use the same saturation table.
+        let clamp = core::array::from_fn::<_, 512, _>(|i| (i as i32 - 128).clamp(0, 255) as u8);
+        let offsets = BAYER_8X8.map(|b| (128 + i32::from(b - 32) * strength as i32 / 64) as usize);
         for (y, row) in rgba.chunks_exact_mut(width as usize * 4).enumerate() {
             let phases = &offsets[(y & 7) * 8..(y & 7) * 8 + 8];
             for block in row.chunks_mut(8 * 4) {
-                for (px, &delta) in block.as_chunks_mut::<4>().0.iter_mut().zip(phases) {
-                    if delta != 0 {
+                for (px, &offset) in block.as_chunks_mut::<4>().0.iter_mut().zip(phases) {
+                    if offset != 128 {
                         for c in &mut px[..3] {
-                            *c = (i32::from(*c) + delta).clamp(0, 255) as u8;
+                            *c = clamp[usize::from(*c) + offset];
                         }
                     }
                 }
@@ -329,40 +330,44 @@ pub extern "C" fn indices_ptr() -> u32 {
     indexed_start() as u32
 }
 
-// The fixed-palette ABI caches the first pixel in each five-bit R/G/B cell.
-// Preserve its green mask and last-index tie rule on both mapping paths.
-#[no_mangle]
-pub extern "C" fn map_palette(input_len: u32, colors: u32) -> i32 {
-    if input_len == 0 || (input_len & 3) != 0 || !(1..=256).contains(&colors) {
-        return -1;
-    }
-    let state = unsafe { &mut *STATE.0.get() };
-    if state.reserved_input_len != input_len || state.input_was_mapped {
-        return -1;
+// Both mapping routes consume a single prepared arena. Only the output
+// palette and the reset RGB555 cache are needed by the mapper.
+fn map_input<T>(
+    state: &mut State,
+    input_len: u32,
+    colors: u32,
+    map: impl FnOnce(&mut [u8], &[u8], &mut [u16; CELL_COUNT]) -> Option<T>,
+) -> Result<T, i32> {
+    if state.reserved_input_len != input_len
+        || state.input_was_mapped
+        || input_len == 0
+        || (input_len & 3) != 0
+        || !(1..=256).contains(&colors)
+    {
+        return Err(-1);
     }
     let start = indexed_start();
-    let Some(end) = input_start().checked_add(input_len as usize) else {
-        return -1;
-    };
-    if end > u32::MAX as usize {
-        return -1;
+    let end = start.checked_add(input_len as usize).ok_or(-1)?;
+    if input_len as usize > isize::MAX as usize || end > memory_size::<0>() * PAGE_BYTES {
+        return Err(-2);
     }
-    if end > memory_size::<0>() * PAGE_BYTES {
-        return -2;
-    }
-
-    // reserve_input validated the caller-owned arena. Its unique mutable view is
-    // disjoint from the palette and static mapper scratch and ends inside this call.
+    // SAFETY: The checked reservation starts above the static state. Its
+    // unique slice cannot escape this synchronous mapper call.
     let rgba = unsafe { core::slice::from_raw_parts_mut(start as *mut u8, input_len as usize) };
-    let Some(count) = map_in_place(
+    let mapped = map(
         rgba,
         &state.palette[..colors as usize * 3],
         &mut state.mapper,
-    ) else {
-        return -1;
-    };
+    )
+    .ok_or(-1)?;
     state.input_was_mapped = true;
-    count as i32
+    Ok(mapped)
+}
+
+#[no_mangle]
+pub extern "C" fn map_palette(input_len: u32, colors: u32) -> i32 {
+    let state = unsafe { &mut *STATE.0.get() };
+    map_input(state, input_len, colors, map_in_place).map_or_else(|status| status, |n| n as i32)
 }
 
 // The mapped indexes still occupy the first N bytes of the RGBA arena. Keep
@@ -370,53 +375,23 @@ pub extern "C" fn map_palette(input_len: u32, colors: u32) -> i32 {
 // into one of two protected slots before admitting the next input frame.
 #[no_mangle]
 pub extern "C" fn map_retained(input_len: u32, colors: u32) -> i32 {
-    {
-        let state = unsafe { &mut *STATE.0.get() };
-        state.retained_result = RetainedResult::EMPTY;
-        if !state.retained_enabled || state.retained_len != input_len || state.retained[0].live {
-            return record_retained_result(state, -1, 0);
-        }
-        if state.generation >= MAX_RETAINED_GENERATION {
-            return record_retained_result(state, -1, 0);
-        }
-    }
-    let mapped = map_palette(input_len, colors);
-    if mapped < 0 {
-        return record_retained_result(unsafe { &mut *STATE.0.get() }, mapped, 0);
-    }
     let state = unsafe { &mut *STATE.0.get() };
-    let count = mapped as usize;
-    let mut compact = [0u8; 256 * 3];
-    let mut compact_len = 0usize;
-    let mut old_to_new = [u16::MAX; 256];
-    let mut hash = 0x811c9dc5u32;
-    for pixel in 0..count {
-        let pointer = input_start() + pixel;
-        let old_index = unsafe { *(pointer as *const u8) } as usize;
-        if old_index >= colors as usize {
-            return record_retained_result(state, -3, 0);
-        }
-        let color = &state.palette[old_index * 3..old_index * 3 + 3];
-        let packed = ((color[0] as u32) << 16) | ((color[1] as u32) << 8) | color[2] as u32;
-        let mut new_index = old_to_new[old_index];
-        if new_index == u16::MAX {
-            new_index = (0..compact_len)
-                .find(|&index| compact[index * 3..index * 3 + 3] == *color)
-                .map(|index| index as u16)
-                .unwrap_or_else(|| {
-                    let index = compact_len;
-                    compact[index * 3..index * 3 + 3].copy_from_slice(color);
-                    compact_len += 1;
-                    index as u16
-                });
-            old_to_new[old_index] = new_index;
-        }
-        unsafe { *(pointer as *mut u8) = new_index as u8 };
-        hash = (hash ^ packed).wrapping_mul(0x0100_0193);
+    state.retained_result = RetainedResult::EMPTY;
+    if !state.retained_enabled || state.retained_len != input_len || state.retained[0].live {
+        return record_retained_result(state, -1, 0);
     }
-    state.retained[0].palette = compact;
-    state.retained[0].palette_len = compact_len as u16;
-    state.retained[0].hash = hash as i32;
+    if state.generation >= MAX_RETAINED_GENERATION {
+        return record_retained_result(state, -1, 0);
+    }
+    let compact = match map_input(state, input_len, colors, map_compact_in_place) {
+        Ok(compact) => compact,
+        Err(status) => return record_retained_result(state, status, 0),
+    };
+    state.retained[0]
+        .palette
+        .copy_from_slice(compact.colors.as_flattened());
+    state.retained[0].palette_len = compact.len;
+    state.retained[0].hash = compact.hash as i32;
     match fresh_handle(state, 0) {
         Some(handle) => record_retained_result(state, 0, handle),
         None => record_retained_result(state, -1, 0),
@@ -670,7 +645,8 @@ fn lzw_encode_from(index_start: usize, pixel_count: u32, depth: u32, output_capa
     let output = unsafe {
         core::slice::from_raw_parts_mut(output_start as *mut u8, output_capacity as usize)
     };
-    match encode_lzw(indices, depth as u8, output, &mut state.lzw) {
+    let slots = state.scratch.work_words();
+    match encode_lzw(indices, depth as u8, output, slots) {
         Ok(length) => length as i32,
         Err(LzwError::InvalidDepth | LzwError::InvalidIndex) => -1,
         Err(LzwError::OutputTooSmall) => -2,

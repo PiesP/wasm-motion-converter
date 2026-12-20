@@ -29,6 +29,13 @@ pub struct PaletteScratch {
 }
 
 impl PaletteScratch {
+    // A completed palette is independent of its histogram. Subsequent
+    // quantization clears every bin before reading it.
+    pub(crate) fn work_words<const N: usize>(&mut self) -> &mut [u32; N] {
+        const { assert!(N > 0 && N <= PREFIX_LEN) };
+        &mut self.prefix.counts.as_chunks_mut::<N>().0[0]
+    }
+
     pub const EMPTY: Self = Self {
         prefix: Prefix {
             counts: [0; PREFIX_LEN],
