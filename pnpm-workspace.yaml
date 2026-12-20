@@ -2,7 +2,7 @@ overrides:
   vite@*: 'catalog:'
   vitest@*: 'catalog:'
   # Current Rolldown/Oxc callers do not need this optional fallback; revisit on toolchain updates.
-  "@voidzero-dev/vite-plus-core@8.4.2000>esbuild": "-"
+  "@voidzero-dev/vite-plus-core@8.4.4001>esbuild": "-"
 
 # Fail closed on unreviewed dependency scripts and exotic transitive sources.
 strictDepBuilds: true
@@ -30,8 +30,8 @@ patchedDependencies:
   playwright-core@1.66.0: patches/playwright-core@1.66.0.patch
   wasm-webp@0.1.0: patches/wasm-webp@0.1.0.patch
 catalog:
-  vite: npm:@voidzero-dev/vite-plus-core@8.4.2000
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.4001
   vitest: 5.1.2
-  vite-plus: 1.10.0
+  vite-plus: 1.11.1
   "@vitest/coverage-v8": 5.1.2
   "@vitest/browser-playwright": 5.1.2
