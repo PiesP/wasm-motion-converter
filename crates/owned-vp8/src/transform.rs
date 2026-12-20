@@ -41,6 +41,116 @@ pub(crate) fn forward(residual: &[i16; 16]) -> [i32; 16] {
     output
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(crate) fn patch_ssd(source: &[u8; 16], patch: &[u8; 16]) -> u64 {
+    source
+        .iter()
+        .zip(patch)
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+        .sum()
+}
+
+/// Transform a packed row-major 4x4 source and predictor into natural-order coefficients.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(crate) fn forward_predicted(source: &[u8; 16], predictor: &[u8; 16]) -> [i32; 16] {
+    let residual = core::array::from_fn(|i| i16::from(source[i]) - i16::from(predictor[i]));
+    forward(&residual)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) use simd::{forward_predicted, patch_ssd};
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd {
+    use core::arch::wasm32::{
+        i16x8, i16x8_add, i16x8_narrow_i32x4, i16x8_shuffle, i16x8_sub, i32x4_add, i32x4_dot_i16x8,
+        i32x4_extract_lane, i32x4_ne, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
+        u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u32x4, u32x4_extract_lane, v128, v128_and,
+    };
+
+    #[inline]
+    fn pixel_lanes(pixels: &[u8; 16]) -> v128 {
+        let words = pixels.as_chunks::<4>().0;
+        u32x4(
+            u32::from_le_bytes(words[0]),
+            u32::from_le_bytes(words[1]),
+            u32::from_le_bytes(words[2]),
+            u32::from_le_bytes(words[3]),
+        )
+    }
+
+    #[inline]
+    fn butterfly(lo: v128, hi: v128) -> (v128, v128) {
+        // Pack each group of four adjacent samples as two opposing pairs.
+        let near = i16x8_shuffle::<0, 1, 4, 5, 8, 9, 12, 13>(lo, hi);
+        let far = i16x8_shuffle::<3, 2, 7, 6, 11, 10, 15, 14>(lo, hi);
+        (i16x8_add(near, far), i16x8_sub(near, far))
+    }
+
+    #[inline]
+    fn dot(pairs: v128, a: i16, b: i16) -> v128 {
+        i32x4_dot_i16x8(pairs, i16x8(a, b, a, b, a, b, a, b))
+    }
+
+    #[inline]
+    fn rounded(value: v128, bias: i32, shift: u32) -> v128 {
+        i32x4_shr(i32x4_add(value, i32x4_splat(bias)), shift)
+    }
+
+    #[inline]
+    fn residuals(source: &[u8; 16], predictor: &[u8; 16]) -> (v128, v128) {
+        let a = pixel_lanes(source);
+        let b = pixel_lanes(predictor);
+        (
+            i16x8_sub(u16x8_extend_low_u8x16(a), u16x8_extend_low_u8x16(b)),
+            i16x8_sub(u16x8_extend_high_u8x16(a), u16x8_extend_high_u8x16(b)),
+        )
+    }
+
+    pub(crate) fn patch_ssd(source: &[u8; 16], patch: &[u8; 16]) -> u64 {
+        // Even the full sum is at most 16 * 255².
+        let (lo, hi) = residuals(source, patch);
+        let sum = i32x4_add(i32x4_dot_i16x8(lo, lo), i32x4_dot_i16x8(hi, hi));
+        let pairs = i32x4_add(sum, i32x4_shuffle::<2, 3, 0, 1>(sum, sum));
+        u64::from(u32x4_extract_lane::<0>(pairs) + u32x4_extract_lane::<1>(pairs))
+    }
+
+    /// Evaluate the two passes of forward() across four rows, then four columns.
+    pub(crate) fn forward_predicted(source: &[u8; 16], predictor: &[u8; 16]) -> [i32; 16] {
+        let (residual_lo, residual_hi) = residuals(source, predictor);
+        let (sums, differences) = butterfly(residual_lo, residual_hi);
+        let column0 = dot(sums, 8, 8);
+        let column1 = rounded(dot(differences, 5352, 2217), 1812, 9);
+        let column2 = dot(sums, 8, -8);
+        let column3 = rounded(dot(differences, 2217, -5352), 937, 9);
+
+        // Horizontal coefficients are within ±8160, so narrowing and the next butterfly are exact.
+        let columns01 = i16x8_narrow_i32x4(column0, column1);
+        let columns23 = i16x8_narrow_i32x4(column2, column3);
+        let (sums, differences) = butterfly(columns01, columns23);
+        // The low half of each i32 lane contains a3. A true SIMD comparison is -1.
+        let a3 = v128_and(differences, i32x4_splat(0xffff));
+        let nonzero_a3 = i32x4_ne(a3, i32x4_splat(0));
+        let rows = [
+            rounded(dot(sums, 1, 1), 7, 4),
+            i32x4_sub(rounded(dot(differences, 5352, 2217), 12000, 16), nonzero_a3),
+            rounded(dot(sums, 1, -1), 7, 4),
+            rounded(dot(differences, 2217, -5352), 51000, 16),
+        ];
+        rows.map(|row| {
+            [
+                i32x4_extract_lane::<0>(row),
+                i32x4_extract_lane::<1>(row),
+                i32x4_extract_lane::<2>(row),
+                i32x4_extract_lane::<3>(row),
+            ]
+        })
+        .as_flattened()
+        .try_into()
+        .unwrap()
+    }
+}
+
 #[inline]
 fn mul_cos(value: i32) -> i32 {
     value + ((value * 20091) >> 16)

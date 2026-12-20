@@ -354,42 +354,19 @@ fn quantize_y1_zero_bin(
     coefficients
 }
 
-fn transform_predicted_block(
-    source: &[u8],
-    stride: usize,
-    x: usize,
-    y: usize,
-    predictor: &[u8; 16],
-) -> [i32; 16] {
-    let mut residual = [0i16; 16];
-    for row in 0..4 {
-        for col in 0..4 {
-            residual[row * 4 + col] = (i32::from(source[(y + row) * stride + x + col])
-                - i32::from(predictor[row * 4 + col])) as i16;
-        }
-    }
-    transform::forward(&residual)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn code_predicted_block(
-    source: &[u8],
-    stride: usize,
-    x: usize,
-    y: usize,
+    source: &[u8; 16],
     predictor: &[u8; 16],
     steps: Steps,
     y1_zero_bin: bool,
     matrix: Option<&Method4Matrix>,
 ) -> ([i16; 16], [u8; 16]) {
-    let transformed = transform_predicted_block(source, stride, x, y, predictor);
+    let transformed = transform::forward_predicted(source, predictor);
     let coefficients = quantize_y1_zero_bin(&transformed, steps, y1_zero_bin, matrix);
-    let inverse = transform::inverse(&ac_quant::dequantize_block(&coefficients, steps));
-    let mut reconstructed = [0u8; 16];
-    for i in 0..16 {
-        reconstructed[i] = clamp(i32::from(predictor[i]) + i32::from(inverse[i]));
-    }
-    (coefficients, reconstructed)
+    (
+        coefficients,
+        reconstructed_patch(&coefficients, predictor, steps),
+    )
 }
 
 fn reconstructed_patch(coefficients: &[i16; 16], predictor: &[u8; 16], steps: Steps) -> [u8; 16] {
@@ -398,15 +375,7 @@ fn reconstructed_patch(coefficients: &[i16; 16], predictor: &[u8; 16], steps: St
 }
 
 fn patch_error(source: &[u8], stride: usize, x: usize, y: usize, patch: &[u8; 16]) -> u64 {
-    let mut distortion = 0u64;
-    for row in 0..4 {
-        for col in 0..4 {
-            let diff =
-                i32::from(source[(y + row) * stride + x + col]) - i32::from(patch[row * 4 + col]);
-            distortion += (diff * diff) as u64;
-        }
-    }
-    distortion
+    transform::patch_ssd(&read_tile::<4, 16>(source, stride, x, y), patch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1235,15 +1204,8 @@ fn make_i16(
         for bx in 0..4 {
             let index = by * 4 + bx;
             let pred = prediction_patch::<16, 256>(&predicted, bx, by);
-            let mut samples = [0i16; 16];
-            for row in 0..4 {
-                for col in 0..4 {
-                    samples[row * 4 + col] =
-                        (i32::from(source[(y + by * 4 + row) * stride + x + bx * 4 + col])
-                            - i32::from(pred[row * 4 + col])) as i16;
-                }
-            }
-            let mut transformed = transform::forward(&samples);
+            let pixels = read_tile::<4, 16>(source, stride, x + bx * 4, y + by * 4);
+            let mut transformed = transform::forward_predicted(&pixels, &pred);
             dc[index] = transformed[0] as i16;
             transformed[0] = 0;
             block.y[index] = quantize_y1_zero_bin(
@@ -1600,6 +1562,7 @@ fn make_i4_with_pruning<const PRUNE: bool>(
             let index = by * 4 + bx;
             let x = mx * 16 + bx * 4;
             let y = my * 16 + by * 4;
+            let pixels = read_tile::<4, 16>(source, stride, x, y);
             let (top, left, corner) = i4_edge(reconstructed, &tile, stride, mx, my, bx, by);
             let above = if by > 0 {
                 block.b_modes[index - 4]
@@ -1626,17 +1589,9 @@ fn make_i4_with_pruning<const PRUNE: bool>(
                     continue;
                 }
                 let predicted = prediction::predict_i4(&top, &left, corner, bmode_from_u8(mode));
-                let (coeff, patch) = code_predicted_block(
-                    source,
-                    stride,
-                    x,
-                    y,
-                    &predicted,
-                    y_steps,
-                    y1_zero_bin,
-                    matrix,
-                );
-                let distortion = patch_error(source, stride, x, y, &patch);
+                let (coeff, patch) =
+                    code_predicted_block(&pixels, &predicted, y_steps, y1_zero_bin, matrix);
+                let distortion = transform::patch_ssd(&pixels, &patch);
                 if PRUNE
                     && best
                         .as_ref()
@@ -1838,8 +1793,10 @@ fn make_uv(
                 let patch_x = x + bx * 4;
                 let patch_y = y + by * 4;
                 let predictor = prediction_patch::<8, 64>(&predicted, bx, by);
-                let mut transformed =
-                    transform_predicted_block(source, stride, patch_x, patch_y, &predictor);
+                let mut transformed = transform::forward_predicted(
+                    &read_tile::<4, 16>(source, stride, patch_x, patch_y),
+                    &predictor,
+                );
                 if diffuse_dc_error {
                     let correction = (above_dc_error[bx] + left_dc_error) / 4;
                     transformed[0] += correction.clamp(-steps.dc, steps.dc);
@@ -2061,8 +2018,9 @@ fn uv_frontier_preserved(
     true
 }
 
-// A single selected UV coefficient may change. Local rate checks syntax and
-// header legality; complete independently modeled frame bytes decide admission.
+// Validate the baseline once. An adjacent UV trial keeps the mode, segment
+// and one-symbol skip field, and adjacent_level bounds the only new token.
+// The frame-wide count still decides the actual partition sizes.
 #[allow(clippy::too_many_arguments)]
 fn refine_selected_uv(
     block: &mut Macroblock,
@@ -2087,8 +2045,6 @@ fn refine_selected_uv(
     segments: SegmentConfig,
     budget: &HeaderBudget,
 ) -> Result<Option<(RefinementChange, f64)>, EncodeError> {
-    let mut luma_cost = None;
-    let mut uv_cost = None;
     selected_cost(
         block,
         mx,
@@ -2099,8 +2055,8 @@ fn refine_selected_uv(
         1,
         segments,
         budget,
-        &mut luma_cost,
-        &mut uv_cost,
+        &mut None,
+        &mut None,
     )?
     .ok_or(EncodeError::OutputLimit)?;
     let baseline_skip = block.skip();
@@ -2177,28 +2133,11 @@ fn refine_selected_uv(
                         } else {
                             block.v[index][coefficient_index] = level;
                         }
-                        let mut trial_uv_cost = None;
-                        let rate = selected_cost(
-                            block,
-                            mx,
-                            contexts,
-                            above_modes,
-                            left_modes,
-                            0,
-                            1,
-                            segments,
-                            budget,
-                            &mut luma_cost,
-                            &mut trial_uv_cost,
-                        );
                         let trial_skip = block.skip();
                         if plane == 0 {
                             block.u[index][coefficient_index] = old;
                         } else {
                             block.v[index][coefficient_index] = old;
-                        }
-                        if rate?.is_none() {
-                            continue;
                         }
                         let mut trial_coefficients = coefficients;
                         trial_coefficients[coefficient_index] = level;
@@ -7695,9 +7634,9 @@ mod tests {
             let mut patch_source = [128u8; 16];
             patch_source[0] += magnitude;
             let (canonical, canonical_patch) =
-                code_predicted_block(&patch_source, 4, 0, 0, &predictor, y_steps, false, None);
+                code_predicted_block(&patch_source, &predictor, y_steps, false, None);
             let (biased, biased_patch) =
-                code_predicted_block(&patch_source, 4, 0, 0, &predictor, y_steps, true, None);
+                code_predicted_block(&patch_source, &predictor, y_steps, true, None);
             if canonical != biased {
                 assert_eq!(biased[0], canonical[0]);
                 assert_eq!(
@@ -9959,6 +9898,60 @@ mod tests {
                 "guarded UV refinement on three-by-three padded grid",
             );
         }
+    }
+
+    #[test]
+    fn uv_adjacent_levels_stay_legal_at_the_exact_header_budget() {
+        let contexts = CoeffContexts::new(1);
+        let above = [0; 4];
+        let left = [0; 4];
+        for segments in [
+            SegmentConfig::nonsegmented(23),
+            SegmentConfig::from_counts(75, [1; 4], 4, false),
+        ] {
+            for i16 in [false, true] {
+                let mut block = Macroblock {
+                    i16,
+                    b_modes: [9; 16],
+                    uv_mode: 3,
+                    ..Macroblock::default()
+                };
+                let mut budget = HeaderBudget::new(
+                    1,
+                    segments,
+                    Deltas::default(),
+                    FilterConfig::DISABLED,
+                    MAX_FIRST_PARTITION_BYTES as usize,
+                )
+                .unwrap();
+                let symbols =
+                    HeaderBudget::candidate_symbols(&block, 0, &above, &left, segments).unwrap();
+                budget.limit = budget.fixed_symbols_and_tail + symbols;
+                let legacy = |block: &Macroblock| {
+                    selected_cost_reference(
+                        block, 0, &contexts, &above, &left, 0, 1, segments, &budget,
+                    )
+                    .unwrap()
+                    .is_some()
+                };
+                for old in [-2114, -2048, -1, 0, 1, 2048, 2114] {
+                    block.u[0][0] = old;
+                    assert!(legacy(&block));
+                    for level in [-1, 1]
+                        .into_iter()
+                        .filter_map(|direction| adjacent_level(old, 8, direction))
+                    {
+                        let mut trial = block;
+                        trial.u[0][0] = level;
+                        assert!(legacy(&trial));
+                    }
+                }
+            }
+        }
+        assert_eq!(adjacent_level(2048, 8, -1), Some(2047));
+        assert_eq!(adjacent_level(-2048, 8, 1), Some(-2047));
+        assert_eq!(adjacent_level(2047, 8, 1), None);
+        assert_eq!(adjacent_level(-2047, 8, -1), None);
     }
 
     #[test]
