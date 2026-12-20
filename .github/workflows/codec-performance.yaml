@@ -1,0 +1,116 @@
+name: Codec performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Baseline commit SHA (40 hex characters, reachable from the selected ref)
+        required: true
+        default: '4846f433e64ab7ffc24efda6f7943c9a1018f00b'
+        type: string
+      candidate:
+        description: Candidate commit SHA (blank uses the selected ref)
+        required: false
+        type: string
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/codec-performance.yaml'
+      - 'validation/performance/**'
+      - 'test/unit/config/codec-performance.test.ts'
+
+permissions:
+  contents: read
+
+env:
+  NODE_OPTIONS: --use-openssl-ca
+  SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+  SSL_CERT_DIR: /etc/ssl/certs
+
+jobs:
+  fixtures:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: PiesP/browser-core/automation/actions/prepare-node-trust@381b4ca733494cf069212cd0d16458389a83c623
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate matched clips from public and synthetic inputs
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+          bash validation/performance/fixtures.sh "$RUNNER_TEMP/clips"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codec-fixtures
+          path: |
+            ${{ runner.temp }}/clips/*.webm
+            ${{ runner.temp }}/clips/CREDITS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  measure:
+    needs: fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2]
+    steps:
+      - uses: PiesP/browser-core/automation/actions/prepare-node-trust@381b4ca733494cf069212cd0d16458389a83c623
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: codec-fixtures
+          path: ${{ runner.temp }}/clips
+      - name: Build the common application and prepare Chromium
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+          vp exec playwright install --with-deps chromium
+          vp run build:ci
+      - name: Measure paired engines, null controls and injected delay
+        env:
+          BASE: ${{ inputs.baseline || '4846f433e64ab7ffc24efda6f7943c9a1018f00b' }}
+          CANDIDATE: ${{ inputs.candidate || github.sha }}
+          REPLICA: ${{ matrix.replica }}
+        run: |
+          node --experimental-strip-types validation/performance/run.ts "$RUNNER_TEMP/clips" \
+            "$BASE" "$CANDIDATE" "$REPLICA" "$RUNNER_TEMP/replica-$REPLICA.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codec-observations-${{ matrix.replica }}
+          path: ${{ runner.temp }}/replica-${{ matrix.replica }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  compare:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: PiesP/browser-core/automation/actions/prepare-node-trust@381b4ca733494cf069212cd0d16458389a83c623
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
+        with:
+          install-dependencies: 'false'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: codec-observations-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/reports
+      - name: Compare independent runners
+        run: node --experimental-strip-types validation/performance/compare.ts "$RUNNER_TEMP/reports" >> "$GITHUB_STEP_SUMMARY"
