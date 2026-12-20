@@ -23,6 +23,58 @@ afterEach(() => {
 });
 
 describe('bounded color-aware motion signatures', () => {
+  it('matches per-pixel tile assignment for empty and uneven RGB and RGBA tiles', () => {
+    for (const [w, h] of [
+      [1, 1],
+      [7, 19],
+      [17, 31],
+      [37, 53],
+    ] as const) {
+      for (const stride of [3, 4] as const) {
+        const pixels = Uint8Array.from(
+          { length: w * h * stride + 7 },
+          (_, i) => (i * 83 + i * i) % 256
+        ).subarray(1);
+        const counts = new Uint32Array(256);
+        const colorSums = new Uint32Array(768);
+        const minima = new Uint8Array(768).fill(255);
+        const maxima = new Uint8Array(768);
+        const horizontalMoments = new Float64Array(768);
+        const verticalMoments = new Float64Array(768);
+        for (let y = 0; y < h; y++) {
+          const row = Math.floor((y * 16) / h);
+          for (let x = 0; x < w; x++) {
+            const col = Math.floor((x * 16) / w);
+            const tile = row * 16 + col;
+            counts[tile]!++;
+            for (let c = 0; c < 3; c++) {
+              const i = tile * 3 + c;
+              const value = pixels[(y * w + x) * stride + c]!;
+              colorSums[i]! += value;
+              minima[i] = Math.min(minima[i]!, value);
+              maxima[i] = Math.max(maxima[i]!, value);
+              horizontalMoments[i]! += value * (x - Math.ceil((col * w) / 16));
+              verticalMoments[i]! += value * (y - Math.ceil((row * h) / 16));
+            }
+          }
+        }
+        const means = Uint8Array.from(colorSums, (sum, i) =>
+          Math.round(sum / (counts[Math.floor(i / 3)] || 1))
+        );
+        expect(computeMotionSignature(pixels, w, h, stride)).toEqual({
+          width: w,
+          height: h,
+          counts,
+          colorSums,
+          minima,
+          maxima,
+          means,
+          horizontalMoments,
+          verticalMoments,
+        });
+      }
+    }
+  });
   const width = 128;
   const height = 128;
   const solid = (red: number, green: number, blue: number): Uint8Array => {

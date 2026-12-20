@@ -580,41 +580,46 @@ export function computeMotionSignature(
   const maxima = new Uint8Array(sums.length);
   minima.fill(255);
 
-  for (let y = 0; y < height; y++) {
-    const tileRow = Math.min(
-      MOTION_TILE_COLUMNS - 1,
-      Math.floor((y * MOTION_TILE_COLUMNS) / height)
-    );
-    for (let x = 0; x < width; x++) {
-      const tileColumn = Math.min(
-        MOTION_TILE_COLUMNS - 1,
-        Math.floor((x * MOTION_TILE_COLUMNS) / width)
-      );
-      const tile = tileRow * MOTION_TILE_COLUMNS + tileColumn;
-      const tileOffset = tile * MOTION_CHANNELS;
-      const localX = x - Math.ceil((tileColumn * width) / MOTION_TILE_COLUMNS);
-      const localY = y - Math.ceil((tileRow * height) / MOTION_TILE_COLUMNS);
-      const pixelOffset = (y * width + x) * pixelStride;
-      counts[tile]!++;
-      for (let channel = 0; channel < MOTION_CHANNELS; channel++) {
-        const value = pixelData[pixelOffset + channel]!;
-        const offset = tileOffset + channel;
-        sums[offset] = sums[offset]! + value;
-        horizontalMoments[offset] = horizontalMoments[offset]! + value * localX;
-        verticalMoments[offset] = verticalMoments[offset]! + value * localY;
-        if (value < minima[offset]!) minima[offset] = value;
-        if (value > maxima[offset]!) maxima[offset] = value;
-      }
-    }
-  }
-
   const means = new Uint8Array(sums.length);
-  for (let tile = 0; tile < MOTION_TILE_COUNT; tile++) {
-    const count = counts[tile]!;
-    if (count === 0) continue;
-    for (let channel = 0; channel < MOTION_CHANNELS; channel++) {
-      const offset = tile * MOTION_CHANNELS + channel;
-      means[offset] = Math.round(sums[offset]! / count);
+  // Invert floor(pixel * 16 / size) once per tile. Equal endpoints leave
+  // empty tiles untouched when a dimension is smaller than the grid.
+  for (let tileRow = 0; tileRow < MOTION_TILE_COLUMNS; tileRow++) {
+    const top = Math.ceil((tileRow * height) / MOTION_TILE_COLUMNS);
+    const bottom = Math.ceil(((tileRow + 1) * height) / MOTION_TILE_COLUMNS);
+    for (let tileColumn = 0; tileColumn < MOTION_TILE_COLUMNS; tileColumn++) {
+      const left = Math.ceil((tileColumn * width) / MOTION_TILE_COLUMNS);
+      const right = Math.ceil(((tileColumn + 1) * width) / MOTION_TILE_COLUMNS);
+      const count = (bottom - top) * (right - left);
+      if (count === 0) continue;
+      const tile = tileRow * MOTION_TILE_COLUMNS + tileColumn;
+      counts[tile] = count;
+      for (let channel = 0; channel < MOTION_CHANNELS; channel++) {
+        let sum = 0;
+        let horizontal = 0;
+        let vertical = 0;
+        let min = 255;
+        let max = 0;
+        for (let y = top; y < bottom; y++) {
+          let rowSum = 0;
+          let offset = (y * width + left) * pixelStride + channel;
+          for (let x = left; x < right; x++, offset += pixelStride) {
+            const value = pixelData[offset]!;
+            rowSum += value;
+            horizontal += value * (x - left);
+            if (value < min) min = value;
+            if (value > max) max = value;
+          }
+          sum += rowSum;
+          vertical += rowSum * (y - top);
+        }
+        const index = tile * MOTION_CHANNELS + channel;
+        sums[index] = sum;
+        horizontalMoments[index] = horizontal;
+        verticalMoments[index] = vertical;
+        minima[index] = min;
+        maxima[index] = max;
+        means[index] = Math.round(sum / count);
+      }
     }
   }
   return {
