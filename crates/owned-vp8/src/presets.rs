@@ -2,23 +2,14 @@
 // Copyright (c) 2026 PiesP
 // Exploratory knobs calibrated on tuning and explicitly exposed regressions.
 // Only a prospectively frozen fresh cohort can establish acceptance.
-use crate::{ac_quant::Deltas, segmentation::CurvatureTotals};
+use crate::{
+    ac_quant::Deltas,
+    qindices,
+    segmentation::{CurvatureTotals, CHROMATIC_RAMP, TEXTURED},
+};
 
-pub(crate) const QINDEX: [usize; 3] = [40, 22, 8];
-const SMOOTH_QINDEX: usize = 6;
-const MEDIUM_LUMA_REDUCTION: usize = 2;
-pub(crate) const MIXED_Y1_AC_QINDEX_INCREASE: usize = 4;
-
-pub(crate) fn smooth_qindex(_quality: u32) -> usize {
-    SMOOTH_QINDEX
-}
-pub(crate) const CHROMATIC_FLAT_QINDEX: [usize; 3] = [18, 19, 15];
-pub(crate) const CHROMATIC_RAMP_QINDEX: [usize; 3] = [32, 27, 15];
-pub(crate) const TEXTURED_QINDEX: [usize; 3] = [32, 28, 14];
-pub(crate) const TEXTURED_MONO_QINDEX: [usize; 3] = [34, 27, 14];
 pub(crate) const UV_DC_DELTA: [i8; 3] = [-4, -9, -4];
 pub(crate) const UV_AC_DELTA: [i8; 3] = [-11, -9, -4];
-pub(crate) const HIGH_CHROMA_LOSS_QINDEX_REDUCTION: usize = 4;
 pub(crate) const HIGH_CHROMA_LOSS_ORIGINAL_UV_DELTAS: (i8, i8) = (-13, 0);
 pub(crate) const HIGH_CHROMA_LOSS_UV_DELTAS: (i8, i8) = (-9, 4);
 const CHROMA_LOSS_THRESHOLD_PER_RGB_CHANNEL: u64 = 4096;
@@ -27,45 +18,8 @@ pub(crate) const FILTER_LEVEL: [u8; 3] = [6, 4, 4];
 pub(crate) const LAMBDA_NUMERATOR: u64 = 1;
 pub(crate) const LAMBDA_DENOMINATOR: u64 = 1;
 pub(crate) const UV_COEFFICIENT_RATE_DIVISOR: u64 = 64;
-pub(crate) fn qindex(quality: u32) -> usize {
-    QINDEX[match quality {
-        60 => 0,
-        75 => 1,
-        _ => 2,
-    }]
-}
-pub(crate) fn textured_qindex(quality: u32, neutral_chroma: bool) -> usize {
-    let table = if neutral_chroma {
-        TEXTURED_MONO_QINDEX
-    } else {
-        TEXTURED_QINDEX
-    };
-    table[match quality {
-        60 => 0,
-        75 => 1,
-        _ => 2,
-    }]
-}
-pub(crate) fn chromatic_flat_qindex(quality: u32) -> usize {
-    CHROMATIC_FLAT_QINDEX[match quality {
-        60 => 0,
-        75 => 1,
-        _ => 2,
-    }]
-}
-pub(crate) fn chromatic_ramp_qindex(quality: u32) -> usize {
-    CHROMATIC_RAMP_QINDEX[match quality {
-        60 => 0,
-        75 => 1,
-        _ => 2,
-    }]
-}
 pub(crate) fn deltas(quality: u32) -> Deltas {
-    let preset = match quality {
-        60 => 0,
-        75 => 1,
-        _ => 2,
-    };
+    let preset = qindices::preset_index(quality);
     Deltas {
         uv_dc: UV_DC_DELTA[preset],
         uv_ac: UV_AC_DELTA[preset],
@@ -91,7 +45,7 @@ pub(crate) fn medium_textured_luma(
 ) -> bool {
     quality == 75
         && total > 0
-        && counts[crate::segmentation::TEXTURED as usize] == total
+        && counts[TEXTURED as usize] == total
         && chroma_loss_limit(width, height).is_some_and(|limit| rgb_error_sum <= limit)
 }
 
@@ -108,7 +62,7 @@ pub(crate) fn medium_high_import_deltas(
 ) -> Deltas {
     if quality == 75
         && total > 0
-        && counts[crate::segmentation::TEXTURED as usize] == total
+        && counts[TEXTURED as usize] == total
         && chroma_loss_limit(visible.0, visible.1).is_some_and(|limit| rgb_error_sum > limit)
     {
         selected.uv_ac = HIGH_IMPORT_UV_AC_QINDEX - base_qindex as i8;
@@ -126,11 +80,11 @@ pub(crate) fn chroma_edge_uv_ac_deltas(
     let total = counts.iter().sum();
     if width >= 16
         && height >= 16
-        && counts[crate::segmentation::TEXTURED as usize] == total
+        && counts[TEXTURED as usize] == total
         && curvature.only_chroma_exceeds_cutoff(total)
     {
         // Retain a coarser step already selected by the high-import profile.
-        let ceiling = textured_qindex(75, false) as i8;
+        let ceiling = qindices::textured(75, false) as i8;
         let target = (ceiling - base_qindex as i8).min(0);
         selected.uv_ac = selected.uv_ac.max(target);
     }
@@ -146,10 +100,10 @@ pub(crate) fn rough_chroma_deltas(
     (width, height): (u32, u32),
 ) -> Deltas {
     let total = counts.iter().sum();
-    let textured = counts[crate::segmentation::TEXTURED as usize];
+    let textured = counts[TEXTURED as usize];
     let mixed_rough_chroma = quality == 60
         && textured > 0
-        && counts[crate::segmentation::CHROMATIC_RAMP as usize] > 0
+        && counts[CHROMATIC_RAMP as usize] > 0
         && !curvature.within_cutoff(total)
         && !curvature.only_chroma_exceeds_cutoff(total)
         && !curvature.luma_dominates();
@@ -192,8 +146,8 @@ pub(crate) fn q85_smooth_textured_deltas(
 }
 
 pub(crate) fn medium_textured_deltas(mut original: Deltas) -> Deltas {
-    original.uv_dc += MEDIUM_LUMA_REDUCTION as i8;
-    original.uv_ac += MEDIUM_LUMA_REDUCTION as i8;
+    original.uv_dc += qindices::MEDIUM_LUMA_REDUCTION as i8;
+    original.uv_ac += qindices::MEDIUM_LUMA_REDUCTION as i8;
     original
 }
 
@@ -208,7 +162,7 @@ pub(crate) fn ordinary_q60_all_texture(
         && !neutral_chroma
         && !high_chroma_loss
         && total > 0
-        && counts[crate::segmentation::TEXTURED as usize] == total
+        && counts[TEXTURED as usize] == total
 }
 
 pub(crate) fn high_curvature_q60_textured_deltas(
@@ -236,7 +190,7 @@ pub(crate) fn high_curvature_q60_textured_deltas(
         // Use the existing ordinary and high-import UV AC endpoints. Scaling
         // by measured import loss keeps small chroma errors
         // on the finer grid and does not change the strict high-loss branch.
-        let ordinary_uv_ac = textured_qindex(60, false) as i8 + UV_AC_DELTA[0];
+        let ordinary_uv_ac = qindices::textured(60, false) as i8 + UV_AC_DELTA[0];
         let span = (HIGH_IMPORT_UV_AC_QINDEX - ordinary_uv_ac) as u128;
         // The quantization step is an amplitude. Compare squared offsets
         // against squared error to floor the RMS interpolation exactly.
@@ -277,7 +231,7 @@ pub(crate) fn mixed_y1_ac_deltas(mut selected: Deltas, enabled: bool) -> Deltas 
 pub(crate) fn medium_y1_ac_deltas(mut selected: Deltas) -> Deltas {
     // Applies only to mixed q75. Its ordinary UV deltas are both -9, so
     // compensating by four stays inside the signed VP8 header range.
-    let increase = MIXED_Y1_AC_QINDEX_INCREASE as i8;
+    let increase = qindices::MIXED_Y1_AC_QINDEX_INCREASE as i8;
     selected.y1_dc -= increase;
     selected.y2_dc -= increase;
     selected.y2_ac -= increase;
@@ -303,10 +257,6 @@ pub(crate) fn photo_allocation_deltas(
     selected
 }
 
-pub(crate) const fn medium_luma_reduction() -> usize {
-    MEDIUM_LUMA_REDUCTION
-}
-
 pub(crate) fn original_high_chroma_loss_deltas() -> Deltas {
     Deltas {
         uv_dc: HIGH_CHROMA_LOSS_ORIGINAL_UV_DELTAS.0,
@@ -327,11 +277,7 @@ pub(crate) fn chroma_loss_limit(width: u32, height: u32) -> Option<u64> {
         .and_then(|pixels| pixels.checked_mul(3 * CHROMA_LOSS_THRESHOLD_PER_RGB_CHANNEL))
 }
 pub(crate) fn filter_level(quality: u32) -> u8 {
-    FILTER_LEVEL[match quality {
-        60 => 0,
-        75 => 1,
-        _ => 2,
-    }]
+    FILTER_LEVEL[qindices::preset_index(quality)]
 }
 pub(crate) fn lambda_for_q(qindex: usize) -> u64 {
     let q = qindex as u64 + 8;
@@ -401,15 +347,15 @@ mod tests {
             ),
             (0, 0, 0, -4, -11)
         );
-        let qindices = [
-            smooth_qindex(60),
-            chromatic_flat_qindex(60),
-            chromatic_ramp_qindex(60),
-            textured_qindex(60, false),
+        let original_indices = [
+            qindices::SMOOTH,
+            qindices::chromatic_flat(60),
+            qindices::chromatic_ramp(60),
+            qindices::textured(60, false),
         ];
-        assert_eq!(qindices, [6, 18, 32, 32]);
-        for original_q in qindices {
-            let allocated_q = original_q + MIXED_Y1_AC_QINDEX_INCREASE;
+        assert_eq!(original_indices, [6, 18, 32, 32]);
+        for original_q in original_indices {
+            let allocated_q = original_q + qindices::MIXED_Y1_AC_QINDEX_INCREASE;
             let before_y1 = steps(original_q as u8, original, Plane::Y1);
             let after_y1 = steps(allocated_q as u8, selected, Plane::Y1);
             assert_eq!(after_y1.dc, before_y1.dc);
@@ -470,7 +416,7 @@ mod tests {
         use crate::ac_quant::{steps, Plane, AC_QUANT};
 
         let before = deltas(60);
-        let qindex = textured_qindex(60, false) as u8;
+        let qindex = qindices::textured(60, false) as u8;
         let luma_dominant = CurvatureTotals {
             sums: [3 * 448, 3 * 96, 3 * 96 - 1],
             ..Default::default()
@@ -562,7 +508,7 @@ mod tests {
         use crate::ac_quant::{steps, Plane, AC_QUANT};
 
         let before = deltas(60);
-        let qindex = textured_qindex(60, false) as u8;
+        let qindex = qindices::textured(60, false) as u8;
         let curvature = CurvatureTotals {
             sums: [3 * 448, 3 * 96 + 1, 3 * 96],
             ..Default::default()
@@ -609,29 +555,26 @@ mod tests {
         let original_deltas = deltas(75);
         let selected_deltas = medium_textured_deltas(original_deltas);
         for original in [
-            qindex(75),
-            smooth_qindex(75),
-            chromatic_flat_qindex(75),
-            chromatic_ramp_qindex(75),
-            textured_qindex(75, false),
-            textured_qindex(75, true),
+            qindices::base(75),
+            qindices::SMOOTH,
+            qindices::chromatic_flat(75),
+            qindices::chromatic_ramp(75),
+            qindices::textured(75, false),
+            qindices::textured(75, true),
         ] {
-            let calibrated = original - medium_luma_reduction();
+            let calibrated = original - qindices::MEDIUM_LUMA_REDUCTION;
             assert_eq!(
                 steps(calibrated as u8, selected_deltas, Plane::UV),
                 steps(original as u8, original_deltas, Plane::UV)
             );
             assert_eq!(lambda_for_quality(original, 75), lambda_for_q(original));
         }
-        assert_eq!((qindex(75), smooth_qindex(75)), (22, 6));
+        assert_eq!((qindices::base(75), qindices::SMOOTH), (22, 6));
         assert_eq!((original_deltas.uv_dc, original_deltas.uv_ac), (-9, -9));
         assert_eq!((selected_deltas.uv_dc, selected_deltas.uv_ac), (-7, -7));
-        for quality in [60, 85] {
-            assert_eq!(smooth_qindex(quality), 6);
-        }
-        assert_eq!((qindex(60), qindex(85)), (40, 8));
+        assert_eq!((qindices::base(60), qindices::base(85)), (40, 8));
         assert_eq!(
-            (textured_qindex(60, false), textured_qindex(85, false)),
+            (qindices::textured(60, false), qindices::textured(85, false)),
             (32, 14)
         );
     }
@@ -674,7 +617,7 @@ mod tests {
         }
         let before = deltas(75);
         for neutral in [false, true] {
-            let base = textured_qindex(75, neutral);
+            let base = qindices::textured(75, neutral);
             let selected =
                 medium_high_import_deltas(before, 75, textured, 1, threshold + 1, visible, base);
             assert_eq!(base as i8 + selected.uv_ac, 32);
