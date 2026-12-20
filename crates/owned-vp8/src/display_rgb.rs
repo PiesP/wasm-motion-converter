@@ -154,6 +154,8 @@ pub(super) struct Change<'a> {
 }
 
 impl Frame<'_> {
+    // Avoid duplicating the luma source selection in the unrolled 2x2 loop.
+    #[inline(never)]
     fn y(&self, x: usize, y: usize) -> u8 {
         let bx = x / 16;
         let by = y / 16;
@@ -411,14 +413,16 @@ impl Frame<'_> {
 
 // Original scalar expression of FFmpeg 7.1.5 vf_ssim.c's 8-bit 8x8
 // moment contract. Each window is rounded to float before double aggregation.
+// At most 64 byte pairs contribute. Each sum of squares is <= 64 * 255²,
+// so even 2 * (64 * 255)² + 235963 fits i32. Chroma filtering stays i64.
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Moment {
-    source: i64,
-    source_sq: i64,
-    encoded: i64,
-    encoded_sq: i64,
-    cross: i64,
+    source: i32,
+    source_sq: i32,
+    encoded: i32,
+    encoded_sq: i32,
+    cross: i32,
 }
 
 impl Moment {
@@ -432,8 +436,8 @@ impl Moment {
         }
     }
     fn add(&mut self, source: u8, encoded: u8) {
-        let a = i64::from(source);
-        let b = i64::from(encoded);
+        let a = i32::from(source);
+        let b = i32::from(encoded);
         self.source += a;
         self.source_sq += a * a;
         self.encoded += b;
@@ -442,9 +446,9 @@ impl Moment {
     }
 
     fn replace(&mut self, source: u8, before: u8, after: u8) {
-        let a = i64::from(source);
-        let before = i64::from(before);
-        let after = i64::from(after);
+        let a = i32::from(source);
+        let before = i32::from(before);
+        let after = i32::from(after);
         self.encoded += after - before;
         self.encoded_sq += after * after - before * before;
         self.cross += a * (after - before);
@@ -594,7 +598,8 @@ impl<'a> CompleteFrame<'a> {
 }
 
 pub(super) const MAX_QUALITY_CACHE_BYTES: usize = 1024 * 1024;
-const QUALITY_CHUNK_MOMENTS: usize = 64 * 1024 / std::mem::size_of::<[Moment; 3]>();
+// Keep the ABI2 step limit even though more moments now fit into 64 KiB.
+const QUALITY_CHUNK_MOMENTS: usize = 546;
 
 pub(super) struct CompleteScore {
     moments: Vec<Vec<[Moment; 3]>>,
@@ -749,6 +754,7 @@ impl CompleteScore {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Pixel {
     luma: u8,
     u_sum: i64,
@@ -765,6 +771,7 @@ struct Pixel {
 // The single-edit cache is built after syntax/frontier checks; the bounded
 // joint search also uses it for private full-tile trials.
 pub(super) struct LocalCache {
+    direct: bool,
     x0: usize,
     y0: usize,
     wx0: usize,
@@ -784,17 +791,21 @@ const _: () = assert!(
 
 impl LocalCache {
     pub(super) fn new(frame: &Frame<'_>) -> Self {
-        Self::build(frame, |h, v| frame.paired_chroma_sum(h, v))
+        Self::build(frame, true, |h, v| frame.paired_chroma_sum(h, v))
     }
 
     #[cfg(test)]
     fn new_scalar(frame: &Frame<'_>) -> Self {
-        Self::build(frame, |h, v| {
+        Self::build(frame, false, |h, v| {
             (frame.chroma_sum(0, h, v), frame.chroma_sum(1, h, v))
         })
     }
 
-    fn build(frame: &Frame<'_>, mut chroma_sum: impl FnMut(Axis, Axis) -> (i64, i64)) -> Self {
+    fn build(
+        frame: &Frame<'_>,
+        share_direct: bool,
+        mut chroma_sum: impl FnMut(Axis, Axis) -> (i64, i64),
+    ) -> Self {
         let bounds = frame.chroma_footprint(frame.mx * 16, frame.my * 16, 16);
         let windows = intersecting_windows(frame, bounds)
             .or_else(|| {
@@ -815,6 +826,7 @@ impl LocalCache {
         assert!(windows.x1 - windows.x0 <= 7 && windows.y1 - windows.y0 <= 7);
         let direct = frame.height.is_multiple_of(2);
         let mut cache = Self {
+            direct: share_direct && direct && frame.width.min(frame.height) >= 8,
             x0,
             y0,
             wx0: windows.x0,
@@ -832,21 +844,46 @@ impl LocalCache {
             cache.vertical[y - y0] =
                 Axis::chroma(metric_sample(y, frame.height), frame.height, false, direct);
         }
-        for y in y0..bottom {
-            for x in x0..right {
-                let px = metric_sample(x, frame.width);
-                let py = metric_sample(y, frame.height);
-                let h = cache.horizontal[x - x0];
-                let v = cache.vertical[y - y0];
-                let luma = frame.y(px, py);
-                let (u_sum, v_sum) = chroma_sum(h, v);
-                cache.pixels[(y - y0) * 32 + x - x0] = Pixel {
-                    luma,
-                    u_sum,
-                    v_sum,
-                    original: frame.original.at(px, py),
-                    baseline: render(luma, u_sum, v_sum),
-                };
+        if cache.direct {
+            // The metric coordinates are unscaled and the window bounds are
+            // multiples of four, so each aligned 2x2 group shares one UV pair.
+            for y in (y0..bottom).step_by(2) {
+                for x in (x0..right).step_by(2) {
+                    let (u, v) = frame.baseline_uv_pair(x / 2, y / 2);
+                    let u_sum = i64::from(u) << 24;
+                    let v_sum = i64::from(v) << 24;
+                    let chroma = chroma_terms(i32::from(u), i32::from(v));
+                    for i in 0..4 {
+                        let py = y + i / 2;
+                        let px = x + i % 2;
+                        let luma = frame.y(px, py);
+                        cache.pixels[(py - y0) * 32 + px - x0] = Pixel {
+                            luma,
+                            u_sum,
+                            v_sum,
+                            original: frame.original.at(px, py),
+                            baseline: render_from_terms(luma, chroma),
+                        };
+                    }
+                }
+            }
+        } else {
+            for y in y0..bottom {
+                for x in x0..right {
+                    let px = metric_sample(x, frame.width);
+                    let py = metric_sample(y, frame.height);
+                    let h = cache.horizontal[x - x0];
+                    let v = cache.vertical[y - y0];
+                    let luma = frame.y(px, py);
+                    let (u_sum, v_sum) = chroma_sum(h, v);
+                    cache.pixels[(y - y0) * 32 + x - x0] = Pixel {
+                        luma,
+                        u_sum,
+                        v_sum,
+                        original: frame.original.at(px, py),
+                        baseline: render(luma, u_sum, v_sum),
+                    };
+                }
             }
         }
         // Four neighboring windows share a 4x4 block. Its moments contain only
@@ -900,15 +937,31 @@ impl LocalCache {
         let right = right.min((windows.x1 - 1) * 4 + 8);
         let top = top.max(windows.y0 * 4);
         let bottom = bottom.min((windows.y1 - 1) * 4 + 8);
+        // For unscaled direct chroma the 8x8 footprint starts at a multiple
+        // of eight. Window clipping can only remove pixels from this patch.
+        let direct = self.direct && bounds == frame.affected(change.bx, change.by);
+        let tile = if change.plane == 0 {
+            frame.tile_u
+        } else {
+            frame.tile_v
+        };
         let mut trial = self.baseline;
+        // Changing U leaves red untouched. Changing V leaves blue untouched.
+        let channels = if change.plane == 0 { [1, 2] } else { [0, 1] };
         for y in top..bottom {
             for x in left..right {
                 let pixel = self.pixels[(y - self.y0) * 32 + x - self.x0];
-                let delta = frame.change_sum(
-                    self.horizontal[x - self.x0],
-                    self.vertical[y - self.y0],
-                    change,
-                );
+                let delta = if direct {
+                    let old = tile[((y / 2) % 8) * 8 + (x / 2) % 8];
+                    let new = change.patch[((y / 2) % 4) * 4 + (x / 2) % 4];
+                    (i64::from(new) - i64::from(old)) << 24
+                } else {
+                    frame.change_sum(
+                        self.horizontal[x - self.x0],
+                        self.vertical[y - self.y0],
+                        change,
+                    )
+                };
                 if delta == 0 {
                     continue;
                 }
@@ -928,7 +981,7 @@ impl LocalCache {
                 for wy in wy0..wy1 {
                     for wx in wx0..wx1 {
                         let index = (wy - self.wy0) * 7 + wx - self.wx0;
-                        for channel in 0..3 {
+                        for channel in channels {
                             trial[index][channel].replace(
                                 pixel.original[channel],
                                 pixel.baseline[channel],
@@ -943,8 +996,8 @@ impl LocalCache {
         for wy in windows.y0..windows.y1 {
             for wx in windows.x0..windows.x1 {
                 let index = (wy - self.wy0) * 7 + wx - self.wx0;
-                for (updated, original) in trial[index].iter().zip(self.baseline[index].iter()) {
-                    gain += updated.ssim() - original.ssim();
+                for channel in channels {
+                    gain += trial[index][channel].ssim() - self.baseline[index][channel].ssim();
                 }
             }
         }
@@ -1265,6 +1318,26 @@ mod tests {
                 |x, y| b[(y * width + x) * 3..][..3].try_into().unwrap(),
             );
             assert!((value - expected).abs() < 1e-6, "{width}x{height}: {value}");
+        }
+    }
+
+    #[test]
+    fn compact_moments_match_wide_arithmetic_at_the_window_limits() {
+        let mut moment = Moment::default();
+        for _ in 0..64 {
+            moment.add(255, 255);
+        }
+        for changed in 0..=64i64 {
+            let source = 64 * 255i64;
+            let encoded = (64 - changed) * 255;
+            let variance = 64 * encoded * 255 - encoded * encoded;
+            let numerator = (2 * source * encoded + 416) as f64 * 235_963.0;
+            let denominator =
+                (source * source + encoded * encoded + 416) as f64 * (variance + 235_963) as f64;
+            assert_eq!(moment.ssim(), (numerator / denominator) as f32 as f64);
+            if changed < 64 {
+                moment.replace(255, 255, 0);
+            }
         }
     }
 
@@ -1596,6 +1669,9 @@ mod tests {
             (5, 1),
             (1, 11),
             (2, 9),
+            (2, 8),
+            (8, 2),
+            (8, 8),
             (7, 9),
             (9, 8),
             (10, 10),
@@ -1605,6 +1681,7 @@ mod tests {
             (15, 19),
             (17, 17),
             (31, 31),
+            (30, 18),
             (32, 32),
             (33, 35),
         ] {
@@ -1737,6 +1814,7 @@ mod tests {
                         }
                         let cache = LocalCache::new(&frame);
                         let scalar_cache = LocalCache::new_scalar(&frame);
+                        assert_eq!(cache.baseline, scalar_cache.baseline);
                         // The cache stores only windows that can see this tile. Check the
                         // full original halo independently: a window excluded by the new
                         // direct footprint cannot sample even one chroma pixel in this tile.
@@ -1788,8 +1866,7 @@ mod tests {
                         for (paired, scalar) in cache.pixels.iter().zip(scalar_cache.pixels.iter())
                         {
                             assert_eq!(
-                                (paired.u_sum, paired.v_sum, paired.baseline),
-                                (scalar.u_sum, scalar.v_sum, scalar.baseline),
+                                paired, scalar,
                                 "cache {width}x{height} layout={layout} MB={mx},{my}"
                             );
                         }
@@ -1811,7 +1888,7 @@ mod tests {
                                 .to_bits(),
                             "joint score {width}x{height} layout={layout} MB={mx},{my}"
                         );
-                        let patch = [42u8; 16];
+                        let patch = std::array::from_fn(|i| 17 + 13 * i as u8);
                         for plane in 0..2 {
                             for by in 0..2 {
                                 for bx in 0..2 {
@@ -1856,7 +1933,7 @@ mod tests {
 
     #[test]
     fn cached_delta_at_macroblock_edges_matches_full_render() {
-        for (width, height) in [(17, 17), (31, 31), (32, 32)] {
+        for (width, height) in [(17, 17), (31, 30), (31, 31), (32, 32)] {
             let source_y = [126u8; 32 * 32];
             let source_uv = [123u8; 16 * 16];
             let reconstructed_y = [131u8; 32 * 32];
@@ -1895,7 +1972,7 @@ mod tests {
                     (last.x1 - last.x0) * (last.y1 - last.y0),
                 );
             }
-            let patch = [134u8; 16];
+            let patch = std::array::from_fn(|index| 87 + (index * 7) as u8);
             for plane in 0..2 {
                 for by in 0..2 {
                     for bx in 0..2 {
