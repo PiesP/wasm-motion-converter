@@ -27,7 +27,7 @@ trustPolicyIgnoreAfter: 525600
 
 patchedDependencies:
   mediabunny@1.66.5: patches/mediabunny@1.66.5.patch
-  playwright-core@1.66.0: patches/playwright-core@1.66.0.patch
+  playwright-core@1.66.1: patches/playwright-core@1.66.1.patch
   wasm-webp@0.1.0: patches/wasm-webp@0.1.0.patch
 catalog:
   vite: npm:@voidzero-dev/vite-plus-core@8.4.4001
