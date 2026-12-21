@@ -10,7 +10,7 @@
     "--locked",
     "--offline"
   ],
-  "rustflags": "-C link-arg=--export-memory -C target-feature=-simd128,-relaxed-simd",
+  "rustflags": "-C link-arg=--export-memory -C target-feature=+simd128,-relaxed-simd",
   "sourceSha256": {
     "LICENSE": "d4e05c4836d683da7ebd7fc4bf542d811f3896b3244d6a01ca10de1c207567b7",
     "scripts/build/gifenc-LICENSE.txt": "47bc590c39d8ccccfc544875a9faebf44bafa828ef20315b396b5d0629f0cfd6",
@@ -18,18 +18,18 @@
     "crates/gif-scalar-quantizer/Cargo.toml": "df2836de9d79c65386d28cc5b854cb54bd4e2b96785bf1919c8424015671218d",
     "crates/gif-scalar-quantizer/Cargo.lock": "c51878d6042db126c8210ce237011bba55b7224d8db874eeab2b588caacafccc",
     "crates/gif-scalar-quantizer/LICENSE.pnn": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
-    "crates/gif-scalar-quantizer/NOTICE.md": "bed2957c4a6ca7d3d9f969fc634cbaf40423b4082ff3a60b18213ce961caf10e",
+    "crates/gif-scalar-quantizer/NOTICE.md": "4b75387f93942c3db793176f837bb76c4f2ddf44d430d88e12eabfd7e6314831",
     "crates/gif-scalar-quantizer/rust-toolchain.toml": "280e26d220c2f11e1ab937fe810f4e7d2a53754f29c662457a6ca6b9f622a95e",
     "crates/gif-scalar-quantizer/src/lib.rs": "f53b3329f39b99b532b52e997bf58a1f0bfa6c3b4e976901cb4719d9b2ff5dec",
     "crates/gif-scalar-quantizer/src/lzw.rs": "37035f24d9d7ceee4fd42dcd1692b75f5afa86a26fff42fcdfbc91c551a878b9",
-    "crates/gif-scalar-quantizer/src/mapper.rs": "d22ab24fe0fd9571b3853f40885abb2129a703891519d38ef76670fbadb77a00",
-    "crates/gif-scalar-quantizer/src/palette.rs": "1db911dd50a4d9084a54aa805c8305bb576fcb61f838ab1b63c5aaaa9b4aa6a3",
-    "scripts/build/build-gif-scalar-wasm.ts": "f3339b35a9edd209a3c0af76db1c7debb3235a4bd9d375eb669dd8b2b509b4e8"
+    "crates/gif-scalar-quantizer/src/mapper.rs": "94e334fa9ab60c67752a24ba0757cef401352342c205383acc436370cbeca41e",
+    "crates/gif-scalar-quantizer/src/palette.rs": "e77d0d4990fc7403c4393dc736b8414a87a7db24e945334290fe73bab5944691",
+    "scripts/build/build-gif-scalar-wasm.ts": "83920c77b98f7e163655621013ab5a01e5713f2ef6f0d492262ce1c8ee414f0c"
   },
-  "matchingSourceSha256": "51cf7d154664b85f8e1fd08db804c88b4eb2a6bfce6779a55bdf2b67468be94a",
+  "matchingSourceSha256": "835106e8eaedc90b933f6fa5d4cde09311884239f53340999fa4a4132476d3d1",
   "artifact": {
-    "sha256": "f47f9e826286f2f2b4842ebd75c0202a2a1dc79cf5815850d1138b5de9dc03d0",
-    "rawBytes": 35055,
-    "gzipBytes": 14936
+    "sha256": "3d24790c0b78f8fd1ce4dd96306902fcc14b11692807ec09f863c2c074769301",
+    "rawBytes": 42479,
+    "gzipBytes": 17961
   }
 }

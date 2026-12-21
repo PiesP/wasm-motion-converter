@@ -25,7 +25,8 @@ native modal dialogs, CSS anchor positioning, and pointer capture; earlier
 browser releases are outside the support range.
 
 dropconvert requires WebCodecs (`VideoDecoder` and `VideoFrame`) and
-WebAssembly. Input codec support varies by browser and operating system; the app
+WebAssembly. GIF encoding and the software VP8 encoder require standard 128-bit
+WebAssembly SIMD. Input codec support varies by browser and operating system; the app
 checks the selected file and reports unsupported configurations.
 
 Cross-Origin-Opener-Policy (COOP) and Cross-Origin-Embedder-Policy (COEP)

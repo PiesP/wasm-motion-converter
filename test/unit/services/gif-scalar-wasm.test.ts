@@ -133,7 +133,7 @@ function runCompiled(input: Uint8Array, colors: number, wasm = instantiate()): n
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe('compiled scalar WASM and gifenc 1.0.3', () => {
+describe('compiled GIF WASM and gifenc 1.0.3', () => {
   it('compacts first-occurrence RGB, protects pending indexes, and rejects stale handles', () => {
     const wasm = instantiate();
     const first = rgba([
@@ -300,6 +300,45 @@ describe('compiled scalar WASM and gifenc 1.0.3', () => {
     expect(wasm.prepare_rgba(4, 1, 1, 256)).toBe(-1);
     expect(wasm.prepare_rgba(4, 0xffff_ffff, 2, 8)).toBe(-1);
   });
+  it('ranks tied RGB distances across all SIMD group tails and all palette lengths', () => {
+    const wasm = instantiate();
+    const input = rgba([
+      [100, 100, 100, 255],
+      [103, 103, 103, 255],
+      [255, 255, 255, 255],
+      [0, 0, 0, 255],
+    ]);
+    for (let count = 1; count <= 256; count++) {
+      const palette = Array.from({ length: count }, () => [212, 213, 214]);
+      palette[0] = [101, 100, 100];
+      palette[count - 1] = [100, 100, 99];
+      const mapped = runMapped(input, palette, wasm);
+      expect(mapped[0]).toBe(count - 1);
+      expect(mapped[1]).toBe(count - 1);
+      expect(mapped).toEqual(referenceApplyPalette(input, palette, 'rgb565'));
+    }
+  });
+
+  it('preserves exact RGB555 centroids and the full histogram fallback across the sparse limit', () => {
+    const wasm = instantiate();
+    for (const pixels of [32768, 32769, 32767, 32768]) {
+      const input = new Uint8Array(pixels * 4);
+      for (let at = 0; at < input.length; at += 4) {
+        input.set((at & 4) === 0 ? [12, 11, 9, 255] : [8, 15, 8, 255], at);
+      }
+      input.set([0, 0, 0, 255], input.length - 4);
+      expect(runCompiled(input, 2, wasm)).toEqual([
+        [0, 0, 0],
+        [10, 13, 9],
+      ]);
+      input.set([255, 255, 255, 255], input.length - 8);
+      expect(runCompiled(input, 2, wasm)).toEqual([
+        [12, 11, 9],
+        [8, 15, 8],
+      ]);
+    }
+  });
+
   it('preserves five-bit mapping cells, first-pixel caching, and last-index distance ties', () => {
     const palette = [
       [0, 0, 0],

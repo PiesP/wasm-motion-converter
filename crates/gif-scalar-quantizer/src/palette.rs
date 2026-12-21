@@ -6,6 +6,7 @@ const BLUE_DIM: usize = 33;
 const STRIDES: [usize; 3] = [GREEN_DIM * BLUE_DIM, BLUE_DIM, 1];
 const PREFIX_LEN: usize = RED_DIM * GREEN_DIM * BLUE_DIM;
 const MAX_COLORS: usize = 256;
+const MAPPER_CELLS: usize = 32 * 32 * 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMethod {
@@ -86,7 +87,8 @@ pub fn build_palette(
     if prepared_rgba.is_empty() || !prepared_rgba.len().is_multiple_of(4) {
         return Err(PaletteError::InvalidInput);
     }
-    if prepared_rgba.len() / 4 > u32::MAX as usize {
+    let pixel_count = prepared_rgba.len() / 4;
+    if pixel_count > u32::MAX as usize {
         return Err(PaletteError::PixelCountOverflow);
     }
     if output.len() < limit * 3 {
@@ -94,11 +96,17 @@ pub fn build_palette(
     }
 
     let PaletteScratch { prefix, leaves } = scratch;
-    let wide = prepared_rgba.len() / 4 > (u32::MAX / 255) as usize;
-    prefix.populate(prepared_rgba, wide);
-    if method == PaletteMethod::Variance {
-        if let Some(count) = prefix.mapper_centroids(limit, output) {
+    if method == PaletteMethod::Variance && pixel_count <= MAPPER_CELLS {
+        if let Some(count) = prefix.populate_small_variance(prepared_rgba, limit, output) {
             return Ok(count);
+        }
+    } else {
+        let wide = pixel_count > (u32::MAX / 255) as usize;
+        prefix.populate(prepared_rgba, wide);
+        if method == PaletteMethod::Variance {
+            if let Some(count) = prefix.mapper_centroids(limit, output) {
+                return Ok(count);
+            }
         }
     }
 
@@ -230,6 +238,15 @@ struct Prefix {
     sums: [[u64; 2]; PREFIX_LEN],
 }
 
+fn bin_index(red: usize, green: usize, blue: usize) -> usize {
+    (red + 1) * STRIDES[0] + (green + 1) * STRIDES[1] + blue + 1
+}
+
+fn add_packed_pixel(cell: &mut [u64; 2], red: u8, green: u8, blue: u8) {
+    cell[0] += 1 + (u64::from(red) << 32);
+    cell[1] += u64::from(green) + (u64::from(blue) << 32);
+}
+
 impl Prefix {
     fn get(&self, index: usize) -> Moments {
         let mut moments = Moments::unpack(self.sums[index]);
@@ -257,10 +274,11 @@ impl Prefix {
         }
         self.sums.fill([0; 2]);
         for &[r, g, b, _] in prepared_rgba.as_chunks::<4>().0 {
-            let index = (usize::from(r >> 3) + 1) * STRIDES[0]
-                + (usize::from(g >> 2) + 1) * STRIDES[1]
-                + usize::from(b >> 3)
-                + 1;
+            let index = bin_index(
+                usize::from(r >> 3),
+                usize::from(g >> 2),
+                usize::from(b >> 3),
+            );
             if wide {
                 let pixel = Moments {
                     count: 1,
@@ -268,11 +286,70 @@ impl Prefix {
                 };
                 self.put(index, self.get(index).plus(pixel));
             } else {
-                let cell = &mut self.sums[index];
-                cell[0] += 1 + (u64::from(r) << 32);
-                cell[1] += u64::from(g) + (u64::from(b) << 32);
+                add_packed_pixel(&mut self.sums[index], r, g, b);
             }
         }
+    }
+
+    // Populate RGB565 bins even when tracking RGB555 occupancy, so an
+    // overflowing palette can continue from the next pixel.
+    fn populate_small_variance(
+        &mut self,
+        prepared_rgba: &[u8],
+        limit: usize,
+        output: &mut [u8],
+    ) -> Option<usize> {
+        self.wide = false;
+        self.sums.fill([0; 2]);
+        let mut seen = [0u64; MAPPER_CELLS / 64];
+        let mut occupied = 0;
+        let mut pixels = prepared_rgba.as_chunks::<4>().0.iter();
+        for &[r, g, b, _] in pixels.by_ref() {
+            let red = usize::from(r >> 3);
+            let green = usize::from(g >> 2);
+            let blue = usize::from(b >> 3);
+            let cell = &mut self.sums[bin_index(red, green, blue)];
+            let first_visit = cell[0] == 0;
+            add_packed_pixel(cell, r, g, b);
+            if !first_visit {
+                continue;
+            }
+
+            let id = (red << 10) | ((green >> 1) << 5) | blue;
+            let word = &mut seen[id / 64];
+            let bit = 1u64 << (id % 64);
+            if *word & bit == 0 {
+                if occupied == limit {
+                    for &[r, g, b, _] in pixels {
+                        let index = bin_index(
+                            usize::from(r >> 3),
+                            usize::from(g >> 2),
+                            usize::from(b >> 3),
+                        );
+                        add_packed_pixel(&mut self.sums[index], r, g, b);
+                    }
+                    return None;
+                }
+                *word |= bit;
+                occupied += 1;
+            }
+        }
+
+        let mut next = 0;
+        let entries = output.as_chunks_mut::<3>().0;
+        for (block, mut word) in seen.into_iter().enumerate() {
+            while word != 0 {
+                let id = block * 64 + word.trailing_zeros() as usize;
+                let lower = bin_index(id >> 10, ((id >> 5) & 31) * 2, id & 31);
+                entries[next] = self
+                    .get(lower)
+                    .plus(self.get(lower + STRIDES[1]))
+                    .rounded_mean();
+                next += 1;
+                word &= word - 1;
+            }
+        }
+        Some(occupied)
     }
 
     fn mapper_centroids(&self, limit: usize, output: &mut [u8]) -> Option<usize> {

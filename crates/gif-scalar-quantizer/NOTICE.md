@@ -14,6 +14,11 @@ their full text and hashes, the compiler flags and the exact WASM digest.
 Restore the files under their listed paths and run the recorded offline Cargo
 command from the crate with the pinned Rust toolchain and flags.
 
+The build now enables standard WebAssembly SIMD for four-color distance
+comparisons. The original crate and asset names are stable identifiers. The
+mapper still chooses the greatest palette index on a distance tie and the
+first encountered pixel for each RGB555 cell. Relaxed SIMD is disabled.
+
 The historical [shipping source and notices](https://github.com/PiesP/wasm-motion-converter/tree/02f1cc2188b83a7047f57f9b1ca8880ca74d5ec1)
 belong to the earlier PNN binary. Its SHA-256 is
 `a0753c05b7b7163a15b5608fde8189e41466da7fddd9d1eb7250ef0f3dfcf23d`.

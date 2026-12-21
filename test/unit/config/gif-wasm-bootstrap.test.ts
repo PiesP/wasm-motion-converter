@@ -193,9 +193,9 @@ describe('GIF WASM source bootstrap', () => {
       TASK_CREDENTIAL: 'private',
       RUSTUP_HOME: '/rustup',
       RUSTUP_TOOLCHAIN: 'nightly',
-      RUSTFLAGS: '-C target-feature=+simd128',
+      RUSTFLAGS: '-C target-feature=-simd128',
       RUSTC_WRAPPER: '/wrapper',
-      CARGO_ENCODED_RUSTFLAGS: '-C\u001ftarget-feature=+simd128',
+      CARGO_ENCODED_RUSTFLAGS: '-C\u001ftarget-feature=-simd128',
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0',
       CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: '-C panic=unwind',
       CARGO_HOME: '/ambient-cargo',
@@ -206,7 +206,7 @@ describe('GIF WASM source bootstrap', () => {
     expect(env.RUSTUP_HOME).toBe('/rustup');
     expect(env.RUSTUP_TOOLCHAIN).toBe(expectedRustVersion);
     expect(env.RUSTFLAGS).toBe(
-      '-C link-arg=--export-memory -C target-feature=-simd128,-relaxed-simd'
+      '-C link-arg=--export-memory -C target-feature=+simd128,-relaxed-simd'
     );
     expect(env.CARGO_HOME).toBe('/isolated/cargo-home');
     expect(env.CARGO_TARGET_DIR).toBe('/isolated/target');
