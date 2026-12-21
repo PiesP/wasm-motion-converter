@@ -28,6 +28,12 @@ describe('Windows media profile package', () => {
       `${RETIREMENT_PARSER_ROOT}/lib/index.js`,
       `${RETIREMENT_PARSER_ROOT}/package.json`,
     ]);
+    // An incremental install can retain a parser that a clean install will omit.
+    const parser = JSON.parse(
+      readFileSync(resolve(root, RETIREMENT_PARSER_ROOT, 'package.json'), 'utf8')
+    ) as { version: string };
+    const lock = readFileSync(resolve(root, 'pnpm-lock.yaml'), 'utf8');
+    expect(lock.includes(`'@babel/parser@${parser.version}':`), RETIREMENT_PARSER_ROOT).toBe(true);
     for (const file of files) {
       expect(lstatSync(resolve(root, file)).isFile(), file).toBe(true);
     }

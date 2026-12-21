@@ -169,7 +169,7 @@ visibility changes to exercise the foreground retirement check.
 keeps focus emulation enabled so background pages can render and receive
 clicks. With Playwright 1.66.0 both tabs stayed visible during the switch.
 
-The development-only `playwright-core@1.66.0` patch restores the earlier
+The development-only `playwright-core@1.66.1` patch restores the earlier
 focus guard for the existing default context when `noDefaults` is set. This
 applies to any such connection using the patched package. Ordinary launches
 and newly created contexts retain Playwright's default behavior.

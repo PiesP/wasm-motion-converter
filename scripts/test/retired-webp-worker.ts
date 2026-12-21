@@ -123,7 +123,7 @@ function matchTable(candidate: Node, source: string) {
 }
 
 const require = createRequire(import.meta.url);
-const PARSER_VERSION = '7.29.19';
+const PARSER_VERSION = '7.29.21';
 export const RETIREMENT_PARSER_ROOT = `node_modules/.pnpm/@babel+parser@${PARSER_VERSION}/node_modules/@babel/parser`;
 
 function checkedParser(entry: string): typeof parse | undefined {
