@@ -23,7 +23,8 @@ Firefox, Safari입니다. 화면은 네이티브 모달 대화상자, CSS 앵커
 포인터 캡처를 사용하며 이전 버전의 브라우저는 지원 범위에 포함되지 않습니다.
 
 dropconvert에는 WebCodecs(`VideoDecoder`와 `VideoFrame`)와 WebAssembly가
-필요합니다. 입력 코덱 지원 여부는 브라우저와 운영체제에 따라 다릅니다.
+필요합니다. GIF 인코딩과 소프트웨어 VP8 인코더에는 표준 128비트 WebAssembly
+SIMD가 필요합니다. 입력 코덱 지원 여부는 브라우저와 운영체제에 따라 다릅니다.
 애플리케이션은 선택한 파일을 검사하고 지원하지 않는 구성을 알려 줍니다.
 
 Cross-Origin-Opener-Policy(COOP)와 Cross-Origin-Embedder-Policy(COEP) 헤더는

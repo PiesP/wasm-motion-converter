@@ -1,9 +1,72 @@
 //! In-place mapping of prepared RGB pixels to GIF palette indices.
 
 use crate::palette::nearest_index;
+#[cfg(target_feature = "simd128")]
+use core::arch::wasm32::{
+    i32x4, i32x4_add, i32x4_extract_lane, i32x4_min, i32x4_mul, i32x4_shl, i32x4_splat, i32x4_sub,
+    v128, v128_or,
+};
+
+struct PaletteSearch<'a> {
+    packed: &'a [u8],
+    #[cfg(target_feature = "simd128")]
+    groups: [[v128; 3]; 64],
+}
+
+impl<'a> PaletteSearch<'a> {
+    #[cfg(not(target_feature = "simd128"))]
+    fn new(packed: &'a [u8]) -> Self {
+        Self { packed }
+    }
+
+    #[cfg(not(target_feature = "simd128"))]
+    fn nearest(&self, rgb: [u8; 3]) -> u8 {
+        nearest_index(rgb, self.packed)
+    }
+
+    #[cfg(target_feature = "simd128")]
+    fn new(packed: &'a [u8]) -> Self {
+        // Pack four colors per group. A missing lane uses a component
+        // outside RGB8 whose distance exceeds every valid color distance.
+        let mut groups = [[i32x4_splat(0); 3]; 64];
+        for (entry, colors) in groups.iter_mut().zip(packed.chunks(12)) {
+            for (channel, values) in entry.iter_mut().enumerate() {
+                let lane = |at: usize| colors.get(at * 3 + channel).map_or(1024, |&n| i32::from(n));
+                *values = i32x4(lane(0), lane(1), lane(2), lane(3));
+            }
+        }
+        Self { packed, groups }
+    }
+
+    #[cfg(target_feature = "simd128")]
+    fn nearest(&self, rgb: [u8; 3]) -> u8 {
+        if self.packed.len() <= 24 {
+            return nearest_index(rgb, self.packed);
+        }
+        let [r, g, b] = rgb.map(|x| i32x4_splat(i32::from(x)));
+        let square = |x, y| {
+            let d = i32x4_sub(x, y);
+            i32x4_mul(d, d)
+        };
+        // The low byte ranks equal distances in reverse palette order.
+        // Even the padded maximum (3 * 1024²) fits a signed lane after the shift.
+        let mut best = i32x4_splat(i32::MAX);
+        let mut tie = i32x4(255, 254, 253, 252);
+        for &[red, green, blue] in &self.groups[..self.packed.len().div_ceil(12)] {
+            let dist = i32x4_add(i32x4_add(square(r, red), square(g, green)), square(b, blue));
+            best = i32x4_min(best, v128_or(i32x4_shl(dist, 8), tie));
+            tie = i32x4_sub(tie, i32x4_splat(4));
+        }
+        let ab = i32x4_extract_lane::<0>(best).min(i32x4_extract_lane::<1>(best));
+        let cd = i32x4_extract_lane::<2>(best).min(i32x4_extract_lane::<3>(best));
+        255 - ab.min(cd) as u8
+    }
+}
 
 pub(crate) const CELL_COUNT: usize = 32 * 32 * 32;
 const MAX_PALETTE_BYTES: usize = 256 * 3;
+const HASH_OFFSET: u32 = 0x811c_9dc5;
+const HASH_PRIME: u32 = 0x0100_0193;
 
 pub struct CompactPalette {
     pub colors: [[u8; 3]; 256],
@@ -23,14 +86,14 @@ fn valid_input(rgba: &[u8], palette: &[u8]) -> bool {
 // prepared pixel in a cell selects the winner and assigns its output index.
 fn mapped_index(
     rgb: [u8; 3],
-    palette: &[u8],
+    palette: &PaletteSearch,
     cells: &mut [u16; CELL_COUNT],
     assign: impl FnOnce(u8) -> u8,
 ) -> u8 {
     let [red, green, blue] = rgb.map(|channel| usize::from(channel >> 3));
     let cell = &mut cells[(red << 10) | (green << 5) | blue];
     if *cell == 0 {
-        *cell = u16::from(assign(nearest_index(rgb, palette))) + 1;
+        *cell = u16::from(assign(palette.nearest(rgb))) + 1;
     }
     (*cell - 1) as u8
 }
@@ -50,18 +113,18 @@ pub fn map_in_place(
     if !valid_input(rgba, packed_palette) {
         return None;
     }
-    cells.fill(0);
     let pixels = rgba.len() / 4;
+    if packed_palette.len() == 3 {
+        rgba[..pixels].fill(0);
+        return Some(pixels);
+    }
+    cells.fill(0);
+    let search = PaletteSearch::new(packed_palette);
     for index in 0..pixels {
         // The output index is at or before this pixel's RGBA start, so all
         // subsequent pixels are read from the original bytes.
         let [red, green, blue, _] = rgba.as_chunks::<4>().0[index];
-        rgba[index] = mapped_index(
-            [red, green, blue],
-            packed_palette,
-            cells,
-            core::convert::identity,
-        );
+        rgba[index] = mapped_index([red, green, blue], &search, cells, core::convert::identity);
     }
     Some(pixels)
 }
@@ -76,15 +139,31 @@ pub fn map_compact_in_place(
     if !valid_input(rgba, palette) {
         return None;
     }
+    if let [r, g, b] = *palette {
+        // The only palette entry wins for every pixel, including when
+        // quantization merged distinct source colors. Preserve the full hash.
+        let count = rgba.len() / 4;
+        rgba[..count].fill(0);
+        let mut colors = [[0; 3]; 256];
+        colors[0] = [r, g, b];
+        let packed = u32::from_be_bytes([0, r, g, b]);
+        let hash = (0..count).fold(HASH_OFFSET, |h, _| (h ^ packed).wrapping_mul(HASH_PRIME));
+        return Some(CompactPalette {
+            colors,
+            len: 1,
+            hash,
+        });
+    }
+    let search = PaletteSearch::new(palette);
     let colors = palette.as_chunks::<3>().0;
     let mut compact = [0u32; 256];
     let mut len = 0;
     let mut remap = [u16::MAX; 256];
-    let mut hash = 0x811c9dc5u32;
+    let mut hash = HASH_OFFSET;
     cells.fill(0);
     for pixel in 0..rgba.len() / 4 {
         let [red, green, blue, _] = rgba.as_chunks::<4>().0[pixel];
-        let index = mapped_index([red, green, blue], palette, cells, |winner| {
+        let index = mapped_index([red, green, blue], &search, cells, |winner| {
             let winner = usize::from(winner);
             if remap[winner] == u16::MAX {
                 let [r, g, b] = colors[winner];
@@ -104,7 +183,7 @@ pub fn map_compact_in_place(
             remap[winner] as u8
         });
         rgba[pixel] = index;
-        hash = (hash ^ compact[usize::from(index)]).wrapping_mul(0x0100_0193);
+        hash = (hash ^ compact[usize::from(index)]).wrapping_mul(HASH_PRIME);
     }
     Some(CompactPalette {
         colors: compact.map(|p| {
