@@ -169,6 +169,7 @@ function inspect(bytes: Buffer): object {
     'demux_codec_ptr',
     'demux_packet_count',
     'demux_packet',
+    'demux_packet_batch',
     'demux_query_packet_begin',
     'demux_query_packet_step',
     'demux_query_packet_end',

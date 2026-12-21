@@ -39,6 +39,78 @@ async function fixtureSession(
   return { session: new OwnedDemuxSession(source, module), source, bytes };
 }
 
+describe('compiled expanded descriptor batches', () => {
+  it.each(['avc.ts', 'vp9.webm'])(
+    'matches every single packet and keeps the input lease exclusive for %s',
+    async (id) => {
+      const { session, source } = await fixtureSession(id);
+      const module = await WebAssembly.compile(
+        Uint8Array.from(
+          readFileSync(new URL('../../../src/services/owned-demux.wasm', import.meta.url))
+        )
+      );
+      const api = new WebAssembly.Instance(module).exports as unknown as {
+        memory: WebAssembly.Memory;
+        demux_init(lo: number, hi: number): number;
+        demux_input_ptr(): number;
+        demux_snapshot_import_begin(total: number): number;
+        demux_snapshot_import_feed(length: number): number;
+        demux_snapshot_import_step(): number;
+        demux_snapshot_begin(): number;
+        demux_snapshot_next(): number;
+        demux_packet(index: number): number;
+        demux_packet_batch(first: number, count: number): number;
+        demux_release(): void;
+      };
+      try {
+        const { packetCount } = await session.analyze();
+        const wire = await session.exportIndex();
+        expect(wire).toBeInstanceOf(ArrayBuffer);
+        const data = new Uint8Array(wire!);
+        expect(api.demux_init(source.size, 0)).toBeGreaterThan(0);
+        expect(api.demux_snapshot_import_begin(data.length)).toBe(1);
+        expect(api.demux_packet_batch(0, 1)).toBe(0);
+        for (let i = 0; i < data.length; i += 8192) {
+          const chunk = data.subarray(i, i + 8192);
+          new Uint8Array(api.memory.buffer, api.demux_input_ptr(), chunk.length).set(chunk);
+          expect(api.demux_snapshot_import_feed(chunk.length)).toBe(1);
+        }
+        let status = 1;
+        for (let i = 0; i <= packetCount + 1 && status === 1; i++)
+          status = api.demux_snapshot_import_step();
+        expect(status).toBe(2);
+        for (const [first, count] of [
+          [0, 0],
+          [0, 257],
+          [packetCount, 1],
+          [0xffffffff, 2],
+        ] as const) {
+          expect(api.demux_packet_batch(first, count)).toBe(0);
+        }
+        expect(api.demux_snapshot_begin()).toBe(data.length);
+        expect(api.demux_packet_batch(0, 1)).toBe(0);
+        for (let i = 0; i < data.length; i += 8192)
+          expect(api.demux_snapshot_next()).toBe(Math.min(8192, data.length - i));
+        for (let first = 0; first < packetCount; first += 256) {
+          const count = Math.min(256, packetCount - first);
+          const ptr = api.demux_packet_batch(first, count);
+          expect(ptr).toBe(api.demux_input_ptr());
+          const batch = new Uint8Array(api.memory.buffer, ptr, 64 * count).slice();
+          for (let slot = 0; slot < count; slot++) {
+            const single = api.demux_packet(first + slot);
+            expect(batch.subarray(slot * 64, slot * 64 + 64)).toEqual(
+              new Uint8Array(api.memory.buffer, single, 64)
+            );
+          }
+        }
+      } finally {
+        api.demux_release();
+        session.release();
+      }
+    }
+  );
+});
+
 describe('conversion owned packet source window', () => {
   it('uses one clipped Blob read for adjacent packets and returns independent exact bytes', async () => {
     const { session, source, bytes } = await fixtureSession();

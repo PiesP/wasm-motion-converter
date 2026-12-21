@@ -16,12 +16,25 @@ const PACKET: usize = 40;
 const SOURCE: usize = 16;
 const MAGIC: &[u8; 8] = b"ODXIDX01";
 
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            value = (value >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(value & 1));
+            bit += 1;
+        }
+        table[index] = value;
+        index += 1;
+    }
+    table
+};
+
 fn crc32(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-        }
+        crc = (crc >> 8) ^ CRC_TABLE[usize::from((crc as u8) ^ byte)];
     }
     crc
 }
@@ -173,15 +186,15 @@ impl Export {
         }
         let length = STEP_BYTES.min(self.total - self.at);
         let data_length = (self.total - 4).saturating_sub(self.at).min(length);
+        let h = header(track, format, codec, file_len, self.total);
+        let t = track_bytes(track);
+        let desc_at = HEADER + TRACK;
+        let codec_at = desc_at + track.description.len();
+        let packet_at = codec_at + codec.len();
+        let source_at = packet_at + track.packets.len() * PACKET;
         let mut written = 0;
         while written < length {
             let pos = self.at + written;
-            let h = header(track, format, codec, file_len, self.total);
-            let t = track_bytes(track);
-            let desc_at = HEADER + TRACK;
-            let codec_at = desc_at + track.description.len();
-            let packet_at = codec_at + codec.len();
-            let source_at = packet_at + track.packets.len() * PACKET;
             let (slice, local): (&[u8], usize) = if pos < HEADER {
                 (&h, pos)
             } else if pos < desc_at {
@@ -600,6 +613,15 @@ mod tests {
         }
         while !import.step()? {}
         import.take()
+    }
+
+    #[test]
+    fn crc32_matches_ieee_across_chunk_boundaries() {
+        let check = b"123456789";
+        for at in 0..=check.len() {
+            let partial = crc32(!0, &check[..at]);
+            assert_eq!(!crc32(partial, &check[at..]), 0xcbf4_3926);
+        }
     }
 
     #[test]

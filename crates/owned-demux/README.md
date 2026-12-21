@@ -74,6 +74,12 @@ inside already counted WASM capacity), and flags at
 24 (bit 0 means reconstructed payloads; bit 1 means resumable CTTS packet
 lookup). `demux_packet_count()` returns the logical count. Without CTTS,
 `demux_packet(index)` returns the checked tag-5 descriptor synchronously.
+For expanded indexes, `demux_packet_batch(first, count)` writes 1–256 consecutive
+tag-5 records to the 64 KiB input window and returns its address. Invalid ranges,
+compact indexes and active snapshot or TS reconstruction leases return zero.
+The host validates every record and consumes the entire batch synchronously
+before yielding. Individual packet reads and payload verification still use the
+original descriptor API. The ABI4 snapshot layout and CRC are unchanged.
 With CTTS, the host calls `demux_query_packet_begin(index)`, advances
 `demux_query_packet_step(credit)` until tag 5, then calls
 `demux_query_packet_end()`. A working or error step returns tag 11 with state
