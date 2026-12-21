@@ -218,6 +218,41 @@ impl Mp4Session {
         &self.codec_string
     }
 
+    fn expanded_packet_batch(&mut self, first: u32, count: u32) -> Option<&[u8]> {
+        if !(1..=256).contains(&count)
+            || self.status != Status::Complete
+            || self.compact_index.is_some()
+            || self.ts_reassembly.is_some()
+            || self.snapshot_import.is_some()
+            || self
+                .snapshot_export
+                .as_ref()
+                .is_some_and(|export| !export.finished())
+        {
+            return None;
+        }
+        let range = first as usize..first.checked_add(count)? as usize;
+        let packets = self.track.as_ref()?.packets.get(range.clone())?;
+        if self.format == Format::Ts && self.ts_sources.len() < range.end {
+            return None;
+        }
+        let bytes = self.input.get_mut(..packets.len() * 64)?;
+        for (index, (event, packet)) in bytes
+            .as_chunks_mut::<64>()
+            .0
+            .iter_mut()
+            .zip(packets)
+            .enumerate()
+        {
+            write_packet_event(
+                event,
+                packet,
+                self.ts_sources.get(range.start + index).copied(),
+            );
+        }
+        Some(bytes)
+    }
+
     fn snapshot_begin(&mut self) -> Result<u32, Error> {
         if self.status != Status::Complete
             || self
@@ -1349,47 +1384,11 @@ pub extern "C" fn demux_packet_batch(first: u32, count: u32) -> u32 {
     let Ok(mut state) = abi().lock() else {
         return 0;
     };
-    let Some(session) = state.session.as_mut() else {
-        return 0;
-    };
-    if !(1..=256).contains(&count)
-        || session.status != Status::Complete
-        || session.compact_index.is_some()
-        || session.ts_reassembly.is_some()
-        || session.snapshot_import.is_some()
-        || session
-            .snapshot_export
-            .as_ref()
-            .is_some_and(|export| !export.finished())
-    {
-        return 0;
-    }
-    let Some(end) = first.checked_add(count) else {
-        return 0;
-    };
-    let range = first as usize..end as usize;
-    let Some(packets) = session
-        .track
-        .as_ref()
-        .and_then(|track| track.packets.get(range.clone()))
-    else {
-        return 0;
-    };
-    if session.format == Format::Ts && session.ts_sources.len() < range.end {
-        return 0;
-    }
-    let events = session.input.as_chunks_mut::<64>().0;
-    let Some(events) = events.get_mut(..packets.len()) else {
-        return 0;
-    };
-    for (index, (event, packet)) in events.iter_mut().zip(packets).enumerate() {
-        write_packet_event(
-            event,
-            packet,
-            session.ts_sources.get(range.start + index).copied(),
-        );
-    }
-    session.input_ptr() as u32
+    state
+        .session
+        .as_mut()
+        .and_then(|session| session.expanded_packet_batch(first, count))
+        .map_or(0, |batch| batch.as_ptr() as u32)
 }
 
 fn write_packet_event(event: &mut [u8; 64], packet: &Packet, source: Option<ts::TsPacketSource>) {
