@@ -65,6 +65,8 @@ impl<'a> PaletteSearch<'a> {
 
 pub(crate) const CELL_COUNT: usize = 32 * 32 * 32;
 const MAX_PALETTE_BYTES: usize = 256 * 3;
+const HASH_OFFSET: u32 = 0x811c_9dc5;
+const HASH_PRIME: u32 = 0x0100_0193;
 
 pub struct CompactPalette {
     pub colors: [[u8; 3]; 256],
@@ -111,9 +113,13 @@ pub fn map_in_place(
     if !valid_input(rgba, packed_palette) {
         return None;
     }
+    let pixels = rgba.len() / 4;
+    if packed_palette.len() == 3 {
+        rgba[..pixels].fill(0);
+        return Some(pixels);
+    }
     cells.fill(0);
     let search = PaletteSearch::new(packed_palette);
-    let pixels = rgba.len() / 4;
     for index in 0..pixels {
         // The output index is at or before this pixel's RGBA start, so all
         // subsequent pixels are read from the original bytes.
@@ -133,12 +139,27 @@ pub fn map_compact_in_place(
     if !valid_input(rgba, palette) {
         return None;
     }
+    if let [r, g, b] = *palette {
+        // The only palette entry wins for every pixel, including when
+        // quantization merged distinct source colors. Preserve the full hash.
+        let count = rgba.len() / 4;
+        rgba[..count].fill(0);
+        let mut colors = [[0; 3]; 256];
+        colors[0] = [r, g, b];
+        let packed = u32::from_be_bytes([0, r, g, b]);
+        let hash = (0..count).fold(HASH_OFFSET, |h, _| (h ^ packed).wrapping_mul(HASH_PRIME));
+        return Some(CompactPalette {
+            colors,
+            len: 1,
+            hash,
+        });
+    }
     let search = PaletteSearch::new(palette);
     let colors = palette.as_chunks::<3>().0;
     let mut compact = [0u32; 256];
     let mut len = 0;
     let mut remap = [u16::MAX; 256];
-    let mut hash = 0x811c9dc5u32;
+    let mut hash = HASH_OFFSET;
     cells.fill(0);
     for pixel in 0..rgba.len() / 4 {
         let [red, green, blue, _] = rgba.as_chunks::<4>().0[pixel];
@@ -162,7 +183,7 @@ pub fn map_compact_in_place(
             remap[winner] as u8
         });
         rgba[pixel] = index;
-        hash = (hash ^ compact[usize::from(index)]).wrapping_mul(0x0100_0193);
+        hash = (hash ^ compact[usize::from(index)]).wrapping_mul(HASH_PRIME);
     }
     Some(CompactPalette {
         colors: compact.map(|p| {

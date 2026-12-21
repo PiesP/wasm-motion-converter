@@ -339,6 +339,55 @@ describe('compiled GIF WASM and gifenc 1.0.3', () => {
     }
   });
 
+  it('retains a long leading run when the suffix changes the rounded mean or uses a new bin', () => {
+    const wasm = instantiate();
+    const pixels = 32_771;
+    const input = new Uint8Array(4 * pixels).fill(255);
+    expect(runCompiled(input, 2, wasm)).toEqual([[255, 255, 255]]);
+    input.set([0, 0, 0, 255], input.length - 8);
+    expect(runCompiled(input, 2, wasm)).toEqual([
+      [0, 0, 0],
+      [255, 255, 255],
+    ]);
+    for (let i = 16_385; i < pixels; i++) input.set([1, 3, 5, 0], 4 * i);
+    expect(runCompiled(input, 1, wasm)).toEqual([[128, 129, 130]]);
+  });
+
+  it('maps a single palette entry without changing the tail or losing the expanded color hash', () => {
+    const wasm = instantiate();
+    const input = rgba([
+      [1, 2, 3, 4],
+      [254, 250, 0, 255],
+      [17, 22, 30, 0],
+    ]);
+    const palette = [[19, 71, 113]];
+    expect(runMapped(input, palette, wasm)).toEqual(Uint8Array.of(0, 0, 0));
+    expect(new Uint8Array(wasm.memory.buffer, wasm.input_ptr() + 3, input.length - 3)).toEqual(
+      input.slice(3)
+    );
+
+    const retained = instantiate();
+    expect(retained.enable_retained(input.length)).toBe(0);
+    expect(retained.reserve_input(input.length)).toBe(0);
+    const memory = new Uint8Array(retained.memory.buffer);
+    memory.set(input, retained.input_ptr());
+    memory.set(palette.flat(), retained.palette_ptr());
+    const handle = retainedHandle(retained, retained.map_retained(input.length, 1));
+    let expected = 0x811c9dc5;
+    for (let i = 0; i < input.length / 4; i++) {
+      expected = Math.imul(expected ^ 0x134771, 0x01000193);
+    }
+    expect(retained.retained_hash(handle)).toBe(expected);
+    expect(retained.retained_palette_len(handle)).toBe(1);
+    expect(
+      memory.slice(retained.retained_palette_ptr(handle), retained.retained_palette_ptr(handle) + 3)
+    ).toEqual(Uint8Array.from(palette.flat()));
+    expect(memory.slice(retained.input_ptr(), retained.input_ptr() + input.length)).toEqual(
+      Uint8Array.of(0, 0, 0, ...input.slice(3))
+    );
+    expect(retained.release_retained(handle)).toBe(0);
+  });
+
   it('preserves five-bit mapping cells, first-pixel caching, and last-index distance ties', () => {
     const palette = [
       [0, 0, 0],

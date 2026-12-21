@@ -23,6 +23,7 @@ dropconvert はブラウザ内だけで動作し、すべてのランタイム�
 古いブラウザーバージョンはサポート対象外です。
 
 dropconvert には WebCodecs（`VideoDecoder` と `VideoFrame`）および WebAssembly が必要です。
+GIF エンコードとソフトウェア VP8 エンコーダーには、標準の 128 ビット WebAssembly SIMD が必要です。
 入力コーデックの対応状況はブラウザと OS によって異なります。アプリケーションは選択した
 ファイルを確認し、未対応の構成を通知します。
 

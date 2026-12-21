@@ -102,7 +102,23 @@ pub fn build_palette(
         }
     } else {
         let wide = pixel_count > (u32::MAX / 255) as usize;
-        prefix.populate(prepared_rgba, wide);
+        // Count the leading run once. A late outlier must not force the
+        // histogram to visit the same prefix again. Keep wide sums unchanged.
+        let pixels = prepared_rgba.as_chunks::<4>().0;
+        let first = pixels[0];
+        let same = if wide {
+            0
+        } else {
+            pixels.iter().take_while(|&&pixel| pixel == first).count()
+        };
+        if same == pixel_count {
+            output[..3].copy_from_slice(&first[..3]);
+            return Ok(1);
+        }
+        prefix.populate(&prepared_rgba[same * 4..], wide);
+        if same != 0 {
+            prefix.add_repeated(first, same);
+        }
         if method == PaletteMethod::Variance {
             if let Some(count) = prefix.mapper_centroids(limit, output) {
                 return Ok(count);
@@ -265,6 +281,19 @@ impl Prefix {
             (g & 0xffff_ffff) | (b << 32),
         ];
         self.high[index] = moments.sums.map(|value| (value >> 32) as u32);
+    }
+
+    // Each lane including the final sum fits u32 for a non-wide input.
+    fn add_repeated(&mut self, [r, g, b, _]: [u8; 4], count: usize) {
+        let index = bin_index(
+            usize::from(r >> 3),
+            usize::from(g >> 2),
+            usize::from(b >> 3),
+        );
+        let mut pixel = [0; 2];
+        add_packed_pixel(&mut pixel, r, g, b);
+        self.sums[index][0] += pixel[0] * count as u64;
+        self.sums[index][1] += pixel[1] * count as u64;
     }
 
     fn populate(&mut self, prepared_rgba: &[u8], wide: bool) {
