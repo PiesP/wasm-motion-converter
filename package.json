@@ -89,7 +89,7 @@
     "gifenc": "1.0.3",
     "magic-string": "1.5.1",
     "mediabunny": "1.66.5",
-    "parse5": "8.1.1",
+    "parse5": "catalog:",
     "playwright": "1.66.1",
     "tailwindcss": "4.3.5",
     "vite": "catalog:",
