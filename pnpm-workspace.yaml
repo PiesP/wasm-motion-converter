@@ -1,6 +1,8 @@
 overrides:
   vite@*: 'catalog:'
   vitest@*: 'catalog:'
+  # GHSA-wp8c-jm64-5g84. Remove when the Solid JSX plugin accepts patched parse5.
+  "babel-plugin-jsx-dom-expressions@0.40.14>parse5": "catalog:"
   # Current Rolldown/Oxc callers do not need this optional fallback; revisit on toolchain updates.
   "@voidzero-dev/vite-plus-core@8.4.4001>esbuild": "-"
 
@@ -30,6 +32,7 @@ patchedDependencies:
   playwright-core@1.66.1: patches/playwright-core@1.66.1.patch
   wasm-webp@0.1.0: patches/wasm-webp@0.1.0.patch
 catalog:
+  parse5: 8.1.1
   vite: npm:@voidzero-dev/vite-plus-core@8.4.4001
   vitest: 5.1.2
   vite-plus: 1.11.1
