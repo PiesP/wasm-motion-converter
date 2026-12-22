@@ -22,7 +22,7 @@ export default defineConfig(({ command }) => {
     "img-src 'self' blob: data:",
     "media-src 'self' blob:",
     "connect-src 'self' blob:",
-    "worker-src 'self'",
+    "form-action 'none'; worker-src 'self'",
   ].join('; ');
 
   const commonPlugins: PluginOption[] = [stripDataTestIdPlugin(), emitServiceWorkerPlugin()];

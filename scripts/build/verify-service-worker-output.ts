@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, posix } from 'node:path';
 
 import { parse } from '@babel/parser';
@@ -58,6 +66,7 @@ function verifyShell(
   manifest: {
     document: Pin;
     eager: Pin[];
+    lazy: Pin[];
     predecessorOnly: string[];
     replacement: {
       source: string;
@@ -101,6 +110,11 @@ function verifyShell(
     }
   }
   if (seen.size !== assets.size) throw new Error('[postbuild] Unexpected eager shell asset');
+  for (const pin of manifest.lazy) {
+    if (!/^\/assets\/[\w.-]+\.(?:js|css|wasm)$/.test(pin.path) || assets.has(pin.path.slice(1)))
+      throw new Error('[postbuild] Invalid lazy asset path');
+    assets.set(pin.path.slice(1), readPinned(pin, join(dist, pin.path.slice(1))));
+  }
   for (const path of manifest.predecessorOnly) {
     if (
       !/^\/assets\/[\w.-]+\.(?:js|css|wasm)$/.test(path) ||
@@ -127,6 +141,10 @@ function verifyShell(
   if (JSON.stringify(transition.shared) !== JSON.stringify(shared)) {
     throw new Error('[postbuild] Invalid shared replacement asset inventory');
   }
+  for (const name of readdirSync(join(dist, 'assets'))) {
+    if (/\.(js|css|wasm)$/.test(name) && !assets.has('assets/' + name))
+      throw new Error('[postbuild] Unpinned asset ' + name);
+  }
   for (const pin of shared) readPinned(pin, join(dist, pin.path.slice(1)));
 }
 
@@ -139,4 +157,28 @@ function readPinned(pin: Pin, path: string): Buffer {
     throw new Error(`[postbuild] Incorrect service worker shell bytes for ${pin.path}`);
   }
   return contents;
+}
+
+// Only the verified duplicate-WASM transform can change emitted asset pins.
+export function finalizeDeduplicatedPins(
+  dist: string,
+  removed: Set<string>,
+  rewritten: Set<string>
+) {
+  const worker = join(dist, 'service-worker.js');
+  const source = readFileSync(worker, 'utf8');
+  writeFileSync(
+    worker,
+    source.replace(/^const __DROP_CONVERT_SHELL__=(.+);$/m, (_line, json: string) => {
+      const manifest = JSON.parse(json);
+      manifest.lazy = manifest.lazy.filter((pin: Pin) => !removed.has(pin.path));
+      for (const pin of [...manifest.eager, ...manifest.lazy] as Pin[]) {
+        if (!rewritten.has(pin.path)) continue;
+        const bytes = readFileSync(join(dist, pin.path.slice(1)));
+        pin.size = bytes.length;
+        pin.sha256 = createHash('sha256').update(bytes).digest('hex');
+      }
+      return `const __DROP_CONVERT_SHELL__=${JSON.stringify(manifest)};`;
+    })
+  );
 }

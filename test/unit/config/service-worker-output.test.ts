@@ -30,6 +30,7 @@ function fixture() {
   const manifest = {
     document: pin('/index.html', document),
     eager: [pin('/assets/app.abcdefgh.js', app)],
+    lazy: [],
     predecessorOnly: ['/assets/old.abcdefgh.js'],
     replacement: {
       source: replacedApp.source,
@@ -59,6 +60,12 @@ describe('emitted service worker output', () => {
     expect(verifyServiceWorkerOutput(root, dist)).toBe(
       createHash('sha256').update(output).digest('hex')
     );
+  });
+
+  it('rejects assets omitted from the deployment manifest', () => {
+    const { root, dist } = fixture();
+    writeFileSync(join(dist, 'assets/lazy.abcdefgh.wasm'), 'unlisted');
+    expect(() => verifyServiceWorkerOutput(root, dist)).toThrow('Unpinned asset');
   });
 
   it('rejects changed eager bytes and a physically present retired caller', () => {

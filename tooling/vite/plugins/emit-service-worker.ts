@@ -9,6 +9,49 @@ const publicWorkerPath = fileURLToPath(
   new URL('../../../public/service-worker.js', import.meta.url)
 );
 
+// Cache-only handoff from verified production build 588b95a4 (CI artifact 17451466456).
+const previousDocument = {
+  size: 1951,
+  sha256: '577504258ae5cb34dca891aad6285d4d207790b2e3e21fccc7bfc668dc03096e',
+};
+const previousAssets = [
+  {
+    path: '/assets/conversion-pipeline.DaZRX4Hc.js',
+    size: 100720,
+    sha256: 'a048d3b9ad02aa1d6612be555ceae9692f20b8b60a71ff386d5e2dea803361cd',
+  },
+  {
+    path: '/assets/gif-chunk-store-D5xDDRxD.js',
+    size: 4301,
+    sha256: '980b7801c9dd6ea2be650d825bd508ca0a949ca4af41d46ef30a00391df8c352',
+  },
+  {
+    path: '/assets/index.BcfRdo8v.js',
+    size: 252153,
+    sha256: 'b5cfc534d603814442d7753b1f57f44ced550297390c70e2e5de229507b5ef30',
+  },
+  {
+    path: '/assets/owned-demux-Da8WSJ0R.wasm',
+    size: 141483,
+    sha256: 'b1d99a4ec8a6117f65922ceb6479211a58975e1af169569e419fcc916e914e67',
+  },
+  {
+    path: '/assets/owned-demux-index-snapshot.BDTLruQh.js',
+    size: 33688,
+    sha256: 'bea95189f4e4588c1ce5de6ba173363178ddced0632c576c412698b9c933998e',
+  },
+  {
+    path: '/assets/video-metadata.CtDlOJUY.js',
+    size: 1595,
+    sha256: '6915238c88196d63a516b46547919ab6d3ef8d4fc37a827a613e37be690ce3b8',
+  },
+  {
+    path: '/assets/worker-CuGkaRR4.js',
+    size: 150591,
+    sha256: '78ea646c6e6108bcb3347c8615c234bd5192d4b56cc1ed4df6f65b78183199ad',
+  },
+];
+
 // Non-codec assets from the signed 7d9e0f1b Pages manifest.
 const predecessorAssets = {
   'assets/__vite-browser-external.leW0L_I9.js':
@@ -210,6 +253,18 @@ export function emitServiceWorkerPlugin(): Plugin {
         const manifest = JSON.stringify({
           document,
           eager: [...files].sort().map(pin),
+          lazy: Object.keys(bundle)
+            .filter(
+              (path) =>
+                path.startsWith('assets/') && /\.(js|css|wasm)$/.test(path) && !files.has(path)
+            )
+            .sort()
+            .map(pin),
+          previousAssets,
+          previousDocument,
+          predecessorDigests: Object.fromEntries(
+            Object.entries(predecessorAssets).map(([path, digest]) => ['/' + path, digest])
+          ),
           predecessorOnly,
           predecessorShared,
           replacement: {

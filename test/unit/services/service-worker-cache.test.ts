@@ -333,8 +333,52 @@ function loadServiceWorker(
     skipWaiting: vi.fn(),
   };
 
+  const fixtureWorker = emittedWorker.replace(
+    /^const __DROP_CONVERT_SHELL__=(.+);$/m,
+    (_line, json: string) => {
+      const manifest = JSON.parse(json);
+      const script = 'export const valid = true;';
+      manifest.previousDocument = { size: 5, sha256: fixtureDigest('prior') };
+      manifest.previousAssets.push({
+        path: new URL(assetUrl('old-open-tab')).pathname,
+        size: script.length,
+        sha256: fixtureDigest(script),
+      });
+      manifest.predecessorDigests[new URL(oldCaller).pathname] = fixtureDigest(script);
+      const paths = [
+        ...Array.from({ length: 70 }, (_, i) => String(i)),
+        'app',
+        'warm',
+        'old',
+        'incoming',
+        'compressed',
+        'retained',
+        'invalid',
+        'missing',
+
+        'never-fetched',
+        'storage-failed',
+        'script',
+      ].map((name) => new URL(assetUrl(name)).pathname);
+      paths.push(
+        '/assets/worker-CbXtAM7H.js',
+        '/assets/index.B3dFgWpN.css',
+        '/assets/owned-vp8-Dt0iE3Ie.wasm',
+        ...['js', 'css', 'wasm'].map((ext) => new URL(assetUrl('polluted-' + ext, ext)).pathname)
+      );
+      for (const path of paths) {
+        const body = path.endsWith('.wasm')
+          ? replacedGif
+          : path.endsWith('.css')
+            ? 'body { color: red }'
+            : script;
+        manifest.lazy.push({ path, size: Buffer.byteLength(body), sha256: fixtureDigest(body) });
+      }
+      return `const __DROP_CONVERT_SHELL__=${JSON.stringify(manifest)};`;
+    }
+  );
   const output = replacementFixture
-    ? emittedWorker.replace(/^const __DROP_CONVERT_SHELL__=(.+);$/m, (_line, json: string) => {
+    ? fixtureWorker.replace(/^const __DROP_CONVERT_SHELL__=(.+);$/m, (_line, json: string) => {
         const manifest = JSON.parse(json);
         manifest.replacement.document = {
           size: Buffer.byteLength(replacedDocument),
@@ -360,7 +404,7 @@ function loadServiceWorker(
         }
         return `const __DROP_CONVERT_SHELL__=${JSON.stringify(manifest)};`;
       })
-    : emittedWorker;
+    : fixtureWorker;
   runInNewContext(`'use strict';\n${output}`, {
     Promise,
     Headers,
@@ -1188,7 +1232,7 @@ describe('service worker dynamic cache boundaries', () => {
     expect(worker.cacheEntries.has(assetUrl('69'))).toBe(true);
   });
 
-  it('returns a verified cached asset without a fetch, clone, write, or FIFO walk', async () => {
+  it('rehashes a cached asset without a fetch, write, or FIFO walk', async () => {
     const worker = loadServiceWorker();
     const url = assetUrl('warm');
     await worker.dispatchFetch(url, 'script');
@@ -1203,7 +1247,7 @@ describe('service worker dynamic cache boundaries', () => {
     worker.setNetworkFailure(new Error('offline'));
     await expect(worker.dispatchFetch(url, 'script')).resolves.toBe(cached);
     expect(worker.fetchMock).toHaveBeenCalledTimes(before.fetch);
-    expect(cloneSpy).not.toHaveBeenCalled();
+    expect(cloneSpy).toHaveBeenCalledOnce();
     expect(worker.cacheWrites()).toBe(before.writes);
     expect(worker.cacheEnumerations()).toBe(before.walks);
     expect(worker.syncWaits()).toBe(2);
@@ -1220,10 +1264,14 @@ describe('service worker dynamic cache boundaries', () => {
     expect(worker.cacheEntries.has(url)).toBe(true);
   });
 
-  it('leaves unversioned and destination-mismatched resources to the browser', async () => {
+  it('rejects unknown, unversioned and destination-mismatched assets', async () => {
     const worker = loadServiceWorker();
-    await worker.dispatchFetch(`${origin}/assets/app.js`, 'script');
-    await worker.dispatchFetch(assetUrl('script'), 'style');
+    for (const url of [origin + '/assets/app.js', assetUrl('unknown')]) {
+      expect(await worker.dispatchFetch(url, 'script')).toMatchObject({ type: 'error' });
+    }
+    expect(await worker.dispatchFetch(assetUrl('script'), 'style')).toMatchObject({
+      type: 'error',
+    });
     expect(worker.fetchMock).not.toHaveBeenCalled();
     expect(worker.cacheEntries.size).toBe(0);
   });
@@ -1236,23 +1284,38 @@ describe('service worker dynamic cache boundaries', () => {
     expect((worker.cacheEntries.get(url) as Response).headers.has('content-encoding')).toBe(false);
   });
 
-  it('validates a pre-existing cache entry once, then serves it directly', async () => {
+  it('revalidates legacy cache entries on every read', async () => {
     const worker = loadServiceWorker();
     const url = assetUrl('retained');
     const old = assetResponse(url);
     worker.cacheEntries.set(url, old);
     worker.setNetworkFailure(new Error('offline'));
-    await expect(worker.dispatchFetch(url, 'script')).resolves.toBe(old);
+    for (let i = 0; i < 2; i++)
+      await expect(worker.dispatchFetch(url, 'script')).resolves.toBe(old);
     expect(old.clone).toHaveBeenCalledTimes(2);
-    const migrated = worker.cacheEntries.get(url);
-    expect((migrated as Response).headers.get('x-dropconvert-asset-admission')).toBe(
-      'body-checked-v1'
-    );
-    const cloneSpy = vi.spyOn(migrated as Response, 'clone');
-    await expect(worker.dispatchFetch(url, 'script')).resolves.toBe(migrated);
-    expect(old.clone).toHaveBeenCalledTimes(2);
-    expect(cloneSpy).not.toHaveBeenCalled();
     expect(worker.fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects equal-length substitutions despite copied admission headers', async () => {
+    const worker = loadServiceWorker();
+    const url = assetUrl('warm');
+    await worker.dispatchFetch(url, 'script');
+    const cached = worker.cacheEntries.get(url) as Response;
+    const body = 'export const valid = null;';
+    worker.cacheEntries.set(url, new Response(body, { headers: cached.headers }));
+    worker.setNetworkResponse(assetResponse(url, { body }));
+    expect(await worker.dispatchFetch(url, 'script')).toMatchObject({ type: 'error' });
+    expect(worker.cacheEntries.has(url)).toBe(false);
+  });
+
+  it('keeps a newer document paired with its own worker until activation', async () => {
+    const worker = loadServiceWorker();
+    await worker.dispatchInstall();
+    await worker.dispatchActivate();
+    worker.setNetworkResponse(documentResponse('next deployment'));
+    await expect(worker.dispatchFetch(origin + '/', 'document')).resolves.toBe(
+      worker.staticCacheEntries.get(origin + '/')
+    );
   });
 
   it.each(['js', 'css', 'wasm'] as const)(
@@ -1313,6 +1376,9 @@ describe('service worker dynamic cache boundaries', () => {
 
   it('keeps a valid old asset after failed network for a removed lazy chunk', async () => {
     const worker = loadServiceWorker();
+    await worker.dispatchInstall();
+    worker.staticCacheEntries.set(origin + '/', documentResponse('prior'));
+    await worker.dispatchActivate();
     const oldUrl = assetUrl('old-open-tab');
     worker.cacheEntries.set(oldUrl, assetResponse(oldUrl));
     worker.setNetworkFailure(new Error('removed from deployment'));
@@ -1331,6 +1397,11 @@ describe('service worker dynamic cache boundaries', () => {
       },
     ]);
     expect(worker.cacheEntries.has(oldUrl)).toBe(true);
+    expect(await worker.dispatchFetch(oldUrl, 'script', worker.addClient('new').id)).toMatchObject({
+      type: 'error',
+    });
+    worker.cacheEntries.set(oldUrl, assetResponse(oldUrl, { body: 'export const valid = null;' }));
+    expect(await worker.dispatchFetch(oldUrl, 'script')).toMatchObject({ type: 'error' });
   });
 
   it('serves valid network assets when CacheStorage is unavailable', async () => {

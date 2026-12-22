@@ -7,6 +7,40 @@
 use crate::mp4::{required, table, table_with_count, u32be, u64be, TableRef};
 use crate::{Error, Packet, Track, INPUT_CAPACITY, MAX_SAMPLES, METADATA_BUDGET, PACKET_BUDGET};
 
+// Bound metadata work independently of bytes and the logical packet count. A
+// fixed-size run can represent many packets without visiting each packet.
+const MAX_BUILD_WORK: usize = 108_000;
+
+fn check_build_work(
+    variable_samples: usize,
+    chunks: usize,
+    chunk_runs: usize,
+    time_runs: usize,
+    offset_runs: usize,
+    sync_samples: usize,
+) -> Result<(), Error> {
+    // A fixed-size batch ends at a chunk, timing-run, or sync-sample boundary.
+    // Charge a separate pass over chunk runs and sync samples. Each composition
+    // run also needs two presentation-time lookups and heap ordering.
+    let time_depth = time_runs.max(1).ilog2() as usize + 1;
+    let offset_depth = offset_runs.max(1).ilog2() as usize + 1;
+    let ordering = offset_runs.saturating_mul(4 + 2 * time_depth + 4 * offset_depth);
+    let work = [
+        variable_samples,
+        chunks,
+        chunk_runs.saturating_mul(2),
+        time_runs,
+        ordering,
+        sync_samples.saturating_mul(2),
+    ]
+    .into_iter()
+    .fold(0usize, usize::saturating_add);
+    if work > MAX_BUILD_WORK {
+        return Err(Error::ResourceLimit);
+    }
+    Ok(())
+}
+
 const SIZE_STRIDE: usize = 256;
 const NO_SUCCESSOR: u32 = u32::MAX;
 
@@ -619,6 +653,14 @@ impl CompactBuilder {
         if offsets.count == 0 || stsc.count == 0 || stts.count == 0 {
             return Err(Error::Invalid);
         }
+        check_build_work(
+            if fixed_size == 0 { sizes.count } else { 0 },
+            offsets.count,
+            stsc.count,
+            stts.count,
+            ctts.map_or(0, |table| table.count),
+            stss.map_or(0, |table| table.count),
+        )?;
         let first = stsc.entry(&raw, 0)?;
         if u32be(first, 0)? != 1 || u32be(first, 4)? == 0 || u32be(first, 8)? != 1 {
             return Err(Error::Invalid);
@@ -1156,6 +1198,42 @@ mod tests {
         assert!(index.query_end());
         assert_eq!(index.packet(sample).unwrap().duration, packet.duration);
         packet
+    }
+
+    #[test]
+    fn dense_sync_table_is_refused_before_builder_iteration() {
+        let mut raw = fixed_file(700_000, 24);
+        let mut keys = vec![0; 4];
+        keys.extend_from_slice(&60_000u32.to_be_bytes());
+        for key in 1..=60_000u32 {
+            keys.extend_from_slice(&key.to_be_bytes());
+        }
+        raw.extend(atom(b"stss", &keys));
+        let len = raw.len();
+        assert!(matches!(
+            CompactBuilder::new(raw, (0, len), 16_800_100, &mut track()),
+            Err(Error::ResourceLimit)
+        ));
+    }
+
+    #[test]
+    fn build_work_budget_charges_all_table_paths() {
+        assert!(check_build_work(MAX_BUILD_WORK - 4, 1, 1, 1, 0, 0).is_ok());
+        for counts in [
+            [MAX_BUILD_WORK - 3, 1, 1, 1, 0, 0],
+            [0, MAX_BUILD_WORK, 1, 1, 0, 0],
+            [0, 1, MAX_BUILD_WORK, 1, 0, 0],
+            [0, 1, 1, MAX_BUILD_WORK, 0, 0],
+            [0, 1, 1, 1, MAX_BUILD_WORK / 4, 0],
+            [0, 1, 1, 1, 0, MAX_BUILD_WORK / 2],
+            [20_000, 30_000, 25_000, 20_000, 0, 10_000],
+        ] {
+            let [samples, chunks, chunk_runs, times, offsets, keys] = counts;
+            assert_eq!(
+                check_build_work(samples, chunks, chunk_runs, times, offsets, keys),
+                Err(Error::ResourceLimit)
+            );
+        }
     }
 
     #[test]
