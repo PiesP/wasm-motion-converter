@@ -58,6 +58,7 @@ export function createGifDocumentResult(onReserved?: (sourceName: string) => voi
   let selected: GifJob | undefined;
   let prepared: Blob | undefined;
   let busy = false;
+  let cleanupPending = false;
   let releaseLease: (() => void) | undefined;
   let leaseFinished: Promise<void> | undefined;
 
@@ -65,6 +66,7 @@ export function createGifDocumentResult(onReserved?: (sourceName: string) => voi
     store?.close();
     store = undefined;
     identity = undefined;
+    cleanupPending = false;
     selected = undefined;
     prepared = undefined;
     releaseLease?.();
@@ -113,7 +115,7 @@ export function createGifDocumentResult(onReserved?: (sourceName: string) => voi
     return selected;
   }
 
-  async function current() {
+  async function readOwned() {
     const ownStore = store;
     const owner = identity;
     if (!ownStore || !owner || lifetime.signal.aborted) return undefined;
@@ -141,6 +143,32 @@ export function createGifDocumentResult(onReserved?: (sourceName: string) => voi
     return observe(job);
   }
 
+  async function current() {
+    const job = await readOwned();
+    if (cleanupPending && job?.phase !== 'ready') return undefined;
+    return job;
+  }
+
+  async function reconcileStoppedWriter() {
+    try {
+      const job = await readOwned();
+      if (job?.phase === 'writing' || job?.phase === 'retiring') {
+        const ownedStore = store;
+        if (!ownedStore) return { job: undefined, discarded: false };
+        await ownedStore.discard(job);
+        release();
+        await leaseFinished;
+        return { job: undefined, discarded: true };
+      }
+      cleanupPending = false;
+      return { job, discarded: false };
+    } catch (cause) {
+      throw new Error('Could not clean up stored GIF. Retry conversion to finish cleanup.', {
+        cause,
+      });
+    }
+  }
+
   async function convert(
     file: File,
     config: SerializedDecoderConfig,
@@ -158,7 +186,10 @@ export function createGifDocumentResult(onReserved?: (sourceName: string) => voi
     let reportedBytes: number | undefined;
     let ready: GifJob;
     try {
-      if (identity && (await current())) throw new Error('Stored GIF slot unavailable');
+      if (identity) {
+        const retained = cleanupPending ? (await reconcileStoppedWriter()).job : await readOwned();
+        if (retained) throw new Error('Stored GIF slot unavailable');
+      }
       await visited;
       await acquire();
       running.throwIfAborted();
@@ -191,13 +222,17 @@ export function createGifDocumentResult(onReserved?: (sourceName: string) => voi
       if (job?.phase !== 'ready') throw new Error('Missing stored GIF result');
       ready = job;
     } catch (error) {
-      // A lost Worker reply can follow a committed publication. Adoption is limited to this owner.
-      const job = reserved ? await current().catch(() => undefined) : undefined;
-      if (!identity) {
-        release();
-        if (reserved && !running.aborted) throw new StoredGifResultLostError({ cause: error });
+      // The dedicated Worker has settled. Its exact generation may already be published.
+      // Keep the lease if storage prevents cleanup so the next conversion can retry it.
+      if (!reserved) {
+        if (!identity) release();
+        throw error;
       }
-      if (running.aborted || job?.phase !== 'ready') throw error;
+      cleanupPending = true;
+      const { job, discarded } = await reconcileStoppedWriter();
+      if (running.aborted || discarded) throw error;
+      if (!job) throw new StoredGifResultLostError({ cause: error });
+      if (job.phase !== 'ready') throw error;
       ready = job;
     } finally {
       busy = false;

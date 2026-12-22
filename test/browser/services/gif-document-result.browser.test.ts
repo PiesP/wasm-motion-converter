@@ -126,63 +126,88 @@ describe('document-owned GIF result', () => {
     await doc.discard(await convert(doc));
   });
 
-  it.each(['ready', 'writing'])(
-    'keeps the original filename when a later attempt recovers a %s job',
-    async (phase) => {
-      const { tab, dispose } = createRoot((dispose) => ({
-        tab: useTabGifResult((key) => key),
-        dispose,
-      }));
-      const attempt = (name: string) =>
-        tab.convert(
-          new File(['input'], name),
-          { codec: 'vp8', codedWidth: 12, codedHeight: 12 },
-          options,
-          () => undefined
-        );
-      const reads = vi.spyOn(IDBObjectStore.prototype, 'get');
-      producer.mockImplementationOnce(async (owner) => {
-        if (phase === 'ready') await publish(owner);
-        reads.mockImplementation(() => {
-          throw new DOMException('Temporary read failure', 'UnknownError');
-        });
-        throw new Error('Worker reply lost');
+  it('keeps the original filename when a later attempt recovers a ready job', async () => {
+    const { tab, dispose } = createRoot((dispose) => ({
+      tab: useTabGifResult((key) => key),
+      dispose,
+    }));
+    const attempt = (name: string) =>
+      tab.convert(
+        new File(['input'], name),
+        { codec: 'vp8', codedWidth: 12, codedHeight: 12 },
+        options,
+        () => undefined
+      );
+    const reads = vi.spyOn(IDBObjectStore.prototype, 'get');
+    producer.mockImplementationOnce(async (owner) => {
+      await publish(owner);
+      reads.mockImplementation(() => {
+        throw new DOMException('Temporary read failure', 'UnknownError');
       });
-      try {
-        await expect(attempt('original.webm')).rejects.toThrow('Worker reply lost');
-        expect(tab.job()).toBeUndefined();
-        reads.mockRestore();
-        await expect(attempt('second.webm')).rejects.toThrow('Stored GIF slot unavailable');
-        expect(producer).toHaveBeenCalledTimes(1);
-        expect(tab.job()?.phase).toBe(phase);
-        expect(tab.name()).toBe('original.gif');
-        await vi.waitFor(() => expect(tab.busy()).toBe(false));
-        expect(tab.prepared()).toBe(phase === 'ready');
+      throw new Error('Worker reply lost');
+    });
+    try {
+      await expect(attempt('original.webm')).rejects.toThrow('Could not clean up stored GIF');
+      expect(tab.job()).toBeUndefined();
+      reads.mockRestore();
+      await expect(attempt('second.webm')).rejects.toThrow('Stored GIF slot unavailable');
+      expect(producer).toHaveBeenCalledTimes(1);
+      expect(tab.job()?.phase).toBe('ready');
+      expect(tab.name()).toBe('original.gif');
+      await vi.waitFor(() => expect(tab.busy()).toBe(false));
+      expect(tab.prepared()).toBe(true);
 
-        tab.confirmDelete();
-        confirmDialog();
-        await vi.waitFor(() => expect(tab.job()).toBeUndefined());
-        producer.mockImplementationOnce(publish);
-        await attempt('second.webm');
-        expect(tab.name()).toBe('second.gif');
-        await vi.waitFor(() => expect(tab.prepared()).toBe(true));
-      } finally {
-        reads.mockRestore();
-        dismissConfirmation();
-        dispose();
-      }
+      tab.confirmDelete();
+      confirmDialog();
+      await vi.waitFor(() => expect(tab.job()).toBeUndefined());
+      producer.mockImplementationOnce(publish);
+      await attempt('second.webm');
+      expect(tab.name()).toBe('second.gif');
+      await vi.waitFor(() => expect(tab.prepared()).toBe(true));
+    } finally {
+      reads.mockRestore();
+      dismissConfirmation();
+      dispose();
     }
-  );
+  });
+
+  it('discards a stopped writer’s partial chunks and releases the slot', async () => {
+    producer
+      .mockImplementationOnce(async (owner) => {
+        const store = await openGifChunkStore('document');
+        try {
+          const writer = await store.attachWriter(owner);
+          await writer.append(new Blob(['GIF']), 0);
+        } finally {
+          store.close();
+        }
+        throw new Error('Producer stopped');
+      })
+      .mockImplementation(publish);
+    const original = enter();
+    await expect(convert(original)).rejects.toThrow('Producer stopped');
+    expect(await original.current()).toBeUndefined();
+    const store = await openGifChunkStore('document');
+    try {
+      expect(await store.current()).toBeUndefined();
+    } finally {
+      store.close();
+    }
+    const other = enter();
+    await other.discard(await convert(other));
+    await original.discard(await convert(original));
+  });
 
   it('never adopts a partial, erases the orphan on a later visit and leaves experimental jobs alone', async () => {
     const opened = vi.spyOn(indexedDB, 'open');
     try {
-      producer.mockRejectedValueOnce(new Error('producer stopped'));
-      const original = enter();
-      await expect(convert(original)).rejects.toThrow('producer stopped');
-      const partial = await original.current();
-      expect(partial).toMatchObject({ bytes: 0, phase: 'writing' });
-      original.expire();
+      const abandoned = await openGifChunkStore('document');
+      try {
+        await abandoned.begin();
+        expect(await abandoned.current()).toMatchObject({ phase: 'writing', bytes: 0 });
+      } finally {
+        abandoned.close();
+      }
       const later = enter();
       expect(await later.current()).toBeUndefined();
       const db = await openGifChunkStore('document');
@@ -217,26 +242,27 @@ describe('document-owned GIF result', () => {
     await doc.discard(await convert(doc));
   });
 
-  it('retains the lease when the stored generation cannot yet be read', async () => {
-    producer.mockRejectedValueOnce(new Error('Producer stopped'));
+  it('hides partial jobs and retries cleanup after storage recovers', async () => {
+    const reads = vi.spyOn(IDBObjectStore.prototype, 'get');
+    producer
+      .mockImplementationOnce(async () => {
+        reads.mockImplementation(() => {
+          throw new DOMException('Temporary read failure', 'UnknownError');
+        });
+        throw new Error('Producer stopped');
+      })
+      .mockImplementation(publish);
     const doc = enter();
-    await expect(convert(doc)).rejects.toThrow('Producer stopped');
-    const fault = () => {
-      throw new DOMException('Temporary read failure', 'UnknownError');
-    };
-    const reads = vi
-      .spyOn(IDBObjectStore.prototype, 'get')
-      .mockImplementationOnce(fault)
-      .mockImplementationOnce(fault);
     try {
-      await expect(doc.current()).rejects.toThrow('Temporary read failure');
+      await expect(convert(doc)).rejects.toThrow('Could not clean up stored GIF');
     } finally {
       reads.mockRestore();
     }
+    expect(await doc.current()).toBeUndefined();
     await expect(convert(enter())).rejects.toThrow(/another document/i);
-    const row = await doc.current();
-    expect(row?.phase).toBe('writing');
-    await doc.discard(row!);
+    const recovered = await convert(doc);
+    expect(recovered.phase).toBe('ready');
+    await doc.discard(recovered);
   });
 
   it('rejects an old delayed producer after expiry and replacement reservation', async () => {

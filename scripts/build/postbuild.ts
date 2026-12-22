@@ -26,7 +26,10 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 import { fingerprintedAssetHeaders, writeDeploymentState } from './deployment-state.ts';
 import { verifyDistHtmlSinks } from './verify-html-sink-output.ts';
-import { verifyServiceWorkerOutput } from './verify-service-worker-output.ts';
+import {
+  finalizeDeduplicatedPins,
+  verifyServiceWorkerOutput,
+} from './verify-service-worker-output.ts';
 
 export type PrivateInputFingerprint = { bytes: number; sha256: string };
 
@@ -203,6 +206,10 @@ export function postbuild(
     wasmByDigest.set(digest, matches);
   }
 
+  const removed = new Set<string>();
+  const changedChunks = new Set<string>();
+  if ([...wasmByDigest.values()].some((names) => names.length > 1))
+    verifyServiceWorkerOutput(root, dist);
   let deduplicatedBytes = 0;
   for (const duplicateNames of wasmByDigest.values()) {
     duplicateNames.sort();
@@ -214,18 +221,23 @@ export function postbuild(
         const chunkPath = resolve(assetsDir, chunkName);
         const chunk = readFileSync(chunkPath, 'utf8');
         const rewritten = chunk.replaceAll(redundantName, canonicalName);
-        if (rewritten !== chunk) writeFileSync(chunkPath, rewritten);
+        if (rewritten !== chunk) {
+          writeFileSync(chunkPath, rewritten);
+          changedChunks.add('/assets/' + chunkName);
+        }
       }
 
       const redundantPath = resolve(assetsDir, redundantName);
       deduplicatedBytes += statSync(redundantPath).size;
       rmSync(redundantPath);
+      removed.add('/assets/' + redundantName);
       console.log(`[postbuild] Reused ${canonicalName} for duplicate ${redundantName}`);
     }
   }
 
   console.log(`[postbuild] Removed ${deduplicatedBytes} duplicate WASM bytes`);
 
+  if (removed.size) finalizeDeduplicatedPins(dist, removed, changedChunks);
   const workerHash = verifyServiceWorkerOutput(root, dist);
   console.log(`[postbuild] Verified emitted service-worker.js ${workerHash}`);
 

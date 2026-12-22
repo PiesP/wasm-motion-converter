@@ -22,6 +22,8 @@ const STAGED_DOCUMENT = new URL(
 const RETIREMENT_CACHE = 'dropconvert-retire-7d9e0f1b';
 const RETIREMENT_KEY = new URL('/.dropconvert-retirement', workerScope.location.origin).href;
 const REPLACEMENT_CACHE = 'dropconvert-replace-02f1cc21';
+const previousClientsKey = new URL('/.dropconvert-clients/588b95a4', workerScope.location.origin)
+  .href;
 const MAX_CLIENTS = 128;
 const ARCHIVED_WORKER = '/assets/worker-BG8LzI1q.js';
 const ARCHIVED_DOCUMENT = {
@@ -41,6 +43,10 @@ declare const __APP_SOURCE_SHA__: string | null;
 declare const __DROP_CONVERT_SHELL__: {
   document: AssetPin;
   eager: AssetPin[];
+  lazy: AssetPin[];
+  previousDocument: BodyPin;
+  previousAssets: AssetPin[];
+  predecessorDigests: Record<string, string>;
   predecessorOnly: string[];
   predecessorShared: string[];
   replacement: {
@@ -52,6 +58,11 @@ declare const __DROP_CONVERT_SHELL__: {
   };
 };
 const shellManifest = __DROP_CONVERT_SHELL__;
+const previousAssets = new Map(shellManifest.previousAssets.map((pin) => [pin.path, pin]));
+// Keep storage stable for open tabs, but bind every read to this build's bytes.
+const currentPins = new Map(
+  [...shellManifest.eager, ...shellManifest.lazy].map((pin) => [pin.path, pin])
+);
 const eagerPaths = new Set(shellManifest.eager.map(({ path }) => path));
 const predecessorPaths = new Set(shellManifest.predecessorOnly);
 const sharedPaths = new Set(shellManifest.predecessorShared);
@@ -89,7 +100,7 @@ const lookupRetired = (() => {
 let pendingWork: Promise<void> = Promise.resolve();
 let replacementSwept = false;
 
-const ASSET_ADMISSION_VERSION = 'body-checked-v1';
+const ASSET_ADMISSION_VERSION = `sha256-${__APP_SOURCE_SHA__}`;
 const ASSET_ADMISSION_HEADER = 'x-dropconvert-asset-admission';
 const ASSET_SOURCE_HEADER = 'x-dropconvert-asset-source';
 
@@ -175,24 +186,26 @@ function isProtectedPredecessor(url: URL) {
   return isPredecessorAsset(path) || eagerPaths.has(path) || sharedPaths.has(path);
 }
 
-async function bodyMatches(response: Response, pin: BodyPin): Promise<boolean> {
+type LegacyPin = { sha256: string; size?: undefined };
+async function bodyMatches(response: Response, pin: BodyPin | LegacyPin): Promise<boolean> {
   const reader = response.clone().body?.getReader();
   if (!reader) return false;
-  const body = new Uint8Array(pin.size);
+  // The archived non-codec manifest records hashes only.
+  const body = new Uint8Array(pin.size ?? 1024 * 1024);
   let offset = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (offset + value.length > pin.size) return false;
+      if (offset + value.length > body.length) return false;
       body.set(value, offset);
       offset += value.length;
     }
   } finally {
     void reader.cancel().catch(() => {});
   }
-  if (offset !== pin.size) return false;
-  const digest = await crypto.subtle.digest('SHA-256', body);
+  if (pin.size !== undefined && offset !== pin.size) return false;
+  const digest = await crypto.subtle.digest('SHA-256', body.subarray(0, offset));
   return (
     Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('') ===
     pin.sha256
@@ -444,13 +457,13 @@ async function replacementRequester(event: FetchEvent, state: ReplacementState) 
   );
 }
 
-async function cachedPredecessor(key: string, kind: AssetKind, pin?: BodyPin) {
+async function cachedPredecessor(key: string, kind: AssetKind, pin: BodyPin | LegacyPin) {
   for (const cacheName of [DYNAMIC_CACHE, STATIC_CACHE]) {
     const response = await (await caches.open(cacheName)).match(key);
     if (
       response &&
-      (assetHeadersValid(response, key, kind, true) || (await validAsset(response, key, kind))) &&
-      (!pin || (await bodyMatches(response, pin)))
+      (assetHeadersValid(response, key, kind, true) || assetHeadersValid(response, key, kind)) &&
+      (await bodyMatches(response, pin))
     ) {
       return response;
     }
@@ -468,13 +481,13 @@ async function predecessorResponse(event: FetchEvent, url: URL, path: string) {
         ? await reconcileReplacement().catch(() => undefined)
         : undefined;
       const oldState = isPredecessorAsset(path) ? await readState() : undefined;
-      const pin = replaced ?? lookupRetired(path);
+      const digest = shellManifest.predecessorDigests[path];
+      const pin = replaced ?? lookupRetired(path) ?? (digest ? { sha256: digest } : undefined);
       if (
         (replacementState && (await replacementRequester(event, replacementState))) ||
-        (oldState?.phase === 'grace' &&
-          (pin || !isRetiredCodec(path)) &&
-          (await oldRequester(event, oldState, !!replaced)))
+        (oldState?.phase === 'grace' && (await oldRequester(event, oldState, !!replaced)))
       ) {
+        if (!pin) return Response.error();
         const cached = await cachedPredecessor(canonical.href, kind, pin);
         if (cached) return cached;
       }
@@ -612,7 +625,7 @@ function assetHeadersValid(
     return false;
   if (admitted) {
     return (
-      response.headers.get(ASSET_ADMISSION_HEADER) === ASSET_ADMISSION_VERSION &&
+      !!response.headers.get(ASSET_ADMISSION_HEADER) &&
       response.headers.get(ASSET_SOURCE_HEADER) === key &&
       response.url === ''
     );
@@ -625,37 +638,6 @@ function assetHeadersValid(
   } catch {
     return false;
   }
-}
-
-async function assetBodyValid(response: Response, kind: AssetKind) {
-  const reader = response.clone().body?.getReader();
-  if (!reader) return false;
-  const sample = new Uint8Array(512);
-  let count = 0;
-  try {
-    while (count < sample.length) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const copied = Math.min(value.length, sample.length - count);
-      sample.set(value.subarray(0, copied), count);
-      count += copied;
-    }
-  } catch {
-    return false;
-  } finally {
-    void reader.cancel().catch(() => {});
-  }
-  if (kind === 'wasm')
-    return (
-      count >= 4 && sample[0] === 0 && sample[1] === 97 && sample[2] === 115 && sample[3] === 109
-    );
-  if (count === 0) return false;
-  const prefix = new TextDecoder().decode(sample.subarray(0, count)).trimStart();
-  return !prefix.startsWith('<') && !prefix.includes('\0');
-}
-
-async function validAsset(response: Response, key: string, kind: AssetKind) {
-  return assetHeadersValid(response, key, kind) && (await assetBodyValid(response, kind));
 }
 
 function admittedResponse(response: Response, key: string) {
@@ -674,23 +656,15 @@ function admittedResponse(response: Response, key: string) {
   });
 }
 
-async function matchAsset(cacheName: string, key: string, kind: AssetKind) {
+async function matchAsset(cacheName: string, key: string, kind: AssetKind, pin: AssetPin) {
   if (!cacheName) return undefined;
   try {
     const cache = await caches.open(cacheName);
     const cached = await cache.match(key);
     if (!cached) return undefined;
-    if (assetHeadersValid(cached, key, kind, true)) return cached;
-    if (await validAsset(cached, key, kind)) {
-      // A cache created by an older worker needs one body check. Admission is
-      // persisted so later worker wakes can serve it without reading the body.
-      try {
-        await cache.put(key, admittedResponse(cached, key));
-      } catch {
-        /* Best effort. */
-      }
+    const synthetic = assetHeadersValid(cached, key, kind, true);
+    if ((synthetic || assetHeadersValid(cached, key, kind)) && (await bodyMatches(cached, pin)))
       return cached;
-    }
     await cache.delete(key);
   } catch {
     // Fall through to the network if storage or validation fails.
@@ -717,6 +691,24 @@ async function notifyAssetUnavailable(
   }
 }
 
+async function previousAsset(event: FetchEvent, key: string, kind: AssetKind, pin: AssetPin) {
+  if (!event.clientId || event.request.mode === 'navigate') return undefined;
+  const ids: unknown = await (
+    await caches.match(previousClientsKey, { cacheName: STATIC_CACHE })
+  )?.json();
+  if (!clientIds(ids)) return undefined;
+  if (!ids.includes(event.clientId)) {
+    const client = await workerScope.clients.get(event.clientId);
+    if (
+      client?.type !== 'worker' ||
+      new URL(client.url).pathname !== '/assets/worker-CuGkaRR4.js' ||
+      !(await controlledAppWindows()).some((window) => ids.includes(window.id))
+    )
+      return undefined;
+  }
+  return cachedPredecessor(key, kind, pin);
+}
+
 async function getAsset(
   event: FetchEvent,
   request: Request,
@@ -724,14 +716,24 @@ async function getAsset(
   key: string,
   kind: AssetKind
 ) {
-  // Installed eager assets already passed a full byte check. Keep that copy in the static shell.
+  const pin = currentPins.get(url.pathname);
+  if (!pin) {
+    const previous = previousAssets.get(url.pathname);
+    if (previous) {
+      const cached = await previousAsset(event, key, kind, previous).catch(() => undefined);
+      if (cached) return cached;
+    }
+    await notifyAssetUnavailable(event, url, 404, 'invalid-response');
+    return Response.error();
+  }
   const cached = eagerPaths.has(url.pathname)
-    ? ((await matchAsset(STATIC_CACHE, key, kind)) ?? (await matchAsset(DYNAMIC_CACHE, key, kind)))
-    : await matchAsset(DYNAMIC_CACHE, key, kind);
+    ? ((await matchAsset(STATIC_CACHE, key, kind, pin)) ??
+      (await matchAsset(DYNAMIC_CACHE, key, kind, pin)))
+    : await matchAsset(DYNAMIC_CACHE, key, kind, pin);
   if (cached) return cached;
   try {
     const response = await fetch(request);
-    if (!(await validAsset(response, key, kind))) {
+    if (!assetHeadersValid(response, key, kind) || !(await bodyMatches(response, pin))) {
       await notifyAssetUnavailable(event, url, response.status, 'invalid-response');
       return Response.error();
     }
@@ -762,6 +764,19 @@ workerScope.addEventListener('activate', (event) => {
       const existing = await readState();
       try {
         await startReplacement(previous);
+        if (
+          previous &&
+          isAppDocumentResponse(previous) &&
+          (await bodyMatches(previous, shellManifest.previousDocument))
+        ) {
+          const clients = [
+            ...(await controlledAppWindows()),
+            ...(await workerScope.clients.matchAll({ type: 'worker' })),
+          ];
+          const ids = clients.map((client) => client.id);
+          if (clientIds(ids))
+            await cache.put(previousClientsKey, new Response(JSON.stringify(ids)));
+        }
       } catch {
         // Shell activation can proceed when previous-generation metadata is unavailable.
       }
@@ -886,13 +901,19 @@ workerScope.addEventListener('fetch', (event) => {
 
   if (url.origin === workerScope.location.origin && isStaticAsset(url)) {
     const kind = assetKind(url);
-    if (!kind) return;
+    if (!kind) {
+      if (/\.(?:m?js|css|wasm)$/i.test(archivedPath(url))) event.respondWith(Response.error());
+      return;
+    }
     const expectedDestination = {
       js: ['script', 'worker', 'sharedworker', ''],
       css: ['style', ''],
       wasm: [''],
     }[kind];
-    if (!expectedDestination.includes(request.destination)) return;
+    if (!expectedDestination.includes(request.destination)) {
+      event.respondWith(Response.error());
+      return;
+    }
     const key = getStaticAssetCacheKey(url);
     // Register the complete fetch/cache work while the event is live.
     const work = getAsset(event, request, url, key, kind);
@@ -916,6 +937,10 @@ workerScope.addEventListener('fetch', (event) => {
             (await isArchivedDocument(response)) ||
             (replacementOnly.size && (await isReplacementDocument(response)))
           ) {
+            return (await currentShell()) ?? Response.error();
+          }
+          // A newer document cannot load its new entry points under this worker.
+          if (response.url === request.url && !(await isCurrentDocument(response))) {
             return (await currentShell()) ?? Response.error();
           }
           return response;

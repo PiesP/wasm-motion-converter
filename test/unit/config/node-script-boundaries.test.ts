@@ -635,6 +635,11 @@ export const quantize = () => {};
     const shell = {
       document: pin('/index.html', html),
       eager: [pin('/assets/app.js', app)],
+      lazy: [
+        pin('/assets/a.wasm', 'same'),
+        pin('/assets/b.wasm', 'same'),
+        pin('/assets/lazy-codec.js', 'fetch("/assets/b.wasm")'),
+      ],
       predecessorOnly: [],
       predecessorShared: [],
       replacement: {
@@ -677,11 +682,23 @@ export const quantize = () => {};
     );
     expect(existsSync(join(root, 'dist/assets/b.wasm'))).toBe(false);
     expect(existsSync(join(root, 'dist/test-video-sample.mp4'))).toBe(false);
-    writeFileSync(join(root, 'dist/assets/lazy-codec.js'), 'parser.parseFromString(markup);');
+    const workerFile = join(root, 'dist/service-worker.js');
+    const originalWorker = readFileSync(workerFile, 'utf8');
+    const changed = 'parser.parseFromString(markup);';
+    const lazyPath = '/assets/lazy-codec.js';
+    writeFileSync(
+      workerFile,
+      originalWorker.replace(
+        JSON.stringify(pin(lazyPath, 'fetch("/assets/a.wasm")')),
+        JSON.stringify(pin(lazyPath, changed))
+      )
+    );
+    writeFileSync(join(root, 'dist/assets/lazy-codec.js'), changed);
     const unexpectedHtml = run('scripts/build/postbuild.ts');
     expect(unexpectedHtml.status).not.toBe(0);
     expect(unexpectedHtml.stderr).toContain('Unreviewed HTML API parseFromString');
     writeFileSync(join(root, 'dist/assets/lazy-codec.js'), 'fetch("/assets/a.wasm")');
+    writeFileSync(workerFile, originalWorker);
     for (const heading of ['Tailwind CSS', 'Heroicons v1', 'Heroicons v2']) {
       // Leave the component and its license label in the delivered file but remove its terms.
       const incomplete = notices
