@@ -1,5 +1,15 @@
 # Contributing
 
+## Contribution policy
+
+External bug reports and feature requests are welcome through GitHub Issues.
+External pull requests are not accepted. Implementation, documentation,
+maintenance, and release decisions belong to the maintainer and authorized
+automation. Describe the problem and desired behavior, not a patch.
+Report vulnerabilities privately under the repository's security policy.
+Reports do not guarantee implementation, individual support, or a timeline.
+This policy does not restrict rights granted by the applicable license.
+
 Thanks for improving **dropconvert**.
 
 ## Communication
@@ -851,7 +861,7 @@ build is free of malicious code.
 
 ## License
 
-By contributing, you agree that your changes are licensed under the
+Maintainer-controlled changes remain subject to the
 [project license](./LICENSE).
 
 Duplication is reviewed in context. Consolidate code only when responsibility, lifecycle, and reasons for change are compatible.
