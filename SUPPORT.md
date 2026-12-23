@@ -1,5 +1,8 @@
 # Support
 
+External feedback is welcome as bug reports and feature requests. External pull
+requests are not accepted; individual support is not guaranteed.
+
 Thanks for using **dropconvert**! This app converts a single video to GIF/WebP entirely in the browser.
 
 ## Questions
