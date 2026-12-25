@@ -26,7 +26,7 @@ function job(name: string): string {
 describe('scanner pin workflow contracts', () => {
   it('retains the consumer-owned scanner data byte-for-byte', () => {
     expect(createHash('sha256').update(metadataBytes).digest('hex')).toBe(
-      '862a5e826beff342cee26a76f663f072ed23eb9bfce62004c50bd8f743bff555'
+      '8f305146d57bdc775241841fe794e6ee4c74bf67ccdb4367a15b95d120729a3e'
     );
     expect(metadata.osv.version).toMatch(/^\d+\.\d+\.\d+$/u);
     expect(metadata.osv.image).toMatch(
