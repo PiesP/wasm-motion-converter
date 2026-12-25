@@ -666,14 +666,15 @@ describe('owned VP8 conversion-owned host adapter', () => {
     const consume = vi.fn();
     const task = encoder.encode(new Uint8Array([128, 128, 128, 255]), settings(1, 1), consume);
     await entered;
-    expect(step).toHaveBeenCalledTimes(2);
+    // Clock checks are amortized every 16 unchanged-capacity steps.
+    expect(step).toHaveBeenCalledTimes(16);
     expect(ledger.reserve).toHaveBeenCalledTimes(1);
-    expect(ledger.observe).toHaveBeenCalledTimes(5);
+    expect(ledger.observe).toHaveBeenCalledTimes(19);
     controller.abort();
     finishYield();
     await expect(task).rejects.toBeInstanceOf(core.OwnedVp8CancelledError);
     expect(yieldTask).toHaveBeenCalledTimes(1);
-    expect(step).toHaveBeenCalledTimes(2);
+    expect(step).toHaveBeenCalledTimes(16);
     expect(consume).not.toHaveBeenCalled();
     expect(ledger.release).toHaveBeenCalledTimes(1);
   });

@@ -58,15 +58,141 @@ pub(crate) fn forward_predicted(source: &[u8; 16], predictor: &[u8; 16]) -> [i32
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub(crate) use simd::{forward_predicted, patch_ssd};
+pub(crate) use simd::{add_dc_patch, add_residual_patch, forward_predicted, inverse, patch_ssd};
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(crate) fn add_dc_patch(predictor: &[u8; 16], dc: i16) -> [u8; 16] {
+    let dc = i32::from(dc);
+    core::array::from_fn(|i| (i32::from(predictor[i]) + dc).clamp(0, 255) as u8)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(crate) fn add_residual_patch(predictor: &[u8; 16], residual: &[i16; 16]) -> [u8; 16] {
+    core::array::from_fn(|i| (i32::from(predictor[i]) + i32::from(residual[i])).clamp(0, 255) as u8)
+}
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod simd {
     use core::arch::wasm32::{
-        i16x8, i16x8_add, i16x8_narrow_i32x4, i16x8_shuffle, i16x8_sub, i32x4_add, i32x4_dot_i16x8,
-        i32x4_extract_lane, i32x4_ne, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
-        u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u32x4, u32x4_extract_lane, v128, v128_and,
+        i16x8, i16x8_add, i16x8_add_sat, i16x8_narrow_i32x4, i16x8_shuffle, i16x8_splat,
+        i16x8_sub, i32x4, i32x4_add, i32x4_dot_i16x8, i32x4_extract_lane, i32x4_mul, i32x4_ne,
+        i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub, u16x8_extend_high_u8x16,
+        u16x8_extend_low_u8x16, u32x4, u32x4_extract_lane, u8x16_narrow_i16x8, v128, v128_and,
     };
+
+    #[inline]
+    fn store_u8x16(packed: v128) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let words = out.as_chunks_mut::<4>().0;
+        words[0] = u32x4_extract_lane::<0>(packed).to_le_bytes();
+        words[1] = u32x4_extract_lane::<1>(packed).to_le_bytes();
+        words[2] = u32x4_extract_lane::<2>(packed).to_le_bytes();
+        words[3] = u32x4_extract_lane::<3>(packed).to_le_bytes();
+        out
+    }
+
+    #[inline]
+    fn load_i16x8(slice: &[i16]) -> v128 {
+        i16x8(
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        )
+    }
+
+    /// Add a uniform signed DC residual to a 4x4 predictor with exact [0, 255] saturation.
+    pub(crate) fn add_dc_patch(predictor: &[u8; 16], dc: i16) -> [u8; 16] {
+        let p = pixel_lanes(predictor);
+        let d = i16x8_splat(dc);
+        let lo = i16x8_add_sat(u16x8_extend_low_u8x16(p), d);
+        let hi = i16x8_add_sat(u16x8_extend_high_u8x16(p), d);
+        store_u8x16(u8x16_narrow_i16x8(lo, hi))
+    }
+
+    /// Add a signed 4x4 residual to a predictor with exact [0, 255] saturation.
+    pub(crate) fn add_residual_patch(predictor: &[u8; 16], residual: &[i16; 16]) -> [u8; 16] {
+        let p = pixel_lanes(predictor);
+        let lo = i16x8_add_sat(u16x8_extend_low_u8x16(p), load_i16x8(&residual[..8]));
+        let hi = i16x8_add_sat(u16x8_extend_high_u8x16(p), load_i16x8(&residual[8..]));
+        store_u8x16(u8x16_narrow_i16x8(lo, hi))
+    }
+
+    #[inline]
+    fn mul_cos_vec(value: v128) -> v128 {
+        i32x4_add(value, i32x4_shr(i32x4_mul(value, i32x4_splat(20091)), 16))
+    }
+
+    #[inline]
+    fn mul_sin_vec(value: v128) -> v128 {
+        i32x4_shr(i32x4_mul(value, i32x4_splat(35468)), 16)
+    }
+
+    #[inline]
+    fn transpose4x4(r0: v128, r1: v128, r2: v128, r3: v128) -> (v128, v128, v128, v128) {
+        let t0 = i32x4_shuffle::<0, 4, 1, 5>(r0, r1);
+        let t1 = i32x4_shuffle::<2, 6, 3, 7>(r0, r1);
+        let t2 = i32x4_shuffle::<0, 4, 1, 5>(r2, r3);
+        let t3 = i32x4_shuffle::<2, 6, 3, 7>(r2, r3);
+        (
+            i32x4_shuffle::<0, 1, 4, 5>(t0, t2),
+            i32x4_shuffle::<2, 3, 6, 7>(t0, t2),
+            i32x4_shuffle::<0, 1, 4, 5>(t1, t3),
+            i32x4_shuffle::<2, 3, 6, 7>(t1, t3),
+        )
+    }
+
+    #[inline]
+    fn load_i32x4(slice: &[i32]) -> v128 {
+        i32x4(slice[0], slice[1], slice[2], slice[3])
+    }
+
+    #[inline]
+    fn extract_i16_4(vec: v128) -> [i16; 4] {
+        [
+            i32x4_extract_lane::<0>(vec) as i16,
+            i32x4_extract_lane::<1>(vec) as i16,
+            i32x4_extract_lane::<2>(vec) as i16,
+            i32x4_extract_lane::<3>(vec) as i16,
+        ]
+    }
+
+    /// Decoder-equivalent SIMD inverse DCT matching RFC 6386 section 14.4 bit-for-bit.
+    pub(crate) fn inverse(coefficients: &[i32; 16]) -> [i16; 16] {
+        if coefficients[1..] == [0; 15] {
+            return [((coefficients[0] + 4) >> 3) as i16; 16];
+        }
+        let r0 = load_i32x4(&coefficients[0..4]);
+        let r1 = load_i32x4(&coefficients[4..8]);
+        let r2 = load_i32x4(&coefficients[8..12]);
+        let r3 = load_i32x4(&coefficients[12..16]);
+
+        // Vertical pass across all four columns simultaneously.
+        let a = i32x4_add(r0, r2);
+        let b = i32x4_sub(r0, r2);
+        let c = i32x4_sub(mul_sin_vec(r1), mul_cos_vec(r3));
+        let d = i32x4_add(mul_cos_vec(r1), mul_sin_vec(r3));
+        let m0 = i32x4_add(a, d);
+        let m1 = i32x4_add(b, c);
+        let m2 = i32x4_sub(b, c);
+        let m3 = i32x4_sub(a, d);
+
+        // Transpose so horizontal rows become column lanes, then run the second pass.
+        let (c0, c1, c2, c3) = transpose4x4(m0, m1, m2, m3);
+        let four = i32x4_splat(4);
+        let a = i32x4_add(i32x4_add(c0, c2), four);
+        let b = i32x4_add(i32x4_sub(c0, c2), four);
+        let c = i32x4_sub(mul_sin_vec(c1), mul_cos_vec(c3));
+        let d = i32x4_add(mul_cos_vec(c1), mul_sin_vec(c3));
+        let (o0, o1, o2, o3) = transpose4x4(
+            i32x4_shr(i32x4_add(a, d), 3),
+            i32x4_shr(i32x4_add(b, c), 3),
+            i32x4_shr(i32x4_sub(b, c), 3),
+            i32x4_shr(i32x4_sub(a, d), 3),
+        );
+        let [s0, s1, s2, s3] = [extract_i16_4(o0), extract_i16_4(o1), extract_i16_4(o2), extract_i16_4(o3)];
+        [
+            s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3], s2[0], s2[1], s2[2], s2[3],
+            s3[0], s3[1], s3[2], s3[3],
+        ]
+    }
 
     #[inline]
     fn pixel_lanes(pixels: &[u8; 16]) -> v128 {
@@ -151,10 +277,12 @@ mod simd {
     }
 }
 
+#[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
 #[inline]
 fn mul_cos(value: i32) -> i32 {
     value + ((value * 20091) >> 16)
 }
+#[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
 #[inline]
 fn mul_sin(value: i32) -> i32 {
     (value * 35468) >> 16
@@ -162,7 +290,16 @@ fn mul_sin(value: i32) -> i32 {
 
 /// Decoder-equivalent inverse DCT of dequantized natural-order coefficients.
 /// Caller must keep coefficients within the VP8 signed 16-bit decode domain.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 pub(crate) fn inverse(coefficients: &[i32; 16]) -> [i16; 16] {
+    if coefficients[1..] == [0; 15] {
+        return [((coefficients[0] + 4) >> 3) as i16; 16];
+    }
+    inverse_scalar(coefficients)
+}
+
+#[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
+fn inverse_scalar(coefficients: &[i32; 16]) -> [i16; 16] {
     let mut intermediate = [0i32; 16];
     let mut output = [0i16; 16];
     for column in 0..4 {
@@ -339,6 +476,43 @@ mod tests {
                     "index={index} sign={sign}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inverse_dc_only_and_patch_addition_match_scalar() {
+        assert_eq!(inverse(&[0; 16]), [0; 16]);
+        for dc in [-32_767, -1000, -5, -4, -1, 0, 1, 3, 4, 5, 1000, 32_767] {
+            let mut coeffs = [0; 16];
+            coeffs[0] = dc;
+            assert_eq!(inverse(&coeffs), inverse_scalar(&coeffs), "dc={dc}");
+        }
+        let predictor: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
+        let residual: [i16; 16] = [
+            -32_768, -500, -255, -1, 0, 1, 200, 32_767, 32_760, -300, 128, -128, 10, -10, 255,
+            -255,
+        ];
+        assert_eq!(
+            add_residual_patch(&predictor, &residual),
+            core::array::from_fn(|i| (i32::from(predictor[i]) + i32::from(residual[i])).clamp(0, 255) as u8)
+        );
+        for dc in [-32_768i16, -256, -1, 0, 1, 255, 32_767] {
+            assert_eq!(
+                add_dc_patch(&predictor, dc),
+                core::array::from_fn(|i| (i32::from(predictor[i]) + i32::from(dc)).clamp(0, 255) as u8)
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_matches_scalar_across_mixed_blocks() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200 {
+            let coeffs: [i32; 16] = core::array::from_fn(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 48) as i32 % 8193) - 4096
+            });
+            assert_eq!(inverse(&coeffs), inverse_scalar(&coeffs));
         }
     }
 

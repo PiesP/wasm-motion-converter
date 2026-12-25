@@ -308,6 +308,7 @@ function classifyFailure(error: unknown): Error {
 
 export class OwnedVp8Encoder {
   private api: Vp8Exports | undefined;
+  private responseWords: Uint32Array | undefined;
   private responseView: DataView | undefined;
   private readonly generation: number;
   private frame = 0;
@@ -355,46 +356,133 @@ export class OwnedVp8Encoder {
     return new Uint8Array(this.checkedBuffer(pointer, length), pointer, length);
   }
 
+  private checkResponseHeader(
+    api: Vp8Exports,
+    status: number,
+    pointer: number,
+    buffer: ArrayBuffer
+  ): Uint32Array | undefined {
+    if ((pointer & 3) === 0 && (buffer.byteLength & 3) === 0) {
+      let words = this.responseWords;
+      if (words?.buffer !== buffer) {
+        words = new Uint32Array(buffer);
+        this.responseWords = words;
+      }
+      const base = pointer >>> 2;
+      if (
+        words[base] !== ABI_VERSION ||
+        words[base + 1] !== status ||
+        words[base + 20] !== 0 ||
+        words[base + 21] !== 0 ||
+        words[base + 22] !== 0 ||
+        words[base + 23] !== 0
+      )
+        throw new OwnedVp8AbiError('Owned VP8 ABI response is inconsistent');
+      if (words[base + 2]! > 6 || words[base + 9]! !== api.memory.buffer.byteLength)
+        throw new OwnedVp8AbiError('Owned VP8 ABI phase or capacity is invalid');
+      return words;
+    }
+    return undefined;
+  }
+
   private record(status: number, checkTicket: boolean): ResponseRecord {
     const api = this.currentApi();
     const pointer = api.vp8_v2_response_ptr();
     const buffer = this.checkedBuffer(pointer, RESPONSE_BYTES);
     // The response can move within memory, and memory growth can replace the buffer.
-    if (this.responseView?.buffer !== buffer) this.responseView = new DataView(buffer);
-    const words = this.responseView;
-    const word = (index: number): number => words.getUint32(pointer + index * 4, true);
-    if (
-      word(0) !== ABI_VERSION ||
-      word(1) !== status ||
-      word(20) !== 0 ||
-      word(21) !== 0 ||
-      word(22) !== 0 ||
-      word(23) !== 0
-    )
-      throw new OwnedVp8AbiError('Owned VP8 ABI response is inconsistent');
-    const record: ResponseRecord = {
-      status,
-      phase: word(2),
-      generation: word(3),
-      frame: word(4),
-      inputPointer: word(5),
-      inputLength: word(6),
-      outputPointer: word(7),
-      outputLength: word(8),
-      actualCapacity: word(9),
-      admittedCapacity: word(10),
-      aggregateBytes: word(11),
-      stage: word(12),
-      progressDone: word(13),
-      progressTotal: word(14),
-      frameBytes: word(18),
-      hostOutputCopyBytes: word(19),
-    };
-    if (record.phase > 6 || record.actualCapacity !== api.memory.buffer.byteLength)
-      throw new OwnedVp8AbiError('Owned VP8 ABI phase or capacity is invalid');
+    const aligned = this.checkResponseHeader(api, status, pointer, buffer);
+    let record: ResponseRecord;
+    if (aligned !== undefined) {
+      const base = pointer >>> 2;
+      record = {
+        status,
+        phase: aligned[base + 2]!,
+        generation: aligned[base + 3]!,
+        frame: aligned[base + 4]!,
+        inputPointer: aligned[base + 5]!,
+        inputLength: aligned[base + 6]!,
+        outputPointer: aligned[base + 7]!,
+        outputLength: aligned[base + 8]!,
+        actualCapacity: aligned[base + 9]!,
+        admittedCapacity: aligned[base + 10]!,
+        aggregateBytes: aligned[base + 11]!,
+        stage: aligned[base + 12]!,
+        progressDone: aligned[base + 13]!,
+        progressTotal: aligned[base + 14]!,
+        frameBytes: aligned[base + 18]!,
+        hostOutputCopyBytes: aligned[base + 19]!,
+      };
+    } else {
+      if (this.responseView?.buffer !== buffer) this.responseView = new DataView(buffer);
+      const words = this.responseView;
+      const word = (index: number): number => words.getUint32(pointer + index * 4, true);
+      if (
+        word(0) !== ABI_VERSION ||
+        word(1) !== status ||
+        word(20) !== 0 ||
+        word(21) !== 0 ||
+        word(22) !== 0 ||
+        word(23) !== 0
+      )
+        throw new OwnedVp8AbiError('Owned VP8 ABI response is inconsistent');
+      record = {
+        status,
+        phase: word(2),
+        generation: word(3),
+        frame: word(4),
+        inputPointer: word(5),
+        inputLength: word(6),
+        outputPointer: word(7),
+        outputLength: word(8),
+        actualCapacity: word(9),
+        admittedCapacity: word(10),
+        aggregateBytes: word(11),
+        stage: word(12),
+        progressDone: word(13),
+        progressTotal: word(14),
+        frameBytes: word(18),
+        hostOutputCopyBytes: word(19),
+      };
+      if (record.phase > 6 || record.actualCapacity !== api.memory.buffer.byteLength)
+        throw new OwnedVp8AbiError('Owned VP8 ABI phase or capacity is invalid');
+    }
     if (checkTicket && (record.generation !== this.generation || record.frame !== this.frame))
       throw new OwnedVp8AbiError('Owned VP8 published a stale frame ticket');
     return record;
+  }
+
+  /** Fast path for WORKING responses: avoids allocating allowed arrays, closures, or ResponseRecord. */
+  private checkWorking(api: Vp8Exports): boolean | Promise<void> {
+    const pointer = api.vp8_v2_response_ptr();
+    const buffer = this.checkedBuffer(pointer, RESPONSE_BYTES);
+    const words = this.checkResponseHeader(api, WORKING, pointer, buffer);
+    if (words === undefined) {
+      const record = this.record(WORKING, true);
+      const pending = this.admit(record);
+      return pending !== undefined ? pending : false;
+    }
+    const base = pointer >>> 2;
+    if (words[base + 3]! !== this.generation || words[base + 4]! !== this.frame)
+      throw new OwnedVp8AbiError('Owned VP8 published a stale frame ticket');
+    const actualCapacity = words[base + 9]!;
+    const admittedCapacity = words[base + 10]!;
+    const aggregateBytes = words[base + 11]!;
+    const hostOutputCopyBytes = words[base + 19]!;
+    if (admittedCapacity !== this.reservedLinear || hostOutputCopyBytes !== this.reservedHostCopy) {
+      const pending = this.admit(this.record(WORKING, true));
+      return pending !== undefined ? pending : false;
+    }
+    if (
+      admittedCapacity > MAX_LINEAR_BYTES ||
+      aggregateBytes > MAX_AGGREGATE_BYTES ||
+      hostOutputCopyBytes > MAX_OUTPUT_BYTES ||
+      (admittedCapacity !== 0 && admittedCapacity % COPY_CHUNK_BYTES !== 0) ||
+      actualCapacity > admittedCapacity ||
+      actualCapacity > this.reservedLinear
+    )
+      throw new OwnedVp8MemoryAdmissionError('Owned VP8 exceeded admitted capacity');
+    this.observePhysicalCapacity(api);
+    return false;
   }
 
   private status(status: number, allowed: readonly number[], checkTicket = true): ResponseRecord {
@@ -486,16 +574,23 @@ export class OwnedVp8Encoder {
     this.observe(record);
   }
 
-  private yieldIfDue(deadline: { at: number }, stats: { yields: number }): void | Promise<void> {
-    this.active();
+  private yieldIfDue(
+    deadline: { at: number; countdown: number },
+    stats: { yields: number },
+    forceClockCheck = true
+  ): void | Promise<void> {
+    if (!forceClockCheck) {
+      if (--deadline.countdown > 0) return;
+      deadline.countdown = 16;
+    }
     if (performance.now() >= deadline.at) {
       return schedulerYield().then(() => {
         stats.yields++;
         deadline.at = performance.now() + TASK_BUDGET_MS;
+        deadline.countdown = 16;
         this.active();
       });
     }
-    this.active();
   }
 
   private dispose(): void {
@@ -507,6 +602,7 @@ export class OwnedVp8Encoder {
     } catch {
       // A trapped instance is already retired from use.
     } finally {
+      this.responseWords = undefined;
       this.responseView = undefined;
       this.api = undefined;
       this.retired = true;
@@ -536,7 +632,7 @@ export class OwnedVp8Encoder {
     let lease: 'none' | 'input' | 'output' = 'none';
     let steps = 0;
     const taskStats = { yields: 0 };
-    const deadline = { at: performance.now() + TASK_BUDGET_MS };
+    const deadline = { at: performance.now() + TASK_BUDGET_MS, countdown: 16 };
     try {
       const frozen = { ...settings };
       const sourceBuffer = pixels.buffer;
@@ -584,12 +680,20 @@ export class OwnedVp8Encoder {
       let record: ResponseRecord;
       for (;;) {
         this.active();
-        record = this.status(api.vp8_v2_reserve_step(this.generation, frame), [0, WORKING]);
+        const code = api.vp8_v2_reserve_step(this.generation, frame);
+        if (code === WORKING) {
+          const pending = this.checkWorking(api);
+          if (pending !== false) await pending;
+          const pendingYield = this.yieldIfDue(deadline, taskStats, false);
+          if (pendingYield !== undefined) await pendingYield;
+          continue;
+        }
+        record = this.status(code, [0, WORKING]);
         if (record.status === 0) lease = 'input';
         admission = this.admit(record);
         if (admission !== undefined) await admission;
         if (record.status === 0) break;
-        const pendingYield = this.yieldIfDue(deadline, taskStats);
+        const pendingYield = this.yieldIfDue(deadline, taskStats, false);
         if (pendingYield !== undefined) await pendingYield;
       }
       checkSource();
@@ -615,13 +719,21 @@ export class OwnedVp8Encoder {
 
       for (;;) {
         this.active();
-        record = this.status(api.vp8_v2_step(this.generation, frame), [WORKING, OUTPUT_READY]);
+        const code = api.vp8_v2_step(this.generation, frame);
         steps++;
+        if (code === WORKING) {
+          const pending = this.checkWorking(api);
+          if (pending !== false) await pending;
+          const pendingYield = this.yieldIfDue(deadline, taskStats, false);
+          if (pendingYield !== undefined) await pendingYield;
+          continue;
+        }
+        record = this.status(code, [WORKING, OUTPUT_READY]);
         if (record.status === OUTPUT_READY) lease = 'output';
         admission = this.admit(record); // The output plan is reserved before the following step.
         if (admission !== undefined) await admission;
         if (record.status === OUTPUT_READY) break;
-        const pendingYield = this.yieldIfDue(deadline, taskStats);
+        const pendingYield = this.yieldIfDue(deadline, taskStats, false);
         if (pendingYield !== undefined) await pendingYield;
       }
       if (

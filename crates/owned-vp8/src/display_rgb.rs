@@ -11,11 +11,19 @@ pub(super) struct Original<'a> {
     pub layout: u32,
 }
 
-impl Original<'_> {
-    fn at(self, x: usize, y: usize) -> [u8; 3] {
-        let bpp = if self.layout == 4 { 3 } else { 4 };
-        let offset = y * self.stride + x * bpp;
-        if matches!(self.layout, 0 | 2 | 4) {
+#[derive(Clone, Copy)]
+struct OriginalReader<'a> {
+    pixels: &'a [u8],
+    stride: usize,
+    bpp: usize,
+    rgb_order: bool,
+}
+
+impl OriginalReader<'_> {
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> [u8; 3] {
+        let offset = y * self.stride + x * self.bpp;
+        if self.rgb_order {
             [
                 self.pixels[offset],
                 self.pixels[offset + 1],
@@ -28,6 +36,23 @@ impl Original<'_> {
                 self.pixels[offset],
             ]
         }
+    }
+}
+
+impl<'a> Original<'a> {
+    #[inline]
+    fn reader(self) -> OriginalReader<'a> {
+        OriginalReader {
+            pixels: self.pixels,
+            stride: self.stride,
+            bpp: if self.layout == 4 { 3 } else { 4 },
+            rgb_order: matches!(self.layout, 0 | 2 | 4),
+        }
+    }
+
+    #[cfg(test)]
+    fn at(self, x: usize, y: usize) -> [u8; 3] {
+        self.reader().at(x, y)
     }
 }
 
@@ -435,6 +460,7 @@ impl Moment {
             cross: self.cross + other.cross,
         }
     }
+    #[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
     fn add(&mut self, source: u8, encoded: u8) {
         let a = i32::from(source);
         let b = i32::from(encoded);
@@ -445,6 +471,7 @@ impl Moment {
         self.cross += a * b;
     }
 
+    #[cfg(test)]
     fn replace(&mut self, source: u8, before: u8, after: u8) {
         let a = i32::from(source);
         let before = i32::from(before);
@@ -462,6 +489,103 @@ impl Moment {
         let numerator = (2 * s1 * s2 + 416) as f64 * (2 * covariance + 235_963) as f64;
         let denominator = (s1 * s1 + s2 * s2 + 416) as f64 * (variance + 235_963) as f64;
         (numerator / denominator) as f32 as f64
+    }
+}
+
+/// Compact delta over at most 64 pixels; fits i32 with wide margin.
+#[derive(Clone, Copy, Default)]
+struct MomentDelta {
+    encoded: i32,
+    encoded_sq: i32,
+    cross: i32,
+}
+
+impl MomentDelta {
+    #[inline]
+    fn add_replace(&mut self, source: u8, before: u8, after: u8) {
+        let a = i32::from(source);
+        let before = i32::from(before);
+        let after = i32::from(after);
+        let diff = after - before;
+        self.encoded += diff;
+        self.encoded_sq += after * after - before * before;
+        self.cross += a * diff;
+    }
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        self.encoded == 0 && self.encoded_sq == 0 && self.cross == 0
+    }
+
+    #[inline]
+    fn add_assign(&mut self, other: Self) {
+        self.encoded += other.encoded;
+        self.encoded_sq += other.encoded_sq;
+        self.cross += other.cross;
+    }
+
+    #[inline]
+    fn apply(self, base: Moment) -> Moment {
+        Moment {
+            source: base.source,
+            source_sq: base.source_sq,
+            encoded: base.encoded + self.encoded,
+            encoded_sq: base.encoded_sq + self.encoded_sq,
+            cross: base.cross + self.cross,
+        }
+    }
+}
+
+/// Tier 3 experiment: exact 4x4 block Moment accumulation via simd128 on wasm32.
+#[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
+fn block_moment_scalar(source: &[u8; 16], encoded: &[u8; 16]) -> Moment {
+    let mut moment = Moment::default();
+    for (&s, &e) in source.iter().zip(encoded.iter()) {
+        moment.add(s, e);
+    }
+    moment
+}
+
+fn block_moment(source: &[u8; 16], encoded: &[u8; 16]) -> Moment {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            i16x8_splat, i32x4_add, i32x4_dot_i16x8, i32x4_shuffle, u16x8_add,
+            u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u32x4, u32x4_extract_lane, v128,
+        };
+        #[inline]
+        fn load16(bytes: &[u8; 16]) -> v128 {
+            let w = bytes.as_chunks::<4>().0;
+            u32x4(
+                u32::from_le_bytes(w[0]),
+                u32::from_le_bytes(w[1]),
+                u32::from_le_bytes(w[2]),
+                u32::from_le_bytes(w[3]),
+            )
+        }
+        #[inline]
+        fn hsum(v: v128) -> i32 {
+            let p = i32x4_add(v, i32x4_shuffle::<2, 3, 0, 1>(v, v));
+            (u32x4_extract_lane::<0>(p) + u32x4_extract_lane::<1>(p)) as i32
+        }
+        let s = load16(source);
+        let e = load16(encoded);
+        let s_lo = u16x8_extend_low_u8x16(s);
+        let s_hi = u16x8_extend_high_u8x16(s);
+        let e_lo = u16x8_extend_low_u8x16(e);
+        let e_hi = u16x8_extend_high_u8x16(e);
+        let ones = i16x8_splat(1);
+        Moment {
+            source: hsum(i32x4_dot_i16x8(u16x8_add(s_lo, s_hi), ones)),
+            source_sq: hsum(i32x4_add(i32x4_dot_i16x8(s_lo, s_lo), i32x4_dot_i16x8(s_hi, s_hi))),
+            encoded: hsum(i32x4_dot_i16x8(u16x8_add(e_lo, e_hi), ones)),
+            encoded_sq: hsum(i32x4_add(i32x4_dot_i16x8(e_lo, e_lo), i32x4_dot_i16x8(e_hi, e_hi))),
+            cross: hsum(i32x4_add(i32x4_dot_i16x8(s_lo, e_lo), i32x4_dot_i16x8(s_hi, e_hi))),
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        block_moment_scalar(source, encoded)
     }
 }
 
@@ -581,7 +705,67 @@ impl<'a> CompleteFrame<'a> {
 
     // A profile trial owns a completed, filtered reconstruction. Keep the
     // objective in the visible RGB domain and bound each host step to pixels.
+    // Tier 3 experiment: hoisted original layout + direct 2x2 UV fast path.
     pub(super) fn squared_error_chunk(&self, start: usize, count: usize) -> u64 {
+        if count == 0 {
+            return 0;
+        }
+        let orig = self.original.reader();
+        let mut error = 0u64;
+        if self.height.is_multiple_of(2) {
+            let uv_stride = self.stride_y / 2;
+            let end = start + count;
+            let y_start = start / self.width;
+            let y_end = (end - 1) / self.width;
+            for y in y_start..=y_end {
+                let x_start = if y == y_start { start % self.width } else { 0 };
+                let x_end = if y == y_end {
+                    (end - 1) % self.width + 1
+                } else {
+                    self.width
+                };
+                let uv_row = (y / 2) * uv_stride;
+                let y_row = y * self.stride_y;
+                let mut x = x_start;
+                while x < x_end {
+                    let uv = uv_row + x / 2;
+                    let chroma = chroma_terms(i32::from(self.u[uv]), i32::from(self.v[uv]));
+                    let source = orig.at(x, y);
+                    let rendered = render_from_terms(self.y[y_row + x], chroma);
+                    for channel in 0..3 {
+                        let d = i32::from(source[channel]) - i32::from(rendered[channel]);
+                        error += (d * d) as u64;
+                    }
+                    if x.is_multiple_of(2) && x + 1 < x_end {
+                        let source = orig.at(x + 1, y);
+                        let rendered = render_from_terms(self.y[y_row + x + 1], chroma);
+                        for channel in 0..3 {
+                            let d = i32::from(source[channel]) - i32::from(rendered[channel]);
+                            error += (d * d) as u64;
+                        }
+                        x += 2;
+                    } else {
+                        x += 1;
+                    }
+                }
+            }
+            return error;
+        }
+        for pixel in start..start + count {
+            let x = pixel % self.width;
+            let y = pixel / self.width;
+            let source = orig.at(x, y);
+            let rendered = self.rendered(x, y);
+            for channel in 0..3 {
+                let difference = i32::from(source[channel]) - i32::from(rendered[channel]);
+                error += (difference * difference) as u64;
+            }
+        }
+        error
+    }
+
+    #[cfg(test)]
+    fn squared_error_chunk_scalar(&self, start: usize, count: usize) -> u64 {
         let mut error = 0u64;
         for pixel in start..start + count {
             let x = pixel % self.width;
@@ -702,15 +886,20 @@ impl CompleteScore {
             && frame.height.is_multiple_of(2)
             && self.columns == frame.width / 4
             && self.rows == frame.height / 4;
+        let orig = frame.original.reader();
         while self.next < end {
             let bx = self.next % self.columns;
             let by = self.next / self.columns;
-            let mut moments = [Moment::default(); 3];
+            let mut orig_samples = [[0u8; 16]; 3];
+            let mut rend_samples = [[0u8; 16]; 3];
+            let mut count = 0usize;
             let mut add_pixel = |x, y, rendered: [u8; 3]| {
-                let original = frame.original.at(x, y);
+                let original = orig.at(x, y);
                 for channel in 0..3 {
-                    moments[channel].add(original[channel], rendered[channel]);
+                    orig_samples[channel][count] = original[channel];
+                    rend_samples[channel][count] = rendered[channel];
                 }
+                count += 1;
             };
             if direct {
                 frame.visit_direct_metric_block(bx * 4, by * 4, add_pixel);
@@ -723,6 +912,11 @@ impl CompleteScore {
                     }
                 }
             }
+            let moments = [
+                block_moment(&orig_samples[0], &rend_samples[0]),
+                block_moment(&orig_samples[1], &rend_samples[1]),
+                block_moment(&orig_samples[2], &rend_samples[2]),
+            ];
             let index = (by % 2) * self.columns + bx;
             self.set_moment(index, moments);
             if bx > 0 && by > 0 {
@@ -844,6 +1038,7 @@ impl LocalCache {
             cache.vertical[y - y0] =
                 Axis::chroma(metric_sample(y, frame.height), frame.height, false, direct);
         }
+        let orig = frame.original.reader();
         if cache.direct {
             // The metric coordinates are unscaled and the window bounds are
             // multiples of four, so each aligned 2x2 group shares one UV pair.
@@ -861,7 +1056,7 @@ impl LocalCache {
                             luma,
                             u_sum,
                             v_sum,
-                            original: frame.original.at(px, py),
+                            original: orig.at(px, py),
                             baseline: render_from_terms(luma, chroma),
                         };
                     }
@@ -880,7 +1075,7 @@ impl LocalCache {
                         luma,
                         u_sum,
                         v_sum,
-                        original: frame.original.at(px, py),
+                        original: orig.at(px, py),
                         baseline: render(luma, u_sum, v_sum),
                     };
                 }
@@ -894,15 +1089,23 @@ impl LocalCache {
             let mut left = [Moment::default(); 3];
             let mut upper_left = left;
             for (bx, above) in previous_row[..columns].iter_mut().enumerate() {
-                let mut block = [Moment::default(); 3];
+                let mut orig_samples = [[0u8; 16]; 3];
+                let mut base_samples = [[0u8; 16]; 3];
                 for dy in 0..4 {
                     let offset = (by * 4 + dy) * 32 + bx * 4;
-                    for pixel in &cache.pixels[offset..offset + 4] {
-                        for (channel, moment) in block.iter_mut().enumerate() {
-                            moment.add(pixel.original[channel], pixel.baseline[channel]);
+                    for (dx, pixel) in cache.pixels[offset..offset + 4].iter().enumerate() {
+                        let i = dy * 4 + dx;
+                        for channel in 0..3 {
+                            orig_samples[channel][i] = pixel.original[channel];
+                            base_samples[channel][i] = pixel.baseline[channel];
                         }
                     }
                 }
+                let block = [
+                    block_moment(&orig_samples[0], &base_samples[0]),
+                    block_moment(&orig_samples[1], &base_samples[1]),
+                    block_moment(&orig_samples[2], &base_samples[2]),
+                ];
                 if bx > 0 && by > 0 {
                     cache.baseline[(by - 1) * 7 + bx - 1] = std::array::from_fn(|c| {
                         upper_left[c]
@@ -916,6 +1119,56 @@ impl LocalCache {
             }
         }
         cache
+    }
+
+    fn scatter_block_delta(
+        deltas: &mut [[MomentDelta; 2]],
+        w_cols: usize,
+        windows: WindowRange,
+        bx: usize,
+        by: usize,
+        block_delta: [MomentDelta; 2],
+    ) {
+        if block_delta[0].is_zero() && block_delta[1].is_zero() {
+            return;
+        }
+        let wx0 = bx.saturating_sub(1).max(windows.x0);
+        let wx1 = (bx + 1).min(windows.x1);
+        let wy0 = by.saturating_sub(1).max(windows.y0);
+        let wy1 = (by + 1).min(windows.y1);
+        for wy in wy0..wy1 {
+            let row = (wy - windows.y0) * w_cols;
+            for wx in wx0..wx1 {
+                let entry = &mut deltas[row + wx - windows.x0];
+                entry[0].add_assign(block_delta[0]);
+                entry[1].add_assign(block_delta[1]);
+            }
+        }
+    }
+
+    fn sum_delta_gain(
+        &self,
+        deltas: &[[MomentDelta; 2]],
+        w_cols: usize,
+        windows: WindowRange,
+        channels: [usize; 2],
+    ) -> f64 {
+        let mut gain = 0.0;
+        for wy in windows.y0..windows.y1 {
+            let delta_row = (wy - windows.y0) * w_cols;
+            let base_row = (wy - self.wy0) * 7;
+            for wx in windows.x0..windows.x1 {
+                let delta = deltas[delta_row + wx - windows.x0];
+                let base = &self.baseline[base_row + wx - self.wx0];
+                for i in 0..2 {
+                    if !delta[i].is_zero() {
+                        let ch = channels[i];
+                        gain += delta[i].apply(base[ch]).ssim() - base[ch].ssim();
+                    }
+                }
+            }
+        }
+        gain
     }
 
     // Return the unnormalized sum over affected windows and all three RGB
@@ -937,8 +1190,157 @@ impl LocalCache {
         let right = right.min((windows.x1 - 1) * 4 + 8);
         let top = top.max(windows.y0 * 4);
         let bottom = bottom.min((windows.y1 - 1) * 4 + 8);
+        let w_cols = windows.x1 - windows.x0;
+        let w_rows = windows.y1 - windows.y0;
         // For unscaled direct chroma the 8x8 footprint starts at a multiple
         // of eight. Window clipping can only remove pixels from this patch.
+        let direct = self.direct && bounds == frame.affected(change.bx, change.by);
+        // Changing U leaves red untouched. Changing V leaves blue untouched.
+        let channels = if change.plane == 0 { [1, 2] } else { [0, 1] };
+        let accumulate = |deltas: &mut [[MomentDelta; 2]]| {
+            let bx_start = left / 4;
+            let bx_end = (right - 1) / 4 + 1;
+            let by_start = top / 4;
+            let by_end = (bottom - 1) / 4 + 1;
+            if direct {
+                let tile = if change.plane == 0 {
+                    frame.tile_u
+                } else {
+                    frame.tile_v
+                };
+                let [c0, c1] = channels;
+                for by in by_start..by_end {
+                    let y_lo = (by * 4).max(top);
+                    let y_hi = (by * 4 + 4).min(bottom);
+                    for bx in bx_start..bx_end {
+                        let x_lo = (bx * 4).max(left);
+                        let x_hi = (bx * 4 + 4).min(right);
+                        let mut block_delta = [MomentDelta::default(); 2];
+                        for uy in (y_lo / 2)..=((y_hi - 1) / 2) {
+                            let qy0 = (uy * 2).max(y_lo);
+                            let qy1 = (uy * 2 + 2).min(y_hi);
+                            for ux in (x_lo / 2)..=((x_hi - 1) / 2) {
+                                let old = tile[(uy % 8) * 8 + (ux % 8)];
+                                let new = change.patch[(uy % 4) * 4 + (ux % 4)];
+                                if new == old {
+                                    continue;
+                                }
+                                let qx0 = (ux * 2).max(x_lo);
+                                let qx1 = (ux * 2 + 2).min(x_hi);
+                                let first = self.pixels[(qy0 - self.y0) * 32 + qx0 - self.x0];
+                                let (term0, term1) = if change.plane == 0 {
+                                    let u = i32::from(new) - 128;
+                                    let v = (first.v_sum >> 24) as i32 - 128;
+                                    (-25675 * u - 53279 * v, 132201 * u)
+                                } else {
+                                    let u = (first.u_sum >> 24) as i32 - 128;
+                                    let v = i32::from(new) - 128;
+                                    (104597 * v, -25675 * u - 53279 * v)
+                                };
+                                for py in qy0..qy1 {
+                                    let row_off = (py - self.y0) * 32;
+                                    for px in qx0..qx1 {
+                                        let pixel = self.pixels[row_off + (px - self.x0)];
+                                        let rounded_y =
+                                            76309 * (i32::from(pixel.luma) - 16) + (1 << 15);
+                                        let after0 = ((rounded_y + term0) >> 16).clamp(0, 255) as u8;
+                                        let after1 = ((rounded_y + term1) >> 16).clamp(0, 255) as u8;
+                                        if after0 != pixel.baseline[c0] {
+                                            block_delta[0].add_replace(
+                                                pixel.original[c0],
+                                                pixel.baseline[c0],
+                                                after0,
+                                            );
+                                        }
+                                        if after1 != pixel.baseline[c1] {
+                                            block_delta[1].add_replace(
+                                                pixel.original[c1],
+                                                pixel.baseline[c1],
+                                                after1,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Self::scatter_block_delta(deltas, w_cols, windows, bx, by, block_delta);
+                    }
+                }
+            } else {
+                let [c0, c1] = channels;
+                for by in by_start..by_end {
+                    let y_lo = (by * 4).max(top);
+                    let y_hi = (by * 4 + 4).min(bottom);
+                    for bx in bx_start..bx_end {
+                        let x_lo = (bx * 4).max(left);
+                        let x_hi = (bx * 4 + 4).min(right);
+                        let mut block_delta = [MomentDelta::default(); 2];
+                        for y in y_lo..y_hi {
+                            let row_off = (y - self.y0) * 32;
+                            let v_axis = self.vertical[y - self.y0];
+                            for x in x_lo..x_hi {
+                                let delta = frame.change_sum(
+                                    self.horizontal[x - self.x0],
+                                    v_axis,
+                                    change,
+                                );
+                                if delta == 0 {
+                                    continue;
+                                }
+                                let pixel = self.pixels[row_off + (x - self.x0)];
+                                let sums = if change.plane == 0 {
+                                    (pixel.u_sum + delta, pixel.v_sum)
+                                } else {
+                                    (pixel.u_sum, pixel.v_sum + delta)
+                                };
+                                let updated = render(pixel.luma, sums.0, sums.1);
+                                if updated[c0] != pixel.baseline[c0] {
+                                    block_delta[0].add_replace(
+                                        pixel.original[c0],
+                                        pixel.baseline[c0],
+                                        updated[c0],
+                                    );
+                                }
+                                if updated[c1] != pixel.baseline[c1] {
+                                    block_delta[1].add_replace(
+                                        pixel.original[c1],
+                                        pixel.baseline[c1],
+                                        updated[c1],
+                                    );
+                                }
+                            }
+                        }
+                        Self::scatter_block_delta(deltas, w_cols, windows, bx, by, block_delta);
+                    }
+                }
+            }
+        };
+        if w_cols * w_rows <= 9 {
+            let mut deltas = [[MomentDelta::default(); 2]; 9];
+            accumulate(&mut deltas[..w_cols * w_rows]);
+            self.sum_delta_gain(&deltas[..w_cols * w_rows], w_cols, windows, channels)
+        } else {
+            let mut deltas = [[MomentDelta::default(); 2]; 49];
+            accumulate(&mut deltas[..w_cols * w_rows]);
+            self.sum_delta_gain(&deltas[..w_cols * w_rows], w_cols, windows, channels)
+        }
+    }
+
+    #[cfg(test)]
+    fn score_scalar(
+        &self,
+        frame: &Frame<'_>,
+        change: Change<'_>,
+        bounds: (usize, usize, usize, usize),
+    ) -> f64 {
+        let Some(windows) = intersecting_windows(frame, bounds) else {
+            return 0.0;
+        };
+        let (left, right, top, bottom) = metric_bounds(frame, bounds);
+        let left = left.max(windows.x0 * 4);
+        let right = right.min((windows.x1 - 1) * 4 + 8);
+        let top = top.max(windows.y0 * 4);
+        let bottom = bottom.min((windows.y1 - 1) * 4 + 8);
         let direct = self.direct && bounds == frame.affected(change.bx, change.by);
         let tile = if change.plane == 0 {
             frame.tile_u
@@ -946,7 +1348,6 @@ impl LocalCache {
             frame.tile_v
         };
         let mut trial = self.baseline;
-        // Changing U leaves red untouched. Changing V leaves blue untouched.
         let channels = if change.plane == 0 { [1, 2] } else { [0, 1] };
         for y in top..bottom {
             for x in left..right {
@@ -982,11 +1383,12 @@ impl LocalCache {
                     for wx in wx0..wx1 {
                         let index = (wy - self.wy0) * 7 + wx - self.wx0;
                         for channel in channels {
-                            trial[index][channel].replace(
-                                pixel.original[channel],
-                                pixel.baseline[channel],
-                                updated[channel],
-                            );
+                            let a = i32::from(pixel.original[channel]);
+                            let before = i32::from(pixel.baseline[channel]);
+                            let after = i32::from(updated[channel]);
+                            trial[index][channel].encoded += after - before;
+                            trial[index][channel].encoded_sq += after * after - before * before;
+                            trial[index][channel].cross += a * (after - before);
                         }
                     }
                 }
@@ -1033,11 +1435,12 @@ impl LocalCache {
                     for wx in wx0..wx1 {
                         let index = (wy - self.wy0) * 7 + wx - self.wx0;
                         for channel in 0..3 {
-                            trial[index][channel].replace(
-                                pixel.original[channel],
-                                pixel.baseline[channel],
-                                updated[channel],
-                            );
+                            let a = i32::from(pixel.original[channel]);
+                            let before = i32::from(pixel.baseline[channel]);
+                            let after = i32::from(updated[channel]);
+                            trial[index][channel].encoded += after - before;
+                            trial[index][channel].encoded_sq += after * after - before * before;
+                            trial[index][channel].cross += a * (after - before);
                         }
                     }
                 }
@@ -2132,6 +2535,94 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn block_moment_matches_scalar_accumulation() {
+        let source: [u8; 16] = std::array::from_fn(|i| ((i * 17 + 5) & 255) as u8);
+        let encoded: [u8; 16] = std::array::from_fn(|i| (255 - (i * 13)) as u8);
+        assert_eq!(block_moment(&source, &encoded), block_moment_scalar(&source, &encoded));
+    }
+
+    #[test]
+    fn local_cache_score_and_complete_squared_error_are_bit_identical_to_scalar() {
+        for (width, height) in [(32usize, 32usize), (33, 32), (32, 31), (6, 6)] {
+            let stride_y = width.div_ceil(16) * 16;
+            let stride_uv = stride_y / 2;
+            let height_padded = height.div_ceil(16) * 16;
+            let len_y = stride_y * height_padded;
+            let len_uv = stride_uv * (height_padded / 2);
+            let orig: Vec<u8> = (0..width * height * 4)
+                .map(|i| ((i * 31 + 19) & 255) as u8)
+                .collect();
+            let src_y: Vec<u8> = (0..len_y).map(|i| ((i * 17 + 3) & 255) as u8).collect();
+            let src_u: Vec<u8> = (0..len_uv).map(|i| ((i * 23 + 71) & 255) as u8).collect();
+            let src_v: Vec<u8> = (0..len_uv).map(|i| ((i * 41 + 11) & 255) as u8).collect();
+            let rec_y: Vec<u8> = (0..len_y).map(|i| ((i * 19 + 5) & 255) as u8).collect();
+            let rec_u: Vec<u8> = (0..len_uv).map(|i| ((i * 29 + 67) & 255) as u8).collect();
+            let rec_v: Vec<u8> = (0..len_uv).map(|i| ((i * 43 + 13) & 255) as u8).collect();
+            let tile_y: [u8; 256] = std::array::from_fn(|i| ((i * 7 + 40) & 255) as u8);
+            let tile_u: [u8; 64] = std::array::from_fn(|i| ((i * 5 + 90) & 255) as u8);
+            let tile_v: [u8; 64] = std::array::from_fn(|i| ((i * 11 + 140) & 255) as u8);
+            let original = Original {
+                pixels: &orig,
+                stride: width * 4,
+                layout: 0,
+            };
+            let mx = if width >= 32 { 1 } else { 0 };
+            let my = if height >= 32 { 1 } else { 0 };
+            let frame = Frame {
+                width,
+                height,
+                stride_y,
+                original,
+                source_y: &src_y,
+                source_u: &src_u,
+                source_v: &src_v,
+                reconstructed_y: &rec_y,
+                reconstructed_u: &rec_u,
+                reconstructed_v: &rec_v,
+                tile_y: &tile_y,
+                tile_u: &tile_u,
+                tile_v: &tile_v,
+                mx,
+                my,
+            };
+            let cache = LocalCache::new(&frame);
+            let patch: [u8; 16] = std::array::from_fn(|i| ((i * 19 + 120) & 255) as u8);
+            for plane in 0..2 {
+                for by in 0..2 {
+                    for bx in 0..2 {
+                        let change = Change {
+                            plane,
+                            bx,
+                            by,
+                            patch: &patch,
+                        };
+                        let bounds = frame.affected(bx, by);
+                        let got = cache.score(&frame, change, bounds);
+                        let exp = cache.score_scalar(&frame, change, bounds);
+                        assert_eq!(
+                            got.to_bits(),
+                            exp.to_bits(),
+                            "w={width} h={height} plane={plane} bx={bx} by={by}"
+                        );
+                    }
+                }
+            }
+            let complete = CompleteFrame::checked(
+                width, height, stride_y, original, &rec_y, &rec_u, &rec_v,
+            )
+            .unwrap();
+            let total = width * height;
+            for (start, count) in [(0, total), (1, total - 1), (3, (total / 2).max(1))] {
+                assert_eq!(
+                    complete.squared_error_chunk(start, count),
+                    complete.squared_error_chunk_scalar(start, count),
+                    "w={width} h={height} start={start} count={count}"
+                );
             }
         }
     }

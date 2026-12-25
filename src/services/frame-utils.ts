@@ -274,6 +274,8 @@ async function copyFrameNative(
   }
 }
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
 function normalizeOpaqueRgba(
   buffer: Uint8Array,
   width: number,
@@ -282,6 +284,29 @@ function normalizeOpaqueRgba(
 ): void {
   const pixels = width * height;
   const swapsRedAndBlue = strategy === 'BGRA' || strategy === 'BGRX';
+  if (
+    IS_LITTLE_ENDIAN &&
+    pixels > 0 &&
+    buffer.byteOffset % Uint32Array.BYTES_PER_ELEMENT === 0 &&
+    buffer.byteLength >= pixels * 4
+  ) {
+    const words = new Uint32Array(buffer.buffer, buffer.byteOffset, pixels);
+    if (swapsRedAndBlue) {
+      for (let index = 0; index < pixels; index++) {
+        const value = words[index]!;
+        words[index] =
+          0xff00_0000 |
+          (value & 0x0000_ff00) |
+          ((value & 0x0000_00ff) << 16) |
+          ((value >>> 16) & 0x0000_00ff);
+      }
+    } else {
+      for (let index = 0; index < pixels; index++) {
+        words[index] = words[index]! | 0xff00_0000;
+      }
+    }
+    return;
+  }
   for (let index = 0; index < pixels; index++) {
     const offset = index * 4;
     if (swapsRedAndBlue) {
@@ -412,7 +437,12 @@ function convertImageData(
     validBytes
   );
   if (pixelFormat === 'rgb') return convertRGBAToRGB(rgba, width, height, 'RGBA');
-  for (let offset = 3; offset < validBytes; offset += 4) rgba[offset] = 255;
+  if (IS_LITTLE_ENDIAN && validBytes > 0 && rgba.byteOffset % Uint32Array.BYTES_PER_ELEMENT === 0) {
+    const words = new Uint32Array(rgba.buffer, rgba.byteOffset, validBytes >>> 2);
+    for (let index = 0; index < words.length; index++) words[index] = words[index]! | 0xff00_0000;
+  } else {
+    for (let offset = 3; offset < validBytes; offset += 4) rgba[offset] = 255;
+  }
   return rgba;
 }
 
@@ -452,11 +482,42 @@ export function convertRGBAToRGB(
   // Uint32Array requires a 4-byte-aligned byteOffset. Unaligned views are
   // valid input, so use the byte-wise path for them instead of throwing.
   if (needsBytes > 0 && src.byteOffset % Uint32Array.BYTES_PER_ELEMENT === 0) {
-    // Fast path: 4-byte-at-a-time Uint32 reads
+    // Fast path: 4-byte-at-a-time Uint32 reads, packing 4 pixels -> 3 u32 writes when aligned.
     const src32 = new Uint32Array(src.buffer, src.byteOffset, pixelCount);
+    let start = 0;
+    if (IS_LITTLE_ENDIAN && dst.byteOffset % Uint32Array.BYTES_PER_ELEMENT === 0) {
+      const quads = pixelCount >>> 2;
+      const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, quads * 3);
+      if (format === 'RGBA' || format === 'RGBX') {
+        for (let q = 0, s = 0, d = 0; q < quads; q++, s += 4, d += 3) {
+          const p0 = src32[s]!;
+          const p1 = src32[s + 1]!;
+          const p2 = src32[s + 2]!;
+          const p3 = src32[s + 3]!;
+          dst32[d] = (p0 & 0x00ff_ffff) | ((p1 & 0xff) << 24);
+          dst32[d + 1] = ((p1 >>> 8) & 0xffff) | ((p2 & 0xffff) << 16);
+          dst32[d + 2] = ((p2 >>> 16) & 0xff) | ((p3 & 0x00ff_ffff) << 8);
+        }
+      } else {
+        for (let q = 0, s = 0, d = 0; q < quads; q++, s += 4, d += 3) {
+          const r0 = src32[s]!;
+          const r1 = src32[s + 1]!;
+          const r2 = src32[s + 2]!;
+          const r3 = src32[s + 3]!;
+          const p0 = ((r0 & 0xff) << 16) | (r0 & 0xff00) | ((r0 >>> 16) & 0xff);
+          const p1 = ((r1 & 0xff) << 16) | (r1 & 0xff00) | ((r1 >>> 16) & 0xff);
+          const p2 = ((r2 & 0xff) << 16) | (r2 & 0xff00) | ((r2 >>> 16) & 0xff);
+          const p3 = ((r3 & 0xff) << 16) | (r3 & 0xff00) | ((r3 >>> 16) & 0xff);
+          dst32[d] = p0 | ((p1 & 0xff) << 24);
+          dst32[d + 1] = ((p1 >>> 8) & 0xffff) | ((p2 & 0xffff) << 16);
+          dst32[d + 2] = ((p2 >>> 16) & 0xff) | (p3 << 8);
+        }
+      }
+      start = quads << 2;
+    }
     if (format === 'RGBA' || format === 'RGBX') {
       // RGBA: R=byte0, G=byte1, B=byte2, A/X=byte3 (little-endian: 0xAABBGGRR in uint32)
-      for (let i = 0; i < pixelCount; i++) {
+      for (let i = start; i < pixelCount; i++) {
         const v = src32[i]!;
         const dstIdx = i * 3;
         dst[dstIdx] = v & 0xff; // R
@@ -465,7 +526,7 @@ export function convertRGBAToRGB(
       }
     } else {
       // BGRA/BGRX: B=byte0, G=byte1, R=byte2, A/X=byte3
-      for (let i = 0; i < pixelCount; i++) {
+      for (let i = start; i < pixelCount; i++) {
         const v = src32[i]!;
         const dstIdx = i * 3;
         dst[dstIdx] = (v >> 16) & 0xff; // R (from byte 2)
