@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
 import { OwnedGifWriter } from '@services/gif-owned-writer';
 import {
+  compileGifScalarModule,
   createGifScalarQuantizer,
   GifScalarAbiError,
   GifScalarLoadError,
@@ -1096,5 +1097,81 @@ describe('conversion-owned WASM glue', () => {
     );
     const input = new Uint8Array(1920 * 1080 * 4);
     expect(() => quantize(input, 64)).toThrow(GifScalarMemoryError);
+  });
+
+  it('precompiles without allocating memory and enforces admission before instantiation', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(wasmBytes, {
+          status: 200,
+          headers: { 'content-type': 'application/wasm' },
+        })
+    );
+    const compiled = compileGifScalarModule();
+    const order: string[] = [];
+    const quantize = await createGifScalarQuantizer(
+      (oldBytes, newBytes) => {
+        order.push(`admit:${oldBytes}:${newBytes}`);
+      },
+      (bytes) => {
+        order.push(`cap:${bytes}`);
+      },
+      undefined,
+      undefined,
+      compiled
+    );
+    expect(order[0]).toBe(`admit:0:${8 * 1024 * 1024}`);
+    expect(order[1]).toMatch(/^cap:\d+$/);
+    expect(
+      quantize(
+        rgba([
+          [10, 20, 30, 255],
+          [200, 210, 220, 255],
+        ]),
+        2
+      )
+    ).toEqual([
+      [10, 20, 30],
+      [200, 210, 220],
+    ]);
+
+    // Precompiled path rejects before awaiting/instantiating when memory admission fails.
+    await expect(
+      createGifScalarQuantizer(
+        () => {
+          throw new GifScalarMemoryError('budget exceeded');
+        },
+        () => {},
+        undefined,
+        undefined,
+        Promise.resolve(new WebAssembly.Module(wasmBytes))
+      )
+    ).rejects.toBeInstanceOf(GifScalarMemoryError);
+
+    // Precompiled path propagates abort and bad MIME failures cleanly.
+    const controller = new AbortController();
+    controller.abort();
+    await expect(compileGifScalarModule(controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(wasmBytes, {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        })
+    );
+    await expect(compileGifScalarModule()).rejects.toBeInstanceOf(GifScalarLoadError);
+    await expect(
+      createGifScalarQuantizer(
+        () => {},
+        () => {},
+        undefined,
+        undefined,
+        Promise.reject(new GifScalarLoadError('boom'))
+      )
+    ).rejects.toBeInstanceOf(GifScalarLoadError);
   });
 });

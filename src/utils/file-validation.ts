@@ -341,8 +341,15 @@ export async function validateVideoDuration(
   targetFormat: string,
   t: TFunction,
   fps?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  knownDurationMs?: number
 ): Promise<DurationValidationResult> {
+  if (signal?.aborted) {
+    throw new DOMException('Cancelled', 'AbortError');
+  }
+  if (knownDurationMs !== undefined && Number.isFinite(knownDurationMs) && knownDurationMs > 0) {
+    return assessVideoDuration(knownDurationMs, targetFormat, fps);
+  }
   try {
     // STEP 1: Extract video metadata
     const duration = await extractVideoDuration(file, signal);
