@@ -290,6 +290,35 @@ pub fn block_header(data: &[u8]) -> Result<(u64, i16, u8, usize), Error> {
     Ok((track, relative, flags, width + 3))
 }
 
+/// Source-relative `(offset, size)` ranges for frames inside an EBML block.
+/// Unlaced blocks stay on the stack with zero heap allocation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaceRanges {
+    Single((u64, u32)),
+    Multiple(Vec<(u64, u32)>),
+}
+
+impl LaceRanges {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multiple(ranges) => ranges.len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (u64, u32)> {
+        match self {
+            Self::Single(range) => std::slice::from_ref(range).iter(),
+            Self::Multiple(ranges) => ranges.iter(),
+        }
+    }
+}
+
 /// Returns source-relative offsets and lengths for each independently readable frame.
 /// The caller must request enough of the small lace header, never the full media payload.
 pub fn lace_ranges(
@@ -297,19 +326,20 @@ pub fn lace_ranges(
     body_size: u64,
     flags: u8,
     prefix: usize,
-) -> Result<Vec<(u64, u32)>, Error> {
+) -> Result<LaceRanges, Error> {
     let mode = (flags >> 1) & 3;
+    if mode == 0 {
+        let size = body_size.checked_sub(prefix as u64).ok_or(Error::Invalid)?;
+        if size == 0 || size > crate::PACKET_BUDGET as u64 {
+            return Err(Error::ResourceLimit);
+        }
+        return Ok(LaceRanges::Single((prefix as u64, size as u32)));
+    }
     let mut at = prefix;
-    let count = if mode == 0 {
-        1
-    } else {
-        let value = *header.get(at).ok_or(Error::Truncated)? as usize + 1;
-        at += 1;
-        value
-    };
+    let count = *header.get(at).ok_or(Error::Truncated)? as usize + 1;
+    at += 1;
     let mut sizes = Vec::with_capacity(count);
     match mode {
-        0 => {}
         1 => {
             for _ in 0..count - 1 {
                 let mut size = 0u64;
@@ -370,7 +400,7 @@ pub fn lace_ranges(
     if offset != body_size {
         return Err(Error::Invalid);
     }
-    Ok(out)
+    Ok(LaceRanges::Multiple(out))
 }
 
 #[cfg(test)]
@@ -387,19 +417,56 @@ mod tests {
     fn xiph_fixed_and_ebml_lace_ranges_are_bounded() {
         assert_eq!(
             lace_ranges(&[0x81, 0, 0, 0x02, 2, 5, 5], 22, 0x02, 4),
-            Ok(vec![(7, 5), (12, 5), (17, 5)])
+            Ok(LaceRanges::Multiple(vec![(7, 5), (12, 5), (17, 5)]))
         );
         assert_eq!(
             lace_ranges(&[0x81, 0, 0, 0x04, 2], 20, 0x04, 4),
-            Ok(vec![(5, 5), (10, 5), (15, 5)])
+            Ok(LaceRanges::Multiple(vec![(5, 5), (10, 5), (15, 5)]))
         );
         assert_eq!(
             lace_ranges(&[0x81, 0, 0, 0x06, 2, 0x85, 0xbf], 22, 0x06, 4),
-            Ok(vec![(7, 5), (12, 5), (17, 5)])
+            Ok(LaceRanges::Multiple(vec![(7, 5), (12, 5), (17, 5)]))
         );
         assert_eq!(
             lace_ranges(&[0x81, 0, 0, 0x02, 2, 5], 22, 0x02, 4),
             Err(Error::Truncated)
+        );
+    }
+
+    #[test]
+    fn unlaced_fast_path_matches_single_frame_bounds() {
+        let ok = lace_ranges(&[0x81, 0, 0, 0x00], 19, 0x00, 4).unwrap();
+        assert_eq!(ok, LaceRanges::Single((4, 15)));
+        assert_eq!(ok.len(), 1);
+        assert!(!ok.is_empty());
+        assert_eq!(ok.iter().copied().collect::<Vec<_>>(), vec![(4, 15)]);
+        assert_eq!(
+            lace_ranges(&[0x81, 0, 0, 0x80], 5, 0x80, 4),
+            Ok(LaceRanges::Single((4, 1)))
+        );
+        assert_eq!(
+            lace_ranges(&[0x81, 0, 0, 0x00], 4, 0x00, 4),
+            Err(Error::ResourceLimit)
+        );
+        assert_eq!(
+            lace_ranges(&[0x81, 0, 0, 0x00], 3, 0x00, 4),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            lace_ranges(
+                &[0x81, 0, 0, 0x00],
+                4 + crate::PACKET_BUDGET as u64 + 1,
+                0x00,
+                4
+            ),
+            Err(Error::ResourceLimit)
+        );
+        // Fixed-size lace with 1 frame produces the same offset/size tuple as unlaced.
+        let single_fixed = lace_ranges(&[0x81, 0, 0, 0x04, 0], 20, 0x04, 4).unwrap();
+        assert_eq!(single_fixed, LaceRanges::Multiple(vec![(5, 15)]));
+        assert_eq!(
+            single_fixed.iter().copied().collect::<Vec<_>>(),
+            ok.iter().map(|&(_, s)| (5, s)).collect::<Vec<_>>()
         );
     }
 
