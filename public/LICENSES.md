@@ -1487,7 +1487,7 @@ The declared Vite development dependency emits browser helpers in the production
 
 ### @voidzero-dev/vite-plus-core
 
-- **Version:** 8.4.4001
+- **Version:** 8.4.5000
 - **License:** MIT
 - **Repository:** https://github.com/voidzero-dev/vite-plus
 - **Purpose:** Build-generated Vite/Rolldown browser helpers
@@ -2779,7 +2779,7 @@ The declared Vite development dependency emits browser helpers in the production
     > ## magic-string
     > License: MIT
     > By: Rich Harris
-    > Repository: https://github.com/Rich-Harris/magic-string
+    > Repository: https://github.com/made-in-common/magic-string
     >
     > > Copyright 2018 Rich Harris
     > >
