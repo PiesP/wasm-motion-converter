@@ -166,12 +166,17 @@ export async function handleConvert(
   const metadata = videoMetadata();
 
   try {
+    const knownDurationMs =
+      metadata && Number.isFinite(metadata.duration) && metadata.duration > 0
+        ? metadata.duration * 1000
+        : undefined;
     const durationValidation = await validateVideoDuration(
       file,
       settings.format,
       t,
       metadata?.framerate,
-      intent.signal
+      intent.signal,
+      knownDurationMs
     );
     if (!intent.isActive()) return;
     const needsConfirmation = durationValidation.warnings.some(

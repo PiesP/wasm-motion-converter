@@ -17,6 +17,7 @@ import { demuxVideo } from '@services/demuxer-service';
 import { type EncoderFrameCounts, resolveCadencePolicy } from '@services/encoder-common';
 import { clearCanvasCache, resolveConversionDimensions } from '@services/frame-utils';
 import { encodeGif, type GifChunkSink } from '@services/gif-encoder-service';
+import { compileGifScalarModule } from '@services/gif-scalar-wasm';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import {
   discardOwnedVp8Module,
@@ -314,6 +315,11 @@ export async function runWorkerPipeline(
       discardOwnedVp8Module();
     assertMemoryBudget();
 
+    // Overlap GIF WASM fetch/compile (no linear memory) with demuxing.
+    const precompiledGifModule =
+      options.format === 'gif' ? compileGifScalarModule(signal) : undefined;
+    precompiledGifModule?.catch(() => undefined);
+
     // ── Demux Phase ────────────────────────────────────────────
     const demuxSpan = profiler?.begin('demuxing');
     const demuxResult = await demuxVideo(
@@ -434,6 +440,7 @@ export async function runWorkerPipeline(
           maxFrames: request.maxFrames,
           maxOutputBytes: gifSink ? options.maxOutputBytes : request.maxOutputBytes,
           assertAdditionalMemoryBytes: assertMemoryBudget,
+          precompiledModule: precompiledGifModule,
           onFrameDecoded: decodeProgressCb,
           onFrameEncoded: encodedProgressCb,
         },

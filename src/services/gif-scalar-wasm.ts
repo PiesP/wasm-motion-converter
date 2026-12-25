@@ -82,15 +82,7 @@ export interface GifScalarQuantizer {
   compress(indices: Uint8Array, depth: number): Uint8Array;
 }
 
-/** One module instance belongs to one encodeGif call on either existing route. */
-export async function createGifScalarQuantizer(
-  assertCapacity: (oldBytes: number, newBytes: number) => void,
-  setCapacity: (bytes: number) => void,
-  signal?: AbortSignal,
-  recordNativeReadback?: (milliseconds: number) => void
-): Promise<GifScalarQuantizer> {
-  // Instantiate may allocate its initial memory before its exports are visible.
-  assertCapacity(0, MAX_INITIAL_LINEAR_BYTES);
+async function fetchGifScalarWasm(signal?: AbortSignal): Promise<Response> {
   const assetUrl = new URL('./gif-scalar-quantizer.wasm', import.meta.url);
   let response: Response;
   try {
@@ -107,12 +99,49 @@ export async function createGifScalarQuantizer(
   ) {
     throw new GifScalarLoadError('GIF scalar WASM asset response is invalid');
   }
+  return response;
+}
 
-  let instance: WebAssembly.Instance;
+/** Compile without allocating linear memory so loading can overlap demuxing. */
+export async function compileGifScalarModule(signal?: AbortSignal): Promise<WebAssembly.Module> {
+  const response = await fetchGifScalarWasm(signal);
+  let module: WebAssembly.Module;
   try {
-    ({ instance } = await WebAssembly.instantiateStreaming(response, {}));
+    module = await WebAssembly.compileStreaming(response);
   } catch (error) {
-    throw new GifScalarLoadError('GIF scalar WASM instantiation failed', { cause: error });
+    if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
+    throw new GifScalarLoadError('GIF scalar WASM compilation failed', { cause: error });
+  }
+  if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
+  return module;
+}
+
+/** One module instance belongs to one encodeGif call on either existing route. */
+export async function createGifScalarQuantizer(
+  assertCapacity: (oldBytes: number, newBytes: number) => void,
+  setCapacity: (bytes: number) => void,
+  signal?: AbortSignal,
+  recordNativeReadback?: (milliseconds: number) => void,
+  precompiledModule?: Promise<WebAssembly.Module>
+): Promise<GifScalarQuantizer> {
+  // Instantiate may allocate its initial memory before its exports are visible.
+  assertCapacity(0, MAX_INITIAL_LINEAR_BYTES);
+  let instance: WebAssembly.Instance;
+  if (precompiledModule) {
+    const module = await precompiledModule;
+    if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
+    try {
+      instance = await WebAssembly.instantiate(module, {});
+    } catch (error) {
+      throw new GifScalarLoadError('GIF scalar WASM instantiation failed', { cause: error });
+    }
+  } else {
+    const response = await fetchGifScalarWasm(signal);
+    try {
+      ({ instance } = await WebAssembly.instantiateStreaming(response, {}));
+    } catch (error) {
+      throw new GifScalarLoadError('GIF scalar WASM instantiation failed', { cause: error });
+    }
   }
   if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
   const exports = instance.exports as unknown as Partial<QuantizerExports>;

@@ -60,6 +60,8 @@ export interface GifChunkSink {
 interface GifEncoderOptions extends BaseEncoderOptions {
   /** Assert the aggregate Worker budget using the GIF stream's live peak bytes. */
   assertAdditionalMemoryBytes?: ((additionalBytes: number) => void) | undefined;
+  /** Optional precompiled GIF quantizer module whose fetch overlapped demuxing. */
+  precompiledModule?: Promise<WebAssembly.Module> | undefined;
 }
 
 const GIF_MIN_FRAME_DELAY_CS = GIF_MIN_FRAME_DELAY_MS / 10;
@@ -291,7 +293,8 @@ export async function encodeGif(
           opts.profileOperation?.('pixelCopy', milliseconds);
           opts.profileCopyPath?.('RGBX');
         }
-      : undefined
+      : undefined,
+    opts.precompiledModule
   );
   // A refused prospective reservation keeps the entire conversion on the
   // existing JS-index route. A failed actual growth remains terminal.

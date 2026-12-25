@@ -175,4 +175,52 @@ describe('validateVideoDuration', () => {
     expect(video.src).toBe('');
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:validation-test');
   });
+
+  it('reuses valid knownDurationMs without creating a video element', async () => {
+    const createElement = vi.spyOn(document, 'createElement');
+    await expect(
+      validateVideoDuration(new File(['x'], 'video.bin'), 'gif', t, 24, undefined, 5000)
+    ).resolves.toMatchObject({
+      valid: true,
+      duration: 5000,
+      estimatedFrames: 120,
+      warnings: [],
+    });
+    expect(createElement).not.toHaveBeenCalled();
+
+    const webp = await validateVideoDuration(
+      new File(['x'], 'video.bin'),
+      'webp',
+      t,
+      30,
+      undefined,
+      901_000
+    );
+    expect(webp.warnings).toHaveLength(2);
+    expect(createElement).not.toHaveBeenCalled();
+    createElement.mockRestore();
+  });
+
+  it('honors pre-aborted signal even when knownDurationMs is provided', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      validateVideoDuration(new File(['x'], 'video.bin'), 'gif', t, 24, controller.signal, 5000)
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('falls back to video metadata extraction for invalid knownDurationMs', async () => {
+    for (const invalid of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const promise = validateVideoDuration(
+        new File(['x'], 'video.bin'),
+        'gif',
+        t,
+        24,
+        undefined,
+        invalid
+      );
+      video.onloadedmetadata?.();
+      await expect(promise).resolves.toMatchObject({ valid: true, duration: 5000 });
+    }
+  });
 });
