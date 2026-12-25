@@ -30,7 +30,8 @@ impl<'a> PaletteSearch<'a> {
         // Missing lanes use 1024 so their squared distance exceeds every valid color.
         let mut groups = [[i32x4_splat(0); 2]; 64];
         for (entry, colors) in groups.iter_mut().zip(packed.chunks(12)) {
-            let lane = |at: usize, ch: usize| colors.get(at * 3 + ch).map_or(1024, |&n| i16::from(n));
+            let lane =
+                |at: usize, ch: usize| colors.get(at * 3 + ch).map_or(1024, |&n| i16::from(n));
             entry[0] = i16x8(
                 lane(0, 0),
                 lane(0, 1),
@@ -41,16 +42,7 @@ impl<'a> PaletteSearch<'a> {
                 lane(3, 0),
                 lane(3, 1),
             );
-            entry[1] = i16x8(
-                lane(0, 2),
-                0,
-                lane(1, 2),
-                0,
-                lane(2, 2),
-                0,
-                lane(3, 2),
-                0,
-            );
+            entry[1] = i16x8(lane(0, 2), 0, lane(1, 2), 0, lane(2, 2), 0, lane(3, 2), 0);
         }
         Self { packed, groups }
     }

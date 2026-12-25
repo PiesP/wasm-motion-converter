@@ -345,17 +345,18 @@ fn apply_bayer_dither(rgba: &mut [u8], width: usize, strength: u32) {
             }
         }
         let offsets = &row_offsets[ry];
-        let (scalar_tail, phase_start) = if let Some((first_half, rest)) = tail.split_at_mut_checked(16) {
-            // SAFETY: first_half is exactly 16 bytes.
-            unsafe {
-                let ptr = first_half.as_mut_ptr();
-                let v0 = v128_load(ptr.cast());
-                v128_store(ptr.cast(), u8x16_sub_sat(u8x16_add_sat(v0, pos0), neg0));
-            }
-            (rest, 4)
-        } else {
-            (tail, 0)
-        };
+        let (scalar_tail, phase_start) =
+            if let Some((first_half, rest)) = tail.split_at_mut_checked(16) {
+                // SAFETY: first_half is exactly 16 bytes.
+                unsafe {
+                    let ptr = first_half.as_mut_ptr();
+                    let v0 = v128_load(ptr.cast());
+                    v128_store(ptr.cast(), u8x16_sub_sat(u8x16_add_sat(v0, pos0), neg0));
+                }
+                (rest, 4)
+            } else {
+                (tail, 0)
+            };
         for (px, &d) in scalar_tail
             .as_chunks_mut::<4>()
             .0
