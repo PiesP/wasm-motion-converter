@@ -85,7 +85,7 @@
     "@types/node": "26.6.12",
     "@vitest/browser-playwright": "catalog:",
     "@vitest/coverage-v8": "catalog:",
-    "cf": "1.2.0",
+    "cf": "1.4.0",
     "gifenc": "1.0.3",
     "magic-string": "1.5.1",
     "mediabunny": "1.66.5",
