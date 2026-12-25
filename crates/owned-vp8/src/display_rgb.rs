@@ -577,10 +577,19 @@ fn block_moment(source: &[u8; 16], encoded: &[u8; 16]) -> Moment {
         let ones = i16x8_splat(1);
         Moment {
             source: hsum(i32x4_dot_i16x8(u16x8_add(s_lo, s_hi), ones)),
-            source_sq: hsum(i32x4_add(i32x4_dot_i16x8(s_lo, s_lo), i32x4_dot_i16x8(s_hi, s_hi))),
+            source_sq: hsum(i32x4_add(
+                i32x4_dot_i16x8(s_lo, s_lo),
+                i32x4_dot_i16x8(s_hi, s_hi),
+            )),
             encoded: hsum(i32x4_dot_i16x8(u16x8_add(e_lo, e_hi), ones)),
-            encoded_sq: hsum(i32x4_add(i32x4_dot_i16x8(e_lo, e_lo), i32x4_dot_i16x8(e_hi, e_hi))),
-            cross: hsum(i32x4_add(i32x4_dot_i16x8(s_lo, e_lo), i32x4_dot_i16x8(s_hi, e_hi))),
+            encoded_sq: hsum(i32x4_add(
+                i32x4_dot_i16x8(e_lo, e_lo),
+                i32x4_dot_i16x8(e_hi, e_hi),
+            )),
+            cross: hsum(i32x4_add(
+                i32x4_dot_i16x8(s_lo, e_lo),
+                i32x4_dot_i16x8(s_hi, e_hi),
+            )),
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1243,8 +1252,10 @@ impl LocalCache {
                                         let pixel = self.pixels[row_off + (px - self.x0)];
                                         let rounded_y =
                                             76309 * (i32::from(pixel.luma) - 16) + (1 << 15);
-                                        let after0 = ((rounded_y + term0) >> 16).clamp(0, 255) as u8;
-                                        let after1 = ((rounded_y + term1) >> 16).clamp(0, 255) as u8;
+                                        let after0 =
+                                            ((rounded_y + term0) >> 16).clamp(0, 255) as u8;
+                                        let after1 =
+                                            ((rounded_y + term1) >> 16).clamp(0, 255) as u8;
                                         if after0 != pixel.baseline[c0] {
                                             block_delta[0].add_replace(
                                                 pixel.original[c0],
@@ -1279,11 +1290,8 @@ impl LocalCache {
                             let row_off = (y - self.y0) * 32;
                             let v_axis = self.vertical[y - self.y0];
                             for x in x_lo..x_hi {
-                                let delta = frame.change_sum(
-                                    self.horizontal[x - self.x0],
-                                    v_axis,
-                                    change,
-                                );
+                                let delta =
+                                    frame.change_sum(self.horizontal[x - self.x0], v_axis, change);
                                 if delta == 0 {
                                     continue;
                                 }
@@ -2543,7 +2551,10 @@ mod tests {
     fn block_moment_matches_scalar_accumulation() {
         let source: [u8; 16] = std::array::from_fn(|i| ((i * 17 + 5) & 255) as u8);
         let encoded: [u8; 16] = std::array::from_fn(|i| (255 - (i * 13)) as u8);
-        assert_eq!(block_moment(&source, &encoded), block_moment_scalar(&source, &encoded));
+        assert_eq!(
+            block_moment(&source, &encoded),
+            block_moment_scalar(&source, &encoded)
+        );
     }
 
     #[test]
@@ -2612,10 +2623,9 @@ mod tests {
                     }
                 }
             }
-            let complete = CompleteFrame::checked(
-                width, height, stride_y, original, &rec_y, &rec_u, &rec_v,
-            )
-            .unwrap();
+            let complete =
+                CompleteFrame::checked(width, height, stride_y, original, &rec_y, &rec_u, &rec_v)
+                    .unwrap();
             let total = width * height;
             for (start, count) in [(0, total), (1, total - 1), (3, (total / 2).max(1))] {
                 assert_eq!(

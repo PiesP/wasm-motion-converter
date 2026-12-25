@@ -1247,8 +1247,8 @@ fn squared_error<const N: usize, const LEN: usize>(
         let mut result = 0u64;
         for row in 0..N {
             for col in 0..N {
-                let diff =
-                    i32::from(source[(y + row) * stride + x + col]) - i32::from(tile[row * N + col]);
+                let diff = i32::from(source[(y + row) * stride + x + col])
+                    - i32::from(tile[row * N + col]);
                 result += (diff * diff) as u64;
             }
         }
@@ -16820,7 +16820,9 @@ mod tests {
     #[test]
     fn squared_error_matches_scalar_reference() {
         let stride = 20;
-        let source: Vec<u8> = (0..stride * 20).map(|i| ((i * 37 + 13) & 255) as u8).collect();
+        let source: Vec<u8> = (0..stride * 20)
+            .map(|i| ((i * 37 + 13) & 255) as u8)
+            .collect();
         let tile16: [u8; 256] = std::array::from_fn(|i| ((i * 53 + 7) & 255) as u8);
         let tile8: [u8; 64] = std::array::from_fn(|i| ((i * 29 + 91) & 255) as u8);
         assert_eq!(

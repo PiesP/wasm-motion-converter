@@ -179,10 +179,30 @@ impl Method4Matrix {
                 i32x4_min, i32x4_mul, i32x4_neg, i32x4_splat, u32x4_gt, u32x4_shr, v128_any_true,
                 v128_bitselect, v128_or,
             };
-            let v0 = i32x4(coefficients[0], coefficients[1], coefficients[2], coefficients[3]);
-            let v1 = i32x4(coefficients[4], coefficients[5], coefficients[6], coefficients[7]);
-            let v2 = i32x4(coefficients[8], coefficients[9], coefficients[10], coefficients[11]);
-            let v3 = i32x4(coefficients[12], coefficients[13], coefficients[14], coefficients[15]);
+            let v0 = i32x4(
+                coefficients[0],
+                coefficients[1],
+                coefficients[2],
+                coefficients[3],
+            );
+            let v1 = i32x4(
+                coefficients[4],
+                coefficients[5],
+                coefficients[6],
+                coefficients[7],
+            );
+            let v2 = i32x4(
+                coefficients[8],
+                coefficients[9],
+                coefficients[10],
+                coefficients[11],
+            );
+            let v3 = i32x4(
+                coefficients[12],
+                coefficients[13],
+                coefficients[14],
+                coefficients[15],
+            );
             let a0 = i32x4_abs(v0);
             let a1 = i32x4_abs(v1);
             let a2 = i32x4_abs(v2);
@@ -196,7 +216,10 @@ impl Method4Matrix {
             let ac_limit = i32x4_splat(self.ac.level_limit as i32);
             let zero = i32x4_splat(0);
             let quant_quad = |val: _, abs_val: _, s0: u8, s1: u8, s2: u8, s3: u8| {
-                let mag = i32x4_add(abs_val, i32x4(i32::from(s0), i32::from(s1), i32::from(s2), i32::from(s3)));
+                let mag = i32x4_add(
+                    abs_val,
+                    i32x4(i32::from(s0), i32::from(s1), i32::from(s2), i32::from(s3)),
+                );
                 let scaled = i32x4_add(i32x4_mul(mag, ac_recip), ac_bias);
                 let lvl = i32x4_min(u32x4_shr(scaled, MATRIX_PRECISION), ac_limit);
                 v128_bitselect(i32x4_neg(lvl), lvl, i32x4_lt(val, zero))
@@ -351,8 +374,22 @@ mod tests {
                     matrix.quantize_block(&bounded, Some(-7))
                 );
                 let out_of_domain: [i32; 16] = [
-                    i32::MIN, -4097, 4097, i32::MAX, 0, 1, -1, 4096, -4096, 100, -100, 200, -200,
-                    300, -300, 400,
+                    i32::MIN,
+                    -4097,
+                    4097,
+                    i32::MAX,
+                    0,
+                    1,
+                    -1,
+                    4096,
+                    -4096,
+                    100,
+                    -100,
+                    200,
+                    -200,
+                    300,
+                    -300,
+                    400,
                 ];
                 assert_eq!(
                     matrix.quantize_transform_block(&out_of_domain, None),

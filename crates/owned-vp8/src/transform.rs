@@ -74,10 +74,10 @@ pub(crate) fn add_residual_patch(predictor: &[u8; 16], residual: &[i16; 16]) -> 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod simd {
     use core::arch::wasm32::{
-        i16x8, i16x8_add, i16x8_add_sat, i16x8_narrow_i32x4, i16x8_shuffle, i16x8_splat,
-        i16x8_sub, i32x4, i32x4_add, i32x4_dot_i16x8, i32x4_extract_lane, i32x4_mul, i32x4_ne,
-        i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub, u16x8_extend_high_u8x16,
-        u16x8_extend_low_u8x16, u32x4, u32x4_extract_lane, u8x16_narrow_i16x8, v128, v128_and,
+        i16x8, i16x8_add, i16x8_add_sat, i16x8_narrow_i32x4, i16x8_shuffle, i16x8_splat, i16x8_sub,
+        i32x4, i32x4_add, i32x4_dot_i16x8, i32x4_extract_lane, i32x4_mul, i32x4_ne, i32x4_shr,
+        i32x4_shuffle, i32x4_splat, i32x4_sub, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16,
+        u32x4, u32x4_extract_lane, u8x16_narrow_i16x8, v128, v128_and,
     };
 
     #[inline]
@@ -187,7 +187,12 @@ mod simd {
             i32x4_shr(i32x4_sub(b, c), 3),
             i32x4_shr(i32x4_sub(a, d), 3),
         );
-        let [s0, s1, s2, s3] = [extract_i16_4(o0), extract_i16_4(o1), extract_i16_4(o2), extract_i16_4(o3)];
+        let [s0, s1, s2, s3] = [
+            extract_i16_4(o0),
+            extract_i16_4(o1),
+            extract_i16_4(o2),
+            extract_i16_4(o3),
+        ];
         [
             s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3], s2[0], s2[1], s2[2], s2[3],
             s3[0], s3[1], s3[2], s3[3],
@@ -489,17 +494,20 @@ mod tests {
         }
         let predictor: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
         let residual: [i16; 16] = [
-            -32_768, -500, -255, -1, 0, 1, 200, 32_767, 32_760, -300, 128, -128, 10, -10, 255,
-            -255,
+            -32_768, -500, -255, -1, 0, 1, 200, 32_767, 32_760, -300, 128, -128, 10, -10, 255, -255,
         ];
         assert_eq!(
             add_residual_patch(&predictor, &residual),
-            core::array::from_fn(|i| (i32::from(predictor[i]) + i32::from(residual[i])).clamp(0, 255) as u8)
+            core::array::from_fn(
+                |i| (i32::from(predictor[i]) + i32::from(residual[i])).clamp(0, 255) as u8
+            )
         );
         for dc in [-32_768i16, -256, -1, 0, 1, 255, 32_767] {
             assert_eq!(
                 add_dc_patch(&predictor, dc),
-                core::array::from_fn(|i| (i32::from(predictor[i]) + i32::from(dc)).clamp(0, 255) as u8)
+                core::array::from_fn(
+                    |i| (i32::from(predictor[i]) + i32::from(dc)).clamp(0, 255) as u8
+                )
             );
         }
     }
