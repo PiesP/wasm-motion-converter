@@ -271,25 +271,124 @@ pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength
     let rgba =
         unsafe { core::slice::from_raw_parts_mut(input_start() as *mut u8, input_len as usize) };
     if strength != 0 {
-        // The largest signed offset is in -127..=123. Bias it once per
-        // phase so all three channels use the same saturation table.
-        let clamp = core::array::from_fn::<_, 512, _>(|i| (i as i32 - 128).clamp(0, 255) as u8);
-        let offsets = BAYER_8X8.map(|b| (128 + i32::from(b - 32) * strength as i32 / 64) as usize);
-        for (y, row) in rgba.chunks_exact_mut(width as usize * 4).enumerate() {
-            let phases = &offsets[(y & 7) * 8..(y & 7) * 8 + 8];
-            for block in row.chunks_mut(8 * 4) {
-                for (px, &offset) in block.as_chunks_mut::<4>().0.iter_mut().zip(phases) {
-                    if offset != 128 {
-                        for c in &mut px[..3] {
-                            *c = clamp[usize::from(*c) + offset];
-                        }
+        apply_bayer_dither(rgba, width as usize, strength);
+    }
+    state.input_prepared = true;
+    0
+}
+
+#[cfg(target_feature = "simd128")]
+fn apply_bayer_dither(rgba: &mut [u8], width: usize, strength: u32) {
+    use core::arch::wasm32::{u32x4, u8x16_add_sat, u8x16_sub_sat, v128, v128_load, v128_store};
+
+    let pack_rgb = |v: u8| u32::from_le_bytes([v, v, v, 0]);
+    let mut row_pos = [[v128_zero(); 2]; 8];
+    let mut row_neg = [[v128_zero(); 2]; 8];
+    let mut row_offsets = [[0i32; 8]; 8];
+    for ry in 0..8 {
+        let mut p = [0u8; 8];
+        let mut n = [0u8; 8];
+        for rx in 0..8 {
+            let d = i32::from(BAYER_8X8[ry * 8 + rx] - 32) * strength as i32 / 64;
+            row_offsets[ry][rx] = d;
+            p[rx] = d.max(0) as u8;
+            n[rx] = (-d).max(0) as u8;
+        }
+        row_pos[ry][0] = u32x4(
+            pack_rgb(p[0]),
+            pack_rgb(p[1]),
+            pack_rgb(p[2]),
+            pack_rgb(p[3]),
+        );
+        row_pos[ry][1] = u32x4(
+            pack_rgb(p[4]),
+            pack_rgb(p[5]),
+            pack_rgb(p[6]),
+            pack_rgb(p[7]),
+        );
+        row_neg[ry][0] = u32x4(
+            pack_rgb(n[0]),
+            pack_rgb(n[1]),
+            pack_rgb(n[2]),
+            pack_rgb(n[3]),
+        );
+        row_neg[ry][1] = u32x4(
+            pack_rgb(n[4]),
+            pack_rgb(n[5]),
+            pack_rgb(n[6]),
+            pack_rgb(n[7]),
+        );
+    }
+
+    #[inline(always)]
+    fn v128_zero() -> v128 {
+        u32x4(0, 0, 0, 0)
+    }
+
+    for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
+        let ry = y & 7;
+        let [pos0, pos1] = row_pos[ry];
+        let [neg0, neg1] = row_neg[ry];
+        let (blocks, tail) = row.as_chunks_mut::<32>();
+        for block in blocks {
+            // SAFETY: block holds 32 bytes (two 16-byte v128 vectors). wasm32
+            // v128_load / v128_store accept arbitrary byte alignment.
+            unsafe {
+                let ptr = block.as_mut_ptr();
+                let v0 = v128_load(ptr.cast());
+                let v1 = v128_load(ptr.add(16).cast());
+                v128_store(ptr.cast(), u8x16_sub_sat(u8x16_add_sat(v0, pos0), neg0));
+                v128_store(
+                    ptr.add(16).cast(),
+                    u8x16_sub_sat(u8x16_add_sat(v1, pos1), neg1),
+                );
+            }
+        }
+        let offsets = &row_offsets[ry];
+        let (scalar_tail, phase_start) = if let Some((first_half, rest)) = tail.split_at_mut_checked(16) {
+            // SAFETY: first_half is exactly 16 bytes.
+            unsafe {
+                let ptr = first_half.as_mut_ptr();
+                let v0 = v128_load(ptr.cast());
+                v128_store(ptr.cast(), u8x16_sub_sat(u8x16_add_sat(v0, pos0), neg0));
+            }
+            (rest, 4)
+        } else {
+            (tail, 0)
+        };
+        for (px, &d) in scalar_tail
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&offsets[phase_start..])
+        {
+            if d != 0 {
+                for c in &mut px[..3] {
+                    *c = (i32::from(*c) + d).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_feature = "simd128"))]
+fn apply_bayer_dither(rgba: &mut [u8], width: usize, strength: u32) {
+    // The largest signed offset is in -127..=123. Bias it once per
+    // phase so all three channels use the same saturation table.
+    let clamp = core::array::from_fn::<_, 512, _>(|i| (i as i32 - 128).clamp(0, 255) as u8);
+    let offsets = BAYER_8X8.map(|b| (128 + i32::from(b - 32) * strength as i32 / 64) as usize);
+    for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
+        let phases = &offsets[(y & 7) * 8..(y & 7) * 8 + 8];
+        for block in row.chunks_mut(8 * 4) {
+            for (px, &offset) in block.as_chunks_mut::<4>().0.iter_mut().zip(phases) {
+                if offset != 128 {
+                    for c in &mut px[..3] {
+                        *c = clamp[usize::from(*c) + offset];
                     }
                 }
             }
         }
     }
-    state.input_prepared = true;
-    0
 }
 
 #[no_mangle]
@@ -480,12 +579,24 @@ pub extern "C" fn same_retained_pixels(first: u32, second: u32) -> i32 {
     let (Some(a_ptr), Some(b_ptr)) = (retained_ptr(a, pixels), retained_ptr(b, pixels)) else {
         return -1;
     };
-    for pixel in 0..pixels {
-        let a_index = unsafe { *((a_ptr + pixel) as *const u8) } as usize;
-        let b_index = unsafe { *((b_ptr + pixel) as *const u8) } as usize;
-        if a_index >= state.retained[a].palette_len as usize
-            || b_index >= state.retained[b].palette_len as usize
-        {
+    let a_len = state.retained[a].palette_len as usize;
+    let b_len = state.retained[b].palette_len as usize;
+    let a_slice = unsafe { core::slice::from_raw_parts(a_ptr as *const u8, pixels) };
+    let b_slice = unsafe { core::slice::from_raw_parts(b_ptr as *const u8, pixels) };
+    if a_len == b_len
+        && state.retained[a].palette[..a_len * 3] == state.retained[b].palette[..b_len * 3]
+        && a_slice == b_slice
+    {
+        return if a_slice.iter().all(|&index| usize::from(index) < a_len) {
+            1
+        } else {
+            -1
+        };
+    }
+    for (&a_raw, &b_raw) in a_slice.iter().zip(b_slice) {
+        let a_index = usize::from(a_raw);
+        let b_index = usize::from(b_raw);
+        if a_index >= a_len || b_index >= b_len {
             return -1;
         }
         if state.retained[a].palette[a_index * 3..a_index * 3 + 3]
@@ -527,6 +638,7 @@ pub extern "C" fn remap_retained_global(handle: u32) -> i32 {
         return 0;
     }
     let mut remap = [0u8; 256];
+    let mut identity = true;
     for (local, target) in remap.iter_mut().enumerate().take(local_len) {
         let color = &state.retained[slot].palette[local * 3..local * 3 + 3];
         let Some(global) =
@@ -535,17 +647,25 @@ pub extern "C" fn remap_retained_global(handle: u32) -> i32 {
             return 0;
         };
         *target = global as u8;
+        identity &= global == local;
     }
     let pixels = (state.retained_len / 4) as usize;
     let Some(pointer) = retained_ptr(slot, pixels) else {
         return -1;
     };
-    for pixel in 0..pixels {
-        let old = unsafe { *((pointer + pixel) as *const u8) } as usize;
-        if old >= local_len {
+    let slice = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, pixels) };
+    if identity {
+        if slice.iter().any(|&old| usize::from(old) >= local_len) {
             return -1;
         }
-        unsafe { *((pointer + pixel) as *mut u8) = remap[old] };
+    } else {
+        for old in slice {
+            let index = usize::from(*old);
+            if index >= local_len {
+                return -1;
+            }
+            *old = remap[index];
+        }
     }
     // The frame now references the global palette. Its expanded colors and
     // pre-remap FNV hash remain identical.

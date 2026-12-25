@@ -3,14 +3,14 @@
 use crate::palette::nearest_index;
 #[cfg(target_feature = "simd128")]
 use core::arch::wasm32::{
-    i32x4, i32x4_add, i32x4_extract_lane, i32x4_min, i32x4_mul, i32x4_shl, i32x4_splat, i32x4_sub,
-    v128, v128_or,
+    i16x8, i16x8_sub, i32x4, i32x4_add, i32x4_dot_i16x8, i32x4_extract_lane, i32x4_min, i32x4_shl,
+    i32x4_splat, i32x4_sub, v128, v128_or,
 };
 
 struct PaletteSearch<'a> {
     packed: &'a [u8],
     #[cfg(target_feature = "simd128")]
-    groups: [[v128; 3]; 64],
+    groups: [[v128; 2]; 64],
 }
 
 impl<'a> PaletteSearch<'a> {
@@ -26,14 +26,31 @@ impl<'a> PaletteSearch<'a> {
 
     #[cfg(target_feature = "simd128")]
     fn new(packed: &'a [u8]) -> Self {
-        // Pack four colors per group. A missing lane uses a component
-        // outside RGB8 whose distance exceeds every valid color distance.
-        let mut groups = [[i32x4_splat(0); 3]; 64];
+        // Pack four colors into two i16x8 vectors: (r, g) pairs and (b, 0) pairs.
+        // Missing lanes use 1024 so their squared distance exceeds every valid color.
+        let mut groups = [[i32x4_splat(0); 2]; 64];
         for (entry, colors) in groups.iter_mut().zip(packed.chunks(12)) {
-            for (channel, values) in entry.iter_mut().enumerate() {
-                let lane = |at: usize| colors.get(at * 3 + channel).map_or(1024, |&n| i32::from(n));
-                *values = i32x4(lane(0), lane(1), lane(2), lane(3));
-            }
+            let lane = |at: usize, ch: usize| colors.get(at * 3 + ch).map_or(1024, |&n| i16::from(n));
+            entry[0] = i16x8(
+                lane(0, 0),
+                lane(0, 1),
+                lane(1, 0),
+                lane(1, 1),
+                lane(2, 0),
+                lane(2, 1),
+                lane(3, 0),
+                lane(3, 1),
+            );
+            entry[1] = i16x8(
+                lane(0, 2),
+                0,
+                lane(1, 2),
+                0,
+                lane(2, 2),
+                0,
+                lane(3, 2),
+                0,
+            );
         }
         Self { packed, groups }
     }
@@ -43,17 +60,16 @@ impl<'a> PaletteSearch<'a> {
         if self.packed.len() <= 24 {
             return nearest_index(rgb, self.packed);
         }
-        let [r, g, b] = rgb.map(|x| i32x4_splat(i32::from(x)));
-        let square = |x, y| {
-            let d = i32x4_sub(x, y);
-            i32x4_mul(d, d)
-        };
+        let q_rg = i32x4_splat(i32::from(rgb[0]) | (i32::from(rgb[1]) << 16));
+        let q_b = i32x4_splat(i32::from(rgb[2]));
         // The low byte ranks equal distances in reverse palette order.
         // Even the padded maximum (3 * 1024²) fits a signed lane after the shift.
         let mut best = i32x4_splat(i32::MAX);
         let mut tie = i32x4(255, 254, 253, 252);
-        for &[red, green, blue] in &self.groups[..self.packed.len().div_ceil(12)] {
-            let dist = i32x4_add(i32x4_add(square(r, red), square(g, green)), square(b, blue));
+        for &[rg, b] in &self.groups[..self.packed.len().div_ceil(12)] {
+            let drg = i16x8_sub(q_rg, rg);
+            let db = i16x8_sub(q_b, b);
+            let dist = i32x4_add(i32x4_dot_i16x8(drg, drg), i32x4_dot_i16x8(db, db));
             best = i32x4_min(best, v128_or(i32x4_shl(dist, 8), tie));
             tie = i32x4_sub(tie, i32x4_splat(4));
         }

@@ -150,9 +150,8 @@ export async function openGifChunkStore(scope: 'experiment' | 'document' = 'expe
   ): Promise<void> {
     if (expected.phase === 'retiring' || expected.chunks < 1 || expected.chunks > MAX_CHUNKS)
       throw new Error('GIF output unavailable');
-    let offset = 0;
-    for (let index = 0; index < expected.chunks; index++) {
-      const row = await transaction(
+    const readChunk = (index: number) =>
+      transaction(
         db,
         'readonly',
         async (tx) =>
@@ -161,17 +160,34 @@ export async function openGifChunkStore(scope: 'experiment' | 'document' = 'expe
             | undefined,
         signal
       );
-      if (
-        !row ||
-        row.offset !== offset ||
-        row.size < 1 ||
-        row.size > BYTES_PER_MB ||
-        row.blob.size !== row.size ||
-        row.digest !== (await digest(row.blob))
-      )
-        throw new Error('Invalid persisted GIF chunk');
-      parts?.push(row.blob);
-      offset += row.size;
+    let offset = 0;
+    // Overlap chunk i+1's readonly IDB fetch with chunk i's SHA-256 digest
+    // (bounded concurrency 2; at most two <=1 MiB chunks in flight).
+    let nextRead: Promise<StoredChunk | undefined> | undefined = readChunk(0);
+    try {
+      for (let index = 0; index < expected.chunks; index++) {
+        const currentRead = nextRead!;
+        nextRead = undefined;
+        const row = await currentRead;
+        if (
+          !row ||
+          row.offset !== offset ||
+          row.size < 1 ||
+          row.size > BYTES_PER_MB ||
+          row.blob.size !== row.size
+        )
+          throw new Error('Invalid persisted GIF chunk');
+        if (index + 1 < expected.chunks) {
+          const prefetch = readChunk(index + 1);
+          prefetch.catch(() => undefined);
+          nextRead = prefetch;
+        }
+        if (row.digest !== (await digest(row.blob))) throw new Error('Invalid persisted GIF chunk');
+        parts?.push(row.blob);
+        offset += row.size;
+      }
+    } finally {
+      await nextRead?.catch(() => undefined);
     }
     if (offset !== expected.bytes || !sameJob(await current(), expected))
       throw new Error('GIF output changed during verification');
