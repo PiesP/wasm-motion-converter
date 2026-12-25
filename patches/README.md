@@ -25,10 +25,12 @@ selects the 1.65.2 patch through its frozen pnpm installation.
 
 ## MediaBunny memory limits
 
-The active development oracle uses [MediaBunny 1.66.5](https://github.com/Vanilagy/mediabunny/releases/tag/v1.66.5)
-with `mediabunny@1.66.5.patch`. The patch ports the same input and memory
-bounds to the exact published package. The 41 source-locked inputs produced
-identical oracle records with 1.66.2 and 1.66.5.
+The active development oracle uses [MediaBunny 1.66.8](https://github.com/Vanilagy/mediabunny/releases/tag/v1.66.8)
+with `mediabunny@1.66.8.patch`. Matroska now indexes frames within each lace
+and stitches processed frames back together. The patch bounds both packet
+payloads and the bytes retained for that assembly, including side data and
+codec headers. The 41 source-locked inputs produced identical oracle records
+with the patched 1.66.5 and 1.66.8 packages.
 
 
 `mediabunny@1.66.2.patch` applies to the exact published 1.66.2 package. The

@@ -695,12 +695,12 @@ The TypeScript GIF writer adapts the container and output buffer from gifenc 1.0
 
 ## Development-only demux oracle (MediaBunny)
 
-- **Version:** 1.66.5
+- **Version:** 1.66.8
 - **License:** MPL-2.0
 - **Repository:** https://github.com/Vanilagy/mediabunny
 - **Purpose:** Development-only patched metadata and demux differential oracle; no production executable
 
-[Published package](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.5.tgz) · [Exact patch (Git blob)](https://api.github.com/repos/PiesP/wasm-motion-converter/git/blobs/ea3953cf2ce14b0ba9e6320eaeb1cc55bd37995b). To browse the patch as text, open `patches/mediabunny@1.66.5.patch` at the `sourceSha` in this build's [deployment manifest](deployment-state.json).
+[Published package](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz) · [Exact patch (Git blob)](https://api.github.com/repos/PiesP/wasm-motion-converter/git/blobs/a55b3779dc613ce7e3d2a250a87a86610b165ffc). To browse the patch as text, open `patches/mediabunny@1.66.8.patch` at the `sourceSha` in this build's [deployment manifest](deployment-state.json).
 
 ### LICENSE
 

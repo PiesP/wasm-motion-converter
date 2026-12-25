@@ -28,7 +28,7 @@ trustPolicy: no-downgrade
 trustPolicyIgnoreAfter: 525600
 
 patchedDependencies:
-  mediabunny@1.66.5: patches/mediabunny@1.66.5.patch
+  mediabunny@1.66.8: patches/mediabunny@1.66.8.patch
   playwright-core@1.66.1: patches/playwright-core@1.66.1.patch
   wasm-webp@0.1.0: patches/wasm-webp@0.1.0.patch
 catalog:
