@@ -326,23 +326,33 @@ struct NalScanner {
     awaiting_header: bool,
     sps: Vec<u8>,
     capture_sps: bool,
+    need_sps: bool,
     key: bool,
     video_info: Option<VideoInfo>,
     codec_string: Option<String>,
 }
 
 impl NalScanner {
-    fn new(codec: [u8; 4]) -> Self {
+    fn new(codec: [u8; 4], need_sps: bool) -> Self {
         Self {
             codec,
             zeros: 0,
             awaiting_header: false,
             sps: Vec::new(),
             capture_sps: false,
+            need_sps,
             key: false,
             video_info: None,
             codec_string: None,
         }
+    }
+    #[inline]
+    fn is_done(&self) -> bool {
+        self.key && !self.capture_sps && (!self.need_sps || self.video_info.is_some())
+    }
+    #[inline]
+    fn has_zero_byte(word: u64) -> bool {
+        word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 != 0
     }
     fn complete_sps(&mut self) -> Result<(), Error> {
         if self.capture_sps && self.video_info.is_none() {
@@ -375,7 +385,28 @@ impl NalScanner {
         Ok(())
     }
     fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        for &byte in bytes {
+        if self.is_done() {
+            return Ok(());
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            if !self.capture_sps && !self.awaiting_header && self.zeros < 2 {
+                // SWAR zero-byte scan skips 8-byte chunks containing no 0x00 byte.
+                // Safe only when zeros < 2 so a leading 0x01 cannot complete 00 00 01.
+                while i + 8 <= bytes.len() {
+                    let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+                    if Self::has_zero_byte(word) {
+                        break;
+                    }
+                    self.zeros = 0;
+                    i += 8;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+            }
+            let byte = bytes[i];
+            i += 1;
             if byte == 0 {
                 self.zeros = (self.zeros + 1).min(4);
                 if self.capture_sps {
@@ -409,7 +440,8 @@ impl NalScanner {
                 } else {
                     matches!(kind, 16..=21)
                 };
-                self.capture_sps = self.video_info.is_none()
+                self.capture_sps = self.need_sps
+                    && self.video_info.is_none()
                     && if self.codec == *b"avc1" {
                         kind == 7
                     } else {
@@ -417,6 +449,8 @@ impl NalScanner {
                     };
                 if self.capture_sps {
                     self.sps.push(byte);
+                } else if self.is_done() {
+                    return Ok(());
                 }
             } else if self.capture_sps {
                 if self.sps.len() >= MAX_SPS {
@@ -744,7 +778,7 @@ struct Pes {
 }
 
 impl Pes {
-    fn new(start: u64, codec: [u8; 4]) -> Self {
+    fn new(start: u64, codec: [u8; 4], need_sps: bool) -> Self {
         Self {
             start,
             header: Vec::with_capacity(264),
@@ -753,7 +787,7 @@ impl Pes {
             declared_bytes: None,
             raw_bytes: 0,
             payload_bytes: 0,
-            scan: NalScanner::new(codec),
+            scan: NalScanner::new(codec, need_sps),
         }
     }
     fn feed(
@@ -887,17 +921,25 @@ impl TsParser {
         let stride = self.stride.unwrap();
         let full = self.carry.len() / stride * stride;
         let base = self.next_offset - self.carry.len() as u64;
+        let mut carry = std::mem::take(&mut self.carry);
+        let mut result = Ok(());
         for at in (0..full).step_by(stride) {
             let start = at + self.prefix;
             if start + TS_BYTES > at + stride {
-                return Err(Error::Invalid);
+                result = Err(Error::Invalid);
+                break;
             }
-            let mut packet = [0u8; TS_BYTES];
-            packet.copy_from_slice(&self.carry[start..start + TS_BYTES]);
-            self.feed_transport(base + at as u64, &packet)?;
+            if let Err(err) = self.feed_transport(base + at as u64, &carry[start..start + TS_BYTES])
+            {
+                result = Err(err);
+                break;
+            }
         }
-        self.carry.drain(..full);
-        Ok(())
+        if result.is_ok() {
+            carry.drain(..full);
+        }
+        self.carry = carry;
+        result
     }
 
     fn feed_transport(&mut self, source_offset: u64, packet: &[u8]) -> Result<(), Error> {
@@ -951,6 +993,7 @@ impl TsParser {
             self.current = Some(Pes::new(
                 source_offset,
                 self.codec.ok_or(Error::Unsupported)?,
+                self.video_info.is_none(),
             ));
         }
         if let Some(pes) = &mut self.current {
@@ -1520,5 +1563,118 @@ mod tests {
         let mut parser = TsParser::new((file.len() - 1) as u64).unwrap();
         parser.feed(0, &file[..file.len() - 1]).unwrap();
         assert_eq!(parser.finish().err(), Some(Error::Truncated));
+    }
+
+    #[test]
+    fn nal_scanner_short_circuits_keyframe_when_sps_known() {
+        // With need_sps = false, an IDR short-circuits immediately and a following
+        // malformed SPS start code is never captured or parsed.
+        let mut scan = NalScanner::new(*b"avc1", false);
+        let mut payload = vec![0xaa; 19];
+        payload.extend_from_slice(&[0, 0, 1, 0x65]); // AVC IDR
+        payload.extend_from_slice(&[0, 0, 0, 1, 0x67, 0xff]); // truncated/invalid SPS
+        payload.resize(payload.len() + 64, 0x55);
+        scan.feed(&payload).unwrap();
+        assert!(scan.is_done());
+        assert!(!scan.capture_sps);
+        assert!(scan.sps.is_empty());
+        // Feeding a massive non-zero/malformed tail stays a no-op.
+        scan.feed(&[0, 0, 0, 1, 0x67, 0x00, 0x00]).unwrap();
+        let (key, info, codec) = scan.finish().unwrap();
+        assert!(key);
+        assert!(info.is_none());
+        assert!(codec.is_none());
+
+        // Same for HEVC IRAP (type 19 -> header byte 19 << 1 = 0x26).
+        let mut hevc = NalScanner::new(*b"hvc1", false);
+        hevc.feed(&[0, 0, 1, 0x26, 0x01]).unwrap();
+        assert!(hevc.is_done());
+        hevc.feed(&[0, 0, 1, 0x42, 0x01, 0xff]).unwrap(); // HEVC SPS ignored
+        let (key, info, codec) = hevc.finish().unwrap();
+        assert!(key);
+        assert!(info.is_none());
+        assert!(codec.is_none());
+
+        // When need_sps = true, SPS is still captured after a keyframe until parsed.
+        let mut need = NalScanner::new(*b"avc1", true);
+        need.feed(&[0, 0, 1, 0x65, 0x88]).unwrap();
+        assert!(need.key);
+        assert!(!need.is_done());
+        need.feed(&[0, 0, 1, 0x67]).unwrap();
+        assert!(need.capture_sps);
+        assert!(!need.is_done());
+    }
+
+    #[test]
+    fn nal_scanner_swar_handles_boundaries_trailing_bytes_and_consecutive_zeros() {
+        let (_, first, _) = small_owned_ts();
+        // Extract real SPS from small_owned_ts() first access unit.
+        let mut baseline = NalScanner::new(*b"avc1", true);
+        baseline.feed(&first).unwrap();
+        let (base_key, base_info, base_codec) = baseline.finish().unwrap();
+        assert!(base_key);
+        assert!(base_info.is_some());
+
+        // Test every leading pad offset 0..=18 (spans 8-byte SWAR boundaries and trailing <8 bytes),
+        // both 3-byte and 4/5-zero start codes, and non-zero run directly before 0x01.
+        for pad in 0..=18usize {
+            for zeros in [2usize, 3, 4, 5] {
+                let mut stream = vec![0xab; pad];
+                stream.resize(stream.len() + zeros, 0);
+                stream.push(1);
+                stream.push(0x65); // IDR
+                stream.extend_from_slice(&[0xde; 17]); // trailing filler across word boundary
+                // Single-byte feed vs bulk feed must match identically.
+                let mut bulk = NalScanner::new(*b"avc1", false);
+                bulk.feed(&stream).unwrap();
+                let mut bytewise = NalScanner::new(*b"avc1", false);
+                for b in &stream {
+                    bytewise.feed(std::slice::from_ref(b)).unwrap();
+                }
+                assert_eq!(bulk.finish().unwrap(), bytewise.finish().unwrap());
+            }
+        }
+
+        // Start code split with `00 00` at the end of one chunk and `01` as the FIRST byte
+        // of an 8+ byte non-zero chunk (must NOT be skipped by SWAR).
+        let mut split = NalScanner::new(*b"avc1", false);
+        split.feed(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x00]).unwrap();
+        assert_eq!(split.zeros, 2);
+        split.feed(&[0x01, 0x65, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]).unwrap();
+        assert!(split.key);
+        assert!(split.is_done());
+
+        // Single 0x00 followed by 0x01 at start of an 8-byte non-zero chunk must NOT trigger.
+        let mut false_alarm = NalScanner::new(*b"avc1", false);
+        false_alarm.feed(&[0x11; 7]).unwrap();
+        false_alarm.feed(&[0x00]).unwrap();
+        assert_eq!(false_alarm.zeros, 1);
+        false_alarm
+            .feed(&[0x01, 0x65, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+            .unwrap();
+        assert!(!false_alarm.key);
+        assert_eq!(false_alarm.zeros, 0);
+
+        // Full AU with arbitrary leading non-zero padding preserves parsed SPS and codec string.
+        for pad in [0usize, 1, 7, 8, 9, 15, 16, 23] {
+            let mut padded = vec![0x77; pad];
+            padded.extend_from_slice(&first);
+            padded.extend_from_slice(&[0x33; 11]);
+            let mut scan = NalScanner::new(*b"avc1", true);
+            scan.feed(&padded).unwrap();
+            let (key, info, codec) = scan.finish().unwrap();
+            assert!(key);
+            assert_eq!(info, base_info);
+            assert_eq!(codec, base_codec);
+        }
+
+        // Direct check of SWAR zero-byte detector on edge words.
+        assert!(!NalScanner::has_zero_byte(0x0101_0101_0101_0101));
+        assert!(!NalScanner::has_zero_byte(0x8080_8080_8080_8080));
+        assert!(!NalScanner::has_zero_byte(0xffff_ffff_ffff_ffff));
+        for shift in 0..8 {
+            let word = !(0xffu64 << (shift * 8));
+            assert!(NalScanner::has_zero_byte(word));
+        }
     }
 }

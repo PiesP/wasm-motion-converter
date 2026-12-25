@@ -1045,7 +1045,7 @@ impl Mp4Session {
                     if needed > old_capacity {
                         track
                             .packets
-                            .try_reserve_exact(needed - track.packets.len())
+                            .try_reserve_exact(admitted_capacity - track.packets.len())
                             .map_err(|_| Error::ResourceLimit)?;
                         if track.packets.capacity() > admitted_capacity {
                             return Err(Error::ResourceLimit);
@@ -1864,5 +1864,102 @@ mod tests {
                 assert!(terminal, "malformed input failed to terminate");
             }
         }
+    }
+
+    #[test]
+    fn ebml_packet_capacity_grows_geometrically_within_admitted_budget() {
+        fn elem(id: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut out = id.to_vec();
+            if body.len() < 127 {
+                out.push(0x80 | body.len() as u8);
+            } else if body.len() < 16_383 {
+                let len = body.len() as u16 | 0x4000;
+                out.extend_from_slice(&len.to_be_bytes());
+            } else {
+                let len = body.len() as u32 | 0x1000_0000;
+                out.extend_from_slice(&len.to_be_bytes());
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        // Build a Cluster with 200 unlaced SimpleBlocks plus one 3-frame fixed-lace SimpleBlock.
+        let mut cluster_body = elem(&[0xe7], &[0]); // Timecode = 0
+        for i in 0..200u16 {
+            let mut block = vec![0x81]; // track 1
+            block.extend_from_slice(&(i as i16).to_be_bytes());
+            block.push(if i == 0 { 0x80 } else { 0x00 }); // unlaced (flags & 0x06 == 0)
+            block.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+            cluster_body.extend(elem(&[0xa3], &block));
+        }
+        let mut laced = vec![0x81];
+        laced.extend_from_slice(&200i16.to_be_bytes());
+        laced.push(0x04); // fixed-size lace
+        laced.push(2); // 3 frames
+        laced.extend_from_slice(&[1, 2, 3, 4, 5, 6]); // 2 bytes each
+        cluster_body.extend(elem(&[0xa3], &laced));
+
+        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &elem(&[0x1f, 0x43, 0xb6, 0x75], &cluster_body));
+        let mut session = Mp4Session::new(segment.len() as u64).unwrap();
+        session.format = Format::Ebml;
+        session.ebml.scale = 1_000_000;
+        session.track = Some(Track {
+            track_id: 1,
+            codec: *b"vp09",
+            width: 16,
+            height: 16,
+            display_width: 16,
+            display_height: 16,
+            color_primaries: 0,
+            color_transfer: 0,
+            color_matrix: 0,
+            color_full_range: -1,
+            timescale: 1_000_000_000,
+            duration: 0,
+            rotation: 0,
+            description: Vec::new(),
+            packets: Vec::new(),
+            fragment_default_duration: 1_000_000,
+            fragment_default_size: 0,
+            fragment_default_flags: 0,
+            edit_shift: 0,
+        });
+
+        let mut capacities = Vec::new();
+        for _ in 0..1024 {
+            match session.step(1) {
+                Status::NeedInput => {
+                    let request = session.request().unwrap();
+                    let start = request.offset as usize;
+                    let end = start + request.length as usize;
+                    session.input[..request.length as usize].copy_from_slice(&segment[start..end]);
+                    session.feed(request.length as usize).unwrap();
+                }
+                Status::Yield => {
+                    if let Some(track) = session.track.as_ref() {
+                        let cap = track.packets.capacity();
+                        let len = track.packets.len();
+                        if len > 0 {
+                            let admitted = len.next_power_of_two();
+                            assert_eq!(cap, admitted, "expected geometric power-of-two capacity");
+                            assert!(cap <= admitted);
+                            if capacities.last().copied() != Some(cap) {
+                                capacities.push(cap);
+                            }
+                        }
+                    }
+                }
+                Status::Complete => break,
+                Status::Error => panic!("unexpected EBML error: {:?}", session.error()),
+            }
+        }
+        let track = session.track.as_ref().unwrap();
+        assert_eq!(track.packets.len(), 203);
+        assert_eq!(track.packets.capacity(), 256);
+        assert!(track.packets[0].key);
+        assert_eq!(track.packets[0].size, 4);
+        assert_eq!(track.packets[200].size, 2);
+        assert_eq!(track.packets[201].size, 2);
+        assert_eq!(track.packets[202].size, 2);
+        assert_eq!(capacities, vec![1, 2, 4, 8, 16, 32, 64, 128, 256]);
     }
 }
