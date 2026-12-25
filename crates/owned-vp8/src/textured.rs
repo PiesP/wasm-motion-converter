@@ -370,8 +370,15 @@ fn code_predicted_block(
 }
 
 fn reconstructed_patch(coefficients: &[i16; 16], predictor: &[u8; 16], steps: Steps) -> [u8; 16] {
+    if *coefficients == [0; 16] {
+        return *predictor;
+    }
+    if coefficients[1..] == [0; 15] {
+        let dc = ((i32::from(coefficients[0]) * steps.dc + 4) >> 3) as i16;
+        return transform::add_dc_patch(predictor, dc);
+    }
     let inverse = transform::inverse(&ac_quant::dequantize_block(coefficients, steps));
-    std::array::from_fn(|i| clamp(i32::from(predictor[i]) + i32::from(inverse[i])))
+    transform::add_residual_patch(predictor, &inverse)
 }
 
 fn patch_error(source: &[u8], stride: usize, x: usize, y: usize, patch: &[u8; 16]) -> u64 {
@@ -556,6 +563,54 @@ fn write_uv_mode(sink: &mut impl BoolSink, mode: u8) -> Result<(), EncodeError> 
     }
     Ok(())
 }
+const fn bmode_cost(above: usize, left: usize, mode: usize) -> u16 {
+    let probs = BMODE_PROBS[above][left];
+    let mut cost = probability_cost(probs[0], mode != 0);
+    if mode != 0 {
+        cost += probability_cost(probs[1], mode != 1);
+        if mode != 1 {
+            cost += probability_cost(probs[2], mode != 2);
+            if mode != 2 {
+                let left_down_branch = mode == 4 || mode == 7 || mode == 8 || mode == 9;
+                cost += probability_cost(probs[3], left_down_branch);
+                if left_down_branch {
+                    cost += probability_cost(probs[6], mode != 4);
+                    if mode != 4 {
+                        cost += probability_cost(probs[7], mode != 7);
+                        if mode != 7 {
+                            cost += probability_cost(probs[8], mode == 9);
+                        }
+                    }
+                } else {
+                    cost += probability_cost(probs[4], mode != 3);
+                    if mode != 3 {
+                        cost += probability_cost(probs[5], mode == 6);
+                    }
+                }
+            }
+        }
+    }
+    cost as u16
+}
+
+static BMODE_COSTS: [[[u16; 10]; 10]; 10] = {
+    let mut table = [[[0u16; 10]; 10]; 10];
+    let mut above = 0;
+    while above < 10 {
+        let mut left = 0;
+        while left < 10 {
+            let mut mode = 0;
+            while mode < 10 {
+                table[above][left][mode] = bmode_cost(above, left, mode);
+                mode += 1;
+            }
+            left += 1;
+        }
+        above += 1;
+    }
+    table
+};
+
 fn write_bmode(sink: &mut impl BoolSink, above: u8, left: u8, mode: u8) -> Result<(), EncodeError> {
     let probs = BMODE_PROBS
         .get(above as usize)
@@ -1110,7 +1165,8 @@ struct UvCandidate {
     distortion: u64,
 }
 
-fn squared_error<const N: usize, const LEN: usize>(
+#[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
+fn squared_error_scalar<const N: usize, const LEN: usize>(
     source: &[u8],
     stride: usize,
     x: usize,
@@ -1126,6 +1182,78 @@ fn squared_error<const N: usize, const LEN: usize>(
         }
     }
     result
+}
+
+fn squared_error<const N: usize, const LEN: usize>(
+    source: &[u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    tile: &[u8; LEN],
+) -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            i16x8_sub, i32x4_add, i32x4_dot_i16x8, i32x4_shuffle, i32x4_splat,
+            u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u32x4, u32x4_extract_lane, u64x2,
+        };
+        if N == 16 && LEN == 256 {
+            let mut acc = i32x4_splat(0);
+            for row in 0..16 {
+                let s = &source[(y + row) * stride + x..][..16];
+                let t = &tile[row * 16..][..16];
+                let sw = s.as_chunks::<4>().0;
+                let tw = t.as_chunks::<4>().0;
+                let sv = u32x4(
+                    u32::from_le_bytes(sw[0]),
+                    u32::from_le_bytes(sw[1]),
+                    u32::from_le_bytes(sw[2]),
+                    u32::from_le_bytes(sw[3]),
+                );
+                let tv = u32x4(
+                    u32::from_le_bytes(tw[0]),
+                    u32::from_le_bytes(tw[1]),
+                    u32::from_le_bytes(tw[2]),
+                    u32::from_le_bytes(tw[3]),
+                );
+                let lo = i16x8_sub(u16x8_extend_low_u8x16(sv), u16x8_extend_low_u8x16(tv));
+                let hi = i16x8_sub(u16x8_extend_high_u8x16(sv), u16x8_extend_high_u8x16(tv));
+                acc = i32x4_add(acc, i32x4_dot_i16x8(lo, lo));
+                acc = i32x4_add(acc, i32x4_dot_i16x8(hi, hi));
+            }
+            let pairs = i32x4_add(acc, i32x4_shuffle::<2, 3, 0, 1>(acc, acc));
+            return u64::from(u32x4_extract_lane::<0>(pairs) + u32x4_extract_lane::<1>(pairs));
+        }
+        if N == 8 && LEN == 64 {
+            let mut acc = i32x4_splat(0);
+            for row in 0..8 {
+                let s: [u8; 8] = source[(y + row) * stride + x..][..8].try_into().unwrap();
+                let t: [u8; 8] = tile[row * 8..][..8].try_into().unwrap();
+                let sv = u64x2(u64::from_le_bytes(s), 0);
+                let tv = u64x2(u64::from_le_bytes(t), 0);
+                let diff = i16x8_sub(u16x8_extend_low_u8x16(sv), u16x8_extend_low_u8x16(tv));
+                acc = i32x4_add(acc, i32x4_dot_i16x8(diff, diff));
+            }
+            let pairs = i32x4_add(acc, i32x4_shuffle::<2, 3, 0, 1>(acc, acc));
+            return u64::from(u32x4_extract_lane::<0>(pairs) + u32x4_extract_lane::<1>(pairs));
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        squared_error_scalar::<N, LEN>(source, stride, x, y, tile)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let mut result = 0u64;
+        for row in 0..N {
+            for col in 0..N {
+                let diff = i32::from(source[(y + row) * stride + x + col])
+                    - i32::from(tile[row * N + col]);
+                result += (diff * diff) as u64;
+            }
+        }
+        result
+    }
 }
 
 fn visible_luma_bias_energy(
@@ -1552,6 +1680,7 @@ fn make_i4_with_pruning<const PRUNE: bool>(
     let mut tile = [0u8; 256];
     let mut block = Macroblock::default();
     let mut selected_score = 0u64;
+    let mut total_distortion = 0u64;
     // Keep full lambda for mode selection and the returned macroblock score.
     let neighbor_lambda = lambda / 2;
     let mut local_above = [false; 4];
@@ -1575,10 +1704,9 @@ fn make_i4_with_pruning<const PRUNE: bool>(
                 left_modes[by]
             };
             let mut best: Option<I4ModeChoice> = None;
+            let mode_costs = &BMODE_COSTS[above as usize][left_mode as usize];
             for mode in 0..10u8 {
-                let mut trial = RateCounter::default();
-                write_bmode(&mut trial, above, left_mode, mode).unwrap();
-                let mode_cost = trial.cost;
+                let mode_cost = u64::from(mode_costs[mode as usize]);
                 // Distortion and residual token costs cannot lower this score.
                 // A tie retains the earlier mode under the strict comparison.
                 if PRUNE
@@ -1599,9 +1727,11 @@ fn make_i4_with_pruning<const PRUNE: bool>(
                 {
                     continue;
                 }
+                let mut trial = RateCounter::default();
                 let context = usize::from(local_above[bx]) + usize::from(local_left[by]);
                 residual::encode_block(&mut trial, &coeff, 3, context).unwrap();
-                let score = distortion * 256 + lambda * trial.cost;
+                let token_rate = trial.cost;
+                let score = distortion * 256 + lambda * (mode_cost + token_rate);
                 if best.as_ref().is_none_or(|last| score < last.score) {
                     best = Some(I4ModeChoice {
                         coefficients: coeff,
@@ -1609,7 +1739,7 @@ fn make_i4_with_pruning<const PRUNE: bool>(
                         predictor: predicted,
                         mode,
                         mode_cost,
-                        token_rate: trial.cost - mode_cost,
+                        token_rate,
                         score,
                     });
                 }
@@ -1618,6 +1748,7 @@ fn make_i4_with_pruning<const PRUNE: bool>(
             let mut coeff = best.coefficients;
             let mut patch = best.patch;
             let mut score = best.score;
+            let mut distortion = transform::patch_ssd(&pixels, &patch);
             if i4_ac_tail_rdo {
                 let context = usize::from(local_above[bx]) + usize::from(local_left[by]);
                 let choice = choose_i4_selected_ac_neighbor(
@@ -1635,9 +1766,11 @@ fn make_i4_with_pruning<const PRUNE: bool>(
                 );
                 coeff = choice.coefficients;
                 patch = choice.patch;
-                score = choice.distortion * 256 + lambda * (best.mode_cost + choice.token_rate);
+                distortion = choice.distortion;
+                score = distortion * 256 + lambda * (best.mode_cost + choice.token_rate);
             }
             selected_score += score;
+            total_distortion += distortion;
             block.y[index] = coeff;
             block.b_modes[index] = best.mode;
             store_patch::<16, 256>(&mut tile, bx, by, &patch);
@@ -1650,7 +1783,7 @@ fn make_i4_with_pruning<const PRUNE: bool>(
         LumaCandidate {
             block,
             tile,
-            distortion: squared_error::<16, 256>(source, stride, mx * 16, my * 16, &tile),
+            distortion: total_distortion,
         },
         selected_score,
     )
@@ -16665,5 +16798,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bmode_cost_table_matches_write_bmode_across_all_triples() {
+        for above in 0..10u8 {
+            for left in 0..10u8 {
+                for mode in 0..10u8 {
+                    let mut counter = RateCounter::default();
+                    write_bmode(&mut counter, above, left, mode).unwrap();
+                    assert_eq!(
+                        u64::from(BMODE_COSTS[above as usize][left as usize][mode as usize]),
+                        counter.cost,
+                        "above={above} left={left} mode={mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn squared_error_matches_scalar_reference() {
+        let stride = 20;
+        let source: Vec<u8> = (0..stride * 20)
+            .map(|i| ((i * 37 + 13) & 255) as u8)
+            .collect();
+        let tile16: [u8; 256] = std::array::from_fn(|i| ((i * 53 + 7) & 255) as u8);
+        let tile8: [u8; 64] = std::array::from_fn(|i| ((i * 29 + 91) & 255) as u8);
+        assert_eq!(
+            squared_error::<16, 256>(&source, stride, 3, 2, &tile16),
+            squared_error_scalar::<16, 256>(&source, stride, 3, 2, &tile16)
+        );
+        assert_eq!(
+            squared_error::<8, 64>(&source, stride, 5, 4, &tile8),
+            squared_error_scalar::<8, 64>(&source, stride, 5, 4, &tile8)
+        );
     }
 }

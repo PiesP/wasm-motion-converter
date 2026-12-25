@@ -164,6 +164,99 @@ impl Method4Matrix {
         }
         levels
     }
+
+    /// Tier 3 experiment: SIMD quantization for bounded [-4096, 4096] transform
+    /// outputs. Falls back to the full-i32 scalar path outside that domain.
+    pub(crate) fn quantize_transform_block(
+        &self,
+        coefficients: &[i32; 16],
+        preserved_dc: Option<i16>,
+    ) -> [i16; 16] {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::{
+                i16x8_extract_lane, i16x8_narrow_i32x4, i32x4, i32x4_abs, i32x4_add, i32x4_lt,
+                i32x4_min, i32x4_mul, i32x4_neg, i32x4_splat, u32x4_gt, u32x4_shr, v128_any_true,
+                v128_bitselect, v128_or,
+            };
+            let v0 = i32x4(
+                coefficients[0],
+                coefficients[1],
+                coefficients[2],
+                coefficients[3],
+            );
+            let v1 = i32x4(
+                coefficients[4],
+                coefficients[5],
+                coefficients[6],
+                coefficients[7],
+            );
+            let v2 = i32x4(
+                coefficients[8],
+                coefficients[9],
+                coefficients[10],
+                coefficients[11],
+            );
+            let v3 = i32x4(
+                coefficients[12],
+                coefficients[13],
+                coefficients[14],
+                coefficients[15],
+            );
+            let a0 = i32x4_abs(v0);
+            let a1 = i32x4_abs(v1);
+            let a2 = i32x4_abs(v2);
+            let a3 = i32x4_abs(v3);
+            let any_oob = v128_or(v128_or(a0, a1), v128_or(a2, a3));
+            if v128_any_true(u32x4_gt(any_oob, i32x4_splat(4096))) {
+                return self.quantize_block(coefficients, preserved_dc);
+            }
+            let ac_recip = i32x4_splat(self.ac.reciprocal as i32);
+            let ac_bias = i32x4_splat(self.ac.bias as i32);
+            let ac_limit = i32x4_splat(self.ac.level_limit as i32);
+            let zero = i32x4_splat(0);
+            let quant_quad = |val: _, abs_val: _, s0: u8, s1: u8, s2: u8, s3: u8| {
+                let mag = i32x4_add(
+                    abs_val,
+                    i32x4(i32::from(s0), i32::from(s1), i32::from(s2), i32::from(s3)),
+                );
+                let scaled = i32x4_add(i32x4_mul(mag, ac_recip), ac_bias);
+                let lvl = i32x4_min(u32x4_shr(scaled, MATRIX_PRECISION), ac_limit);
+                v128_bitselect(i32x4_neg(lvl), lvl, i32x4_lt(val, zero))
+            };
+            let s = &self.sharpen;
+            let q0 = quant_quad(v0, a0, s[0], s[1], s[2], s[3]);
+            let q1 = quant_quad(v1, a1, s[4], s[5], s[6], s[7]);
+            let q2 = quant_quad(v2, a2, s[8], s[9], s[10], s[11]);
+            let q3 = quant_quad(v3, a3, s[12], s[13], s[14], s[15]);
+            let lo = i16x8_narrow_i32x4(q0, q1);
+            let hi = i16x8_narrow_i32x4(q2, q3);
+            let mut levels = [
+                i16x8_extract_lane::<0>(lo),
+                i16x8_extract_lane::<1>(lo),
+                i16x8_extract_lane::<2>(lo),
+                i16x8_extract_lane::<3>(lo),
+                i16x8_extract_lane::<4>(lo),
+                i16x8_extract_lane::<5>(lo),
+                i16x8_extract_lane::<6>(lo),
+                i16x8_extract_lane::<7>(lo),
+                i16x8_extract_lane::<0>(hi),
+                i16x8_extract_lane::<1>(hi),
+                i16x8_extract_lane::<2>(hi),
+                i16x8_extract_lane::<3>(hi),
+                i16x8_extract_lane::<4>(hi),
+                i16x8_extract_lane::<5>(hi),
+                i16x8_extract_lane::<6>(hi),
+                i16x8_extract_lane::<7>(hi),
+            ];
+            levels[0] = preserved_dc.unwrap_or_else(|| self.dc.quantize(coefficients[0], 0));
+            levels
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            self.quantize_block(coefficients, preserved_dc)
+        }
+    }
 }
 
 pub(crate) struct Method4Matrices {
@@ -188,7 +281,7 @@ pub(crate) fn quantize_block_with_matrix(
     matrix: Option<&Method4Matrix>,
 ) -> [i16; 16] {
     match matrix {
-        Some(matrix) => matrix.quantize_block(coefficients, None),
+        Some(matrix) => matrix.quantize_transform_block(coefficients, None),
         None => quantize_block(coefficients, steps),
     }
 }
@@ -260,6 +353,50 @@ mod tests {
             }
         }
         assert!(changed_from_nearest > 0);
+    }
+
+    #[test]
+    fn quantize_transform_block_matches_scalar_in_and_out_of_domain() {
+        for plane in [Plane::Y1, Plane::Y2, Plane::UV] {
+            for q in [0, 17, 55, 100, 127] {
+                let s = steps(q, Deltas::default(), plane);
+                let matrix = Method4Matrix::new(s, plane);
+                let bounded: [i32; 16] = [
+                    -4096, -4095, -512, -17, -1, 0, 1, 17, 255, 512, 1024, 2048, 3000, 4095, 4096,
+                    -2048,
+                ];
+                assert_eq!(
+                    matrix.quantize_transform_block(&bounded, None),
+                    matrix.quantize_block(&bounded, None)
+                );
+                assert_eq!(
+                    matrix.quantize_transform_block(&bounded, Some(-7)),
+                    matrix.quantize_block(&bounded, Some(-7))
+                );
+                let out_of_domain: [i32; 16] = [
+                    i32::MIN,
+                    -4097,
+                    4097,
+                    i32::MAX,
+                    0,
+                    1,
+                    -1,
+                    4096,
+                    -4096,
+                    100,
+                    -100,
+                    200,
+                    -200,
+                    300,
+                    -300,
+                    400,
+                ];
+                assert_eq!(
+                    matrix.quantize_transform_block(&out_of_domain, None),
+                    matrix.quantize_block(&out_of_domain, None)
+                );
+            }
+        }
     }
 
     #[test]

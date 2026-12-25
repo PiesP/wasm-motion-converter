@@ -107,21 +107,26 @@ fn avg2(a: u8, b: u8) -> u8 {
 pub(crate) fn predict_i4(top: &[u8; 8], left: &[u8; 4], top_left: u8, mode: SmallMode) -> [u8; 16] {
     // RFC 6386 section 12.3 constructs E from bottom-left through the
     // corner to top-right. The caller has already supplied virtual edges.
-    let e = [
-        left[3], left[2], left[1], left[0], top_left, top[0], top[1], top[2], top[3],
-    ];
-    let ef = |i: usize| avg3(e[i - 1], e[i], e[i + 1]);
-    let eh = |i: usize| avg2(e[i], e[i + 1]);
     let tf = |i: usize| avg3(top[i - 1], top[i], top[(i + 1).min(7)]);
     let th = |i: usize| avg2(top[i], top[i + 1]);
+    let make_e = || {
+        [
+            left[3], left[2], left[1], left[0], top_left, top[0], top[1], top[2], top[3],
+        ]
+    };
     match mode {
         SmallMode::LeftDown => {
             return std::array::from_fn(|index| tf(index / 4 + index % 4 + 1));
         }
         SmallMode::RightDown => {
+            let e = make_e();
+            let ef = |i: usize| avg3(e[i - 1], e[i], e[i + 1]);
             return std::array::from_fn(|index| ef(4 + index % 4 - index / 4));
         }
         SmallMode::VerticalRight => {
+            let e = make_e();
+            let ef = |i: usize| avg3(e[i - 1], e[i], e[i + 1]);
+            let eh = |i: usize| avg2(e[i], e[i + 1]);
             return [
                 eh(4),
                 eh(5),
@@ -162,6 +167,9 @@ pub(crate) fn predict_i4(top: &[u8; 8], left: &[u8; 4], top_left: u8, mode: Smal
             ];
         }
         SmallMode::HorizontalDown => {
+            let e = make_e();
+            let ef = |i: usize| avg3(e[i - 1], e[i], e[i + 1]);
+            let eh = |i: usize| avg2(e[i], e[i + 1]);
             return [
                 eh(3),
                 ef(4),
@@ -203,22 +211,24 @@ pub(crate) fn predict_i4(top: &[u8; 8], left: &[u8; 4], top_left: u8, mode: Smal
                 left[3],
             ];
         }
-        _ => {}
+        SmallMode::Dc => {
+            let dc = ((4u16
+                + top[..4]
+                    .iter()
+                    .chain(left)
+                    .map(|&v| u16::from(v))
+                    .sum::<u16>())
+                >> 3) as u8;
+            return [dc; 16];
+        }
+        SmallMode::TrueMotion | SmallMode::VerticalEdge | SmallMode::HorizontalEdge => {}
     }
     let mut result = [0u8; 16];
-    let dc = ((4u16
-        + top[..4]
-            .iter()
-            .chain(left)
-            .map(|&v| u16::from(v))
-            .sum::<u16>())
-        >> 3) as u8;
     for y in 0..4 {
         let previous_left = if y == 0 { top_left } else { left[y - 1] };
         let next_left = left[(y + 1).min(3)];
         for x in 0..4 {
             result[y * 4 + x] = match mode {
-                SmallMode::Dc => dc,
                 SmallMode::TrueMotion => (i32::from(left[y]) + i32::from(top[x])
                     - i32::from(top_left))
                 .clamp(0, 255) as u8,
@@ -228,7 +238,7 @@ pub(crate) fn predict_i4(top: &[u8; 8], left: &[u8; 4], top_left: u8, mode: Smal
                     top[x + 1],
                 ),
                 SmallMode::HorizontalEdge => avg3(previous_left, left[y], next_left),
-                _ => unreachable!("diagonal modes returned above"),
+                _ => unreachable!("other modes returned above"),
             };
         }
     }
