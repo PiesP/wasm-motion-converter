@@ -87,7 +87,7 @@
     "@vitest/coverage-v8": "catalog:",
     "cf": "1.4.0",
     "gifenc": "1.0.3",
-    "magic-string": "1.5.1",
+    "magic-string": "1.5.3",
     "mediabunny": "1.66.5",
     "parse5": "catalog:",
     "playwright": "1.66.1",
