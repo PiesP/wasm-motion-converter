@@ -109,8 +109,41 @@ export class OwnedGifWriter {
 
   private table(palette: number[][] | Uint8Array): void {
     const count = 1 << Math.max(1, Math.ceil(Math.log2(paletteLength(palette))));
+    const totalBytes = count * 3;
+    if (palette instanceof Uint8Array) {
+      const padBytes = totalBytes - palette.byteLength;
+      if (!this.segments) {
+        this.reserve(totalBytes);
+        this.buffer.set(palette, this.cursor);
+        if (padBytes > 0) {
+          this.buffer.fill(0, this.cursor + palette.byteLength, this.cursor + totalBytes);
+        }
+        this.cursor += totalBytes;
+        return;
+      }
+      this.writeImageData(palette);
+      let remaining = padBytes;
+      while (remaining > 0) {
+        if (this.cursor === this.buffer.byteLength) this.sealSegment();
+        const length = Math.min(this.buffer.byteLength - this.cursor, remaining);
+        this.buffer.fill(0, this.cursor, this.cursor + length);
+        this.cursor += length;
+        remaining -= length;
+      }
+      return;
+    }
+    if (!this.segments) {
+      this.reserve(totalBytes);
+      for (let i = 0; i < count; i++) {
+        const color = palette[i];
+        this.buffer[this.cursor++] = color?.[0] ?? 0;
+        this.buffer[this.cursor++] = color?.[1] ?? 0;
+        this.buffer[this.cursor++] = color?.[2] ?? 0;
+      }
+      return;
+    }
     for (let i = 0; i < count; i++) {
-      const color = palette instanceof Uint8Array ? palette.subarray(i * 3, i * 3 + 3) : palette[i];
+      const color = palette[i];
       this.byte(color?.[0] ?? 0);
       this.byte(color?.[1] ?? 0);
       this.byte(color?.[2] ?? 0);

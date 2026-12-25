@@ -417,37 +417,104 @@ impl Prefix {
     }
 
     fn accumulate(&mut self) -> (Bounds, Moments) {
+        if self.wide {
+            self.accumulate_wide()
+        } else {
+            self.accumulate_packed()
+        }
+    }
+
+    fn accumulate_packed(&mut self) -> (Bounds, Moments) {
+        let mut min = [RED_DIM as u8, GREEN_DIM as u8, BLUE_DIM as u8];
+        let mut max = [0; 3];
+        #[cfg(target_feature = "simd128")]
+        {
+            use core::arch::wasm32::{i32x4_add, u32x4_splat, v128_load, v128_store};
+            for red in 1..RED_DIM {
+                let mut plane = [u32x4_splat(0); BLUE_DIM];
+                for green in 1..GREEN_DIM {
+                    let mut row = u32x4_splat(0);
+                    let start = red * STRIDES[0] + green * STRIDES[1];
+                    for (blue, plane_sum) in plane.iter_mut().enumerate().skip(1) {
+                        let index = start + blue;
+                        if self.sums[index][0] != 0 {
+                            let position = [red as u8, green as u8, blue as u8];
+                            for axis in 0..3 {
+                                min[axis] = min[axis].min(position[axis]);
+                                max[axis] = max[axis].max(position[axis]);
+                            }
+                        }
+                        // SAFETY: sums[index] is [u64; 2] (16 bytes); wasm32 v128 load/store
+                        // accept arbitrary byte alignment and each non-wide lane fits u32.
+                        unsafe {
+                            let vbin = v128_load(self.sums[index].as_ptr().cast());
+                            row = i32x4_add(row, vbin);
+                            *plane_sum = i32x4_add(*plane_sum, row);
+                            let prev = v128_load(self.sums[index - STRIDES[0]].as_ptr().cast());
+                            v128_store(
+                                self.sums[index].as_mut_ptr().cast(),
+                                i32x4_add(*plane_sum, prev),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_feature = "simd128"))]
+        {
+            for red in 1..RED_DIM {
+                let mut plane = [[0u64; 2]; BLUE_DIM];
+                for green in 1..GREEN_DIM {
+                    let mut row = [0u64; 2];
+                    let start = red * STRIDES[0] + green * STRIDES[1];
+                    for (blue, plane_sum) in plane.iter_mut().enumerate().skip(1) {
+                        let index = start + blue;
+                        let bin = self.sums[index];
+                        if bin[0] != 0 {
+                            let position = [red as u8, green as u8, blue as u8];
+                            for axis in 0..3 {
+                                min[axis] = min[axis].min(position[axis]);
+                                max[axis] = max[axis].max(position[axis]);
+                            }
+                        }
+                        for k in 0..2 {
+                            row[k] += bin[k];
+                            plane_sum[k] += row[k];
+                            self.sums[index][k] = plane_sum[k] + self.sums[index - STRIDES[0]][k];
+                        }
+                    }
+                }
+            }
+        }
+
+        let bounds = Bounds {
+            low: min.map(|value| value - 1),
+            high: max,
+        };
+        (bounds, self.get(PREFIX_LEN - 1))
+    }
+
+    #[cold]
+    fn accumulate_wide(&mut self) -> (Bounds, Moments) {
         let mut min = [RED_DIM as u8, GREEN_DIM as u8, BLUE_DIM as u8];
         let mut max = [0; 3];
         for red in 1..RED_DIM {
-            let mut plane = [[0u64; 2]; BLUE_DIM];
             let mut full_plane = [Moments::ZERO; BLUE_DIM];
             for green in 1..GREEN_DIM {
-                let mut row = [0u64; 2];
                 let mut full_row = Moments::ZERO;
                 let start = red * STRIDES[0] + green * STRIDES[1];
-                for (blue, plane_sum) in plane.iter_mut().enumerate().skip(1) {
+                for blue in 1..BLUE_DIM {
                     let index = start + blue;
-                    let bin = self.sums[index];
-                    if bin[0] != 0 {
+                    if self.sums[index][0] != 0 {
                         let position = [red as u8, green as u8, blue as u8];
                         for axis in 0..3 {
                             min[axis] = min[axis].min(position[axis]);
                             max[axis] = max[axis].max(position[axis]);
                         }
                     }
-
-                    if self.wide {
-                        full_row = full_row.plus(self.get(index));
-                        full_plane[blue] = full_plane[blue].plus(full_row);
-                        self.put(index, full_plane[blue].plus(self.get(index - STRIDES[0])));
-                        continue;
-                    }
-                    for k in 0..2 {
-                        row[k] += bin[k];
-                        plane_sum[k] += row[k];
-                        self.sums[index][k] = plane_sum[k] + self.sums[index - STRIDES[0]][k];
-                    }
+                    full_row = full_row.plus(self.get(index));
+                    full_plane[blue] = full_plane[blue].plus(full_row);
+                    self.put(index, full_plane[blue].plus(self.get(index - STRIDES[0])));
                 }
             }
         }
