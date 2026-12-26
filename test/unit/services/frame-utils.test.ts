@@ -425,9 +425,9 @@ describe('clearCanvasCache', () => {
       displayHeight: 4,
     } as VideoFrame;
     try {
-      await expect(copyFrameToPixels(frame, 2, 2, { copyPath: null }, 'rgb')).rejects.toBe(
-        memoryError
-      );
+      const strategy = { copyPath: null };
+      await expect(copyFrameToPixels(frame, 2, 2, strategy, 'rgb')).rejects.toBe(memoryError);
+      expect(strategy.copyPath).toBeNull();
       expect(closeBitmap).toHaveBeenCalledOnce();
       expect(context.drawImage).toHaveBeenCalledOnce();
     } finally {

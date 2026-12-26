@@ -460,6 +460,64 @@ describe('decoder-service', () => {
       globalBufferPool.release(pixels);
     };
 
+    it('checks the current codec description on every conversion and recovers after rejection', async () => {
+      vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+      const probe = vi
+        .spyOn(FakeVideoDecoder, 'isConfigSupported')
+        .mockImplementation(async (config) => ({
+          config,
+          supported: config.description !== invalid,
+        }));
+      const invalid = new ArrayBuffer(2);
+      const run = (description: ArrayBuffer) => {
+        const demux = deliveryDemux();
+        return decodeFrames(
+          { ...demux, config: { ...demux.config, codec: 'avc1.42001e', description } },
+          { width: 8, height: 8, onFrameAvailable: releasePixels }
+        );
+      };
+      try {
+        await run(new ArrayBuffer(1));
+        await expect(run(invalid)).rejects.toThrow('Unsupported codec configuration');
+        await run(new ArrayBuffer(3));
+        expect(FakeVideoDecoder.configureCalls).toBe(2);
+      } finally {
+        probe.mockRestore();
+      }
+    });
+
+    it.each([true, false])(
+      'checks the selected acceleration configuration (hardware supported: %s)',
+      async (supported) => {
+        vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+        const configure = vi.spyOn(FakeVideoDecoder.prototype, 'configure');
+        const probe = vi
+          .spyOn(FakeVideoDecoder, 'isConfigSupported')
+          .mockImplementation(async (config) => ({
+            config,
+            supported: config.hardwareAcceleration !== 'prefer-hardware' || supported,
+          }));
+        try {
+          await decodeFrames(deliveryDemux(), {
+            width: 8,
+            height: 8,
+            hwAccel: 'prefer-hardware',
+            onFrameAvailable: releasePixels,
+          });
+          expect(configure).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              hardwareAcceleration: supported ? 'prefer-hardware' : 'prefer-software',
+              optimizeForLatency: false,
+            })
+          );
+          expect(configure).toHaveBeenCalledWith(probe.mock.calls.at(-1)?.[0]);
+        } finally {
+          probe.mockRestore();
+          configure.mockRestore();
+        }
+      }
+    );
+
     function collectDeliveredFrames() {
       const frames: Array<{
         intensity: number;

@@ -19,7 +19,6 @@
  */
 
 import { getErrorMessage } from '@piesp/browser-core/error';
-import { LruMap } from '@piesp/browser-core/util';
 import type { SmartFrameSkipMode } from '@t/conversion-types';
 import {
   DECODED_FRAME_DIMENSION_LIMIT,
@@ -676,7 +675,6 @@ export async function decodeFrames(
     signal?.addEventListener('abort', handleCancellation, { once: true });
   }
 
-  // Check codec support (cached per codec+hw combo)
   let activeConfig: VideoDecoderConfig;
   try {
     activeConfig = await resolveDecoderConfig(demux.config, hwAccel);
@@ -1847,45 +1845,17 @@ export async function decodeFrames(
   return decodeResult as DecodeResult;
 }
 
-// ─── Codec support cache ──────────────────────────────────────────
-// isConfigSupported() is synchronous in some browsers but the spec says
-// it returns a Promise. Cache results to avoid redundant calls when
-// multiple conversions use the same codec.
-
-interface CachedConfig {
-  config: VideoDecoderConfig;
-  hwSupported: boolean;
-}
-
-const CONFIG_CACHE_MAX_SIZE = 20;
-
-const configCache = new LruMap<string, CachedConfig>(CONFIG_CACHE_MAX_SIZE);
-
-function configCacheKey(cfg: VideoDecoderConfig): string {
-  return `${cfg.codec}-${cfg.codedWidth}x${cfg.codedHeight}-${cfg.hardwareAcceleration ?? 'default'}`;
-}
-
+// Codec and dimensions alone do not identify the stream's initialization data.
+// Probe once per conversion without retaining previous files' descriptions.
 async function resolveDecoderConfig(
   baseConfig: VideoDecoderConfig,
   hwAccel: 'prefer-hardware' | 'prefer-software'
 ): Promise<VideoDecoderConfig> {
-  const key = configCacheKey(baseConfig);
-  let cached = configCache.get(key);
-
-  if (!cached) {
-    const support = await VideoDecoder.isConfigSupported(baseConfig);
-    if (!support.supported) {
-      throw new Error(`Unsupported codec configuration: ${baseConfig.codec}`);
-    }
-    // Check HW support with a HW-specific config
-    const hwConfig = { ...baseConfig, hardwareAcceleration: 'prefer-hardware' as const };
-    const hwSupport = await VideoDecoder.isConfigSupported(hwConfig);
-    cached = { config: baseConfig, hwSupported: hwSupport.supported === true };
-    configCache.set(key, cached);
+  const config = { ...baseConfig, hardwareAcceleration: hwAccel, optimizeForLatency: false };
+  if ((await VideoDecoder.isConfigSupported(config)).supported) return config;
+  if (hwAccel === 'prefer-hardware') {
+    const software = { ...config, hardwareAcceleration: 'prefer-software' as const };
+    if ((await VideoDecoder.isConfigSupported(software)).supported) return software;
   }
-
-  if (hwAccel === 'prefer-hardware' && cached.hwSupported) {
-    return { ...baseConfig, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: false };
-  }
-  return { ...baseConfig, hardwareAcceleration: 'prefer-software', optimizeForLatency: false };
+  throw new Error(`Unsupported codec configuration: ${baseConfig.codec}`);
 }
