@@ -34,10 +34,6 @@ const resetErrorState = (): void => {
   });
 };
 
-const resetAnalysisState = (): void => {
-  setVideoMetadata(null);
-};
-
 async function awaitAdvisory<T>(loading: Promise<T>, signal: AbortSignal): Promise<T> {
   // Neither import() nor the decoder capability query is abortable. Observe a
   // late rejection while allowing a retired analysis to release its UI state.
@@ -67,7 +63,7 @@ export async function handleFileSelected(
 
   runtime.resetRuntimeState();
   resetErrorState();
-  resetAnalysisState();
+  setVideoMetadata(null);
 
   // A new selection supersedes the previous file even when validation fails.
   // Keeping the old input here would make Retry process a different file than
