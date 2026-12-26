@@ -58,20 +58,11 @@ export const LOCALES: readonly LocaleInfo[] = APP_LOCALE_CODES.map((code) => {
 /** Default locale */
 export const DEFAULT_LOCALE: Locale = 'en';
 
-/** Auto-detect option for LanguageSelector dropdown. */
-export interface AutoOption extends Omit<LocaleInfo, 'code'> {
-  code: 'auto';
-}
-
-export const AUTO_OPTION: AutoOption = {
-  code: 'auto',
-  name: 'Auto',
-  englishName: 'Auto',
-  dir: 'ltr',
-};
-
-/** All options for the language selector dropdown (auto + all locales). */
-export const ALL_LOCALE_OPTIONS: readonly (AutoOption | LocaleInfo)[] = [AUTO_OPTION, ...LOCALES];
+// Automatic detection has a translated label, not a native language name.
+export const ALL_LOCALE_OPTIONS: readonly ({ code: 'auto' } | LocaleInfo)[] = [
+  { code: 'auto' },
+  ...LOCALES,
+];
 
 /** Translation namespace keys */
 export interface TranslationKeys {

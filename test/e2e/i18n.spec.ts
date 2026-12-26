@@ -214,7 +214,10 @@ test.describe('i18n: Language selector interaction', () => {
       if (frame === page.mainFrame()) documentNavigations += 1;
     });
 
+    const automatic = page.getByTestId('language-selector').locator('option[value="auto"]');
+    await expect(automatic).toHaveText('Auto');
     await selector.selectOption('ko');
+    await expect(automatic).toHaveText('자동');
     await expect(page.getByText(KO.subtitle, { exact: true })).toBeVisible();
     await expect(root).toHaveAttribute('lang', 'ko');
     await expect(root).toHaveAttribute('dir', 'ltr');
@@ -234,6 +237,7 @@ test.describe('i18n: Language selector interaction', () => {
     await expect(root).toHaveAttribute('lang', 'ar');
     await expect(root).toHaveAttribute('dir', 'rtl');
     await expect(page.getByRole('combobox', { name: 'اختر اللغة', exact: true })).toHaveValue('ar');
+    await expect(automatic).toHaveText('تلقائي');
   });
 });
 
