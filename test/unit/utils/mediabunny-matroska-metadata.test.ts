@@ -25,6 +25,7 @@ const ID = {
   trackUid: 0x73c5,
   trackType: 0x83,
   codecId: 0x86,
+  codecPrivate: 0x63a2,
   video: 0xe0,
   pixelWidth: 0xb0,
   pixelHeight: 0xba,
@@ -86,7 +87,8 @@ function segment(
   location: 'leading' | 'later',
   attachmentCount = 1,
   infoChildren: Uint8Array[] = [],
-  clusterChildren: Uint8Array[] = []
+  clusterChildren: Uint8Array[] = [],
+  codecId = 'V_VP8'
 ): Uint8Array {
   const duration = new Uint8Array(8);
   new DataView(duration.buffer).setFloat64(0, 1_000);
@@ -98,7 +100,8 @@ function segment(
       element(ID.trackNumber, Uint8Array.of(1)),
       element(ID.trackUid, Uint8Array.of(index)),
       element(ID.trackType, Uint8Array.of(1)),
-      element(ID.codecId, text('V_VP8')),
+      element(ID.codecId, text(codecId)),
+      ...(codecId === 'V_PRORES' ? [element(ID.codecPrivate, text('apch'))] : []),
       element(
         ID.video,
         element(ID.pixelWidth, Uint8Array.of(16)),
@@ -227,6 +230,38 @@ afterEach(() => {
 });
 
 describe('installed Matroska descriptive metadata policy', () => {
+  it('bounds laced frames after adding their codec headers', async () => {
+    const lace = element(
+      ID.simpleBlock,
+      Uint8Array.of(0x81, 0, 1, 0x84, 1),
+      Uint8Array.from({ length: 12 }, (_, index) => index + 1)
+    );
+    const media = matroska(segment(1, 'leading', 0, [], [lace], 'V_PRORES'));
+    const readLace = async (limit: number) => {
+      const input = createMediaBunnyInput(media);
+      (input as Input & { _maxEncodedPacketBytes: number })._maxEncodedPacketBytes = limit;
+      try {
+        const [track] = await input.getVideoTracks();
+        if (!track) throw new Error('Expected a ProRes track');
+        const sink = new EncodedPacketSink(track);
+        const first = await sink.getFirstPacket();
+        if (!first) throw new Error('Expected an initial packet');
+        const packet = await sink.getNextPacket(first);
+        if (!packet) throw new Error('Expected a laced packet');
+        return packet.data;
+      } finally {
+        input.dispose();
+      }
+    };
+
+    await expect(readLace(27)).rejects.toThrow(
+      /Matroska packet exceeds the configured memory limit/
+    );
+    await expect(readLace(28)).resolves.toEqual(
+      Uint8Array.of(0, 0, 0, 14, 105, 99, 112, 102, 1, 2, 3, 4, 5, 6)
+    );
+  });
+
   it('does not decode or retain descriptive children reached through shared traversal', async () => {
     const privateTitle = 'SKIP_ME_361';
     const orphanTitle = 'CLUSTER_361';

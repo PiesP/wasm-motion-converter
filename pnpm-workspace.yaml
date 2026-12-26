@@ -4,7 +4,7 @@ overrides:
   # GHSA-wp8c-jm64-5g84. Remove when the Solid JSX plugin accepts patched parse5.
   "babel-plugin-jsx-dom-expressions@0.40.14>parse5": "catalog:"
   # Current Rolldown/Oxc callers do not need this optional fallback; revisit on toolchain updates.
-  "@voidzero-dev/vite-plus-core@8.4.4001>esbuild": "-"
+  "@voidzero-dev/vite-plus-core@8.4.5000>esbuild": "-"
 
 # Fail closed on unreviewed dependency scripts and exotic transitive sources.
 strictDepBuilds: true
@@ -28,13 +28,13 @@ trustPolicy: no-downgrade
 trustPolicyIgnoreAfter: 525600
 
 patchedDependencies:
-  mediabunny@1.66.5: patches/mediabunny@1.66.5.patch
+  mediabunny@1.66.8: patches/mediabunny@1.66.8.patch
   playwright-core@1.66.1: patches/playwright-core@1.66.1.patch
   wasm-webp@0.1.0: patches/wasm-webp@0.1.0.patch
 catalog:
   parse5: 8.1.1
-  vite: npm:@voidzero-dev/vite-plus-core@8.4.4001
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.5000
   vitest: 5.1.2
-  vite-plus: 1.11.1
+  vite-plus: 1.12.0
   "@vitest/coverage-v8": 5.1.2
   "@vitest/browser-playwright": 5.1.2
