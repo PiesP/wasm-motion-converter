@@ -206,35 +206,32 @@ export async function copyFrameToPixels(
   const needsScaling = srcW !== width || srcH !== height;
   const needsTransform = rotation !== 0;
 
-  if (ctx.copyPath === 'canvas' || needsScaling || needsTransform) {
-    ctx.copyPath = 'canvas';
-    return copyFrameCanvas(frame, width, height, pixelFormat, rotation);
-  }
+  if (ctx.copyPath !== 'canvas' && !needsScaling && !needsTransform) {
+    const cachedStrategy = ctx.copyPath;
+    if (cachedStrategy) {
+      try {
+        return await copyFrameNative(frame, width, height, cachedStrategy, pixelFormat);
+      } catch (error) {
+        if (isMemoryAdmissionError(error)) throw error;
+        ctx.copyPath = null;
+      }
+    }
 
-  const cachedStrategy = ctx.copyPath;
-  if (cachedStrategy) {
-    try {
-      return await copyFrameNative(frame, width, height, cachedStrategy, pixelFormat);
-    } catch (error) {
-      if (isMemoryAdmissionError(error)) throw error;
-      ctx.copyPath = null;
+    for (const strategy of NATIVE_COPY_STRATEGIES) {
+      if (strategy === cachedStrategy) continue;
+      try {
+        const result = await copyFrameNative(frame, width, height, strategy, pixelFormat);
+        ctx.copyPath = strategy;
+        return result;
+      } catch (error) {
+        if (isMemoryAdmissionError(error)) throw error;
+        // Probe the next native layout only during first-frame strategy discovery.
+      }
     }
   }
-
-  for (const strategy of NATIVE_COPY_STRATEGIES) {
-    if (strategy === cachedStrategy) continue;
-    try {
-      const result = await copyFrameNative(frame, width, height, strategy, pixelFormat);
-      ctx.copyPath = strategy;
-      return result;
-    } catch (error) {
-      if (isMemoryAdmissionError(error)) throw error;
-      // Probe the next native layout only during first-frame strategy discovery.
-    }
-  }
-
+  const pixels = await copyFrameCanvas(frame, width, height, pixelFormat, rotation);
   ctx.copyPath = 'canvas';
-  return copyFrameCanvas(frame, width, height, pixelFormat, rotation);
+  return pixels;
 }
 
 async function copyFrameNative(
