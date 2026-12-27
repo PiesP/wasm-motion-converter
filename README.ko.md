@@ -43,8 +43,10 @@ Cross-Origin-Opener-Policy(COOP)와 Cross-Origin-Embedder-Policy(COEP) 헤더는
 
 ## 개발
 
-이 프로젝트는 AI 도구의 도움을 받아 개발합니다. 설정과 검증 방법은
-[기여 안내](./CONTRIBUTING.md)에, 테스트 프로필과 픽스처는
+개발자 한 명이 AI의 도움을 받아 이 프로젝트를 관리합니다.
+외부 풀 리퀘스트와 패치 파일은 받지 않습니다.
+
+설정과 검증 방법은 [개발 안내](./CONTRIBUTING.md)에, 테스트 프로필과 픽스처는
 [테스트 안내](./test/README.md)에 설명되어 있습니다.
 
 ## 지원

@@ -41,9 +41,11 @@ Cross-Origin-Opener-Policy（COOP）と Cross-Origin-Embedder-Policy（COEP）�
 
 ## 開発
 
-このプロジェクトは AI ツールの支援を受けて開発されています。セットアップと検証手順は
-[Contributing](./CONTRIBUTING.md) に、テストプロファイルとフィクスチャは
-[テストガイド](./test/README.md) に記載しています。
+このプロジェクトは、1 人の開発者が AI を活用して保守しています。
+外部からのプルリクエストやパッチは受け付けていません。
+
+セットアップと検証手順は[開発ガイド](./CONTRIBUTING.md)を、テストプロファイルと
+フィクスチャは[テストガイド](./test/README.md)を参照してください。
 
 ## サポート
 
