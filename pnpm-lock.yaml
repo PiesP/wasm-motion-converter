@@ -236,9 +236,6 @@ importers:
       '@tailwindcss/vite':
         specifier: 4.3.5
         version: 4.3.5(@voidzero-dev/vite-plus-core@8.4.5000(@types/node@26.6.12)(jiti@2.7.0))
-      '@types/dom-webcodecs':
-        specifier: ^0.1.19
-        version: 0.1.19
       '@types/node':
         specifier: 26.6.12
         version: 26.6.12
