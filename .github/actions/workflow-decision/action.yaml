@@ -1,0 +1,5 @@
+name: Workflow gate decision
+description: Validate CI or security results and routing supplied by the calling workflow.
+runs:
+  using: node24
+  main: index.mjs
