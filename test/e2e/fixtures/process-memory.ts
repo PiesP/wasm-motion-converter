@@ -55,6 +55,11 @@ function readKilobytes(text: string, field: string): number | null {
   return match ? Number(match[1]) / 1024 : null;
 }
 
+function readFailure(source: string, error: unknown): string {
+  const code = error instanceof Error && 'code' in error ? error.code : undefined;
+  return typeof code === 'string' ? `${source}: read failed (${code})` : `${source}: read failed`;
+}
+
 export async function readLinuxProcessMemory(
   pid: number,
   readTextFile: ReadTextFile = (path) => readFile(path, 'utf8')
@@ -73,8 +78,8 @@ export async function readLinuxProcessMemory(
     else pssSource = 'smaps_rollup';
     if (rssMB === null) errors.push('smaps_rollup: missing Rss');
     else rssSource = 'smaps_rollup';
-  } catch {
-    errors.push('smaps_rollup: read failed');
+  } catch (error) {
+    errors.push(readFailure('smaps_rollup', error));
   }
 
   if (rssMB === null) {
@@ -83,8 +88,8 @@ export async function readLinuxProcessMemory(
       rssMB = readKilobytes(status, 'VmRSS');
       if (rssMB === null) errors.push('status: missing VmRSS');
       else rssSource = 'status';
-    } catch {
-      errors.push('status: read failed');
+    } catch (error) {
+      errors.push(readFailure('status', error));
     }
   }
 
