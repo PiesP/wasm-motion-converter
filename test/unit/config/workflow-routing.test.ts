@@ -306,6 +306,26 @@ esac
 
 describe('Workflow change routing', () => {
   it.each([
+    '.github/actions/workflow-decision/action.yaml',
+    '.github/actions/workflow-decision/index.mjs',
+    '.github/actions/workflow-decision/decision.ts',
+    '.github/actions/tsconfig.json',
+  ])('routes %s to quality, unit and CodeQL while preserving secret scanning', (path) => {
+    expect(classify([path])).toEqual({
+      all: 'false',
+      quality: 'true',
+      unit: 'true',
+      e2e: 'false',
+      build: 'false',
+      dependency: 'false',
+      codeql: 'true',
+      semgrep: 'true',
+      semgrep_full: 'true',
+      security_tools: 'true',
+    });
+  });
+
+  it.each([
     'test/unit/services/owned-read-credit-model/OwnedReadCredit.tla',
     'test/unit/services/owned-read-credit-model/OwnedReadCredit.cfg',
     'test/unit/services/owned-read-credit-model/check.ts',

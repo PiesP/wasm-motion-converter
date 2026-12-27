@@ -114,6 +114,7 @@ function classifyPath(routes: Routes, path: string): void {
     enable(routes, 'unit', 'dependency', 'codeql', 'semgrep', 'semgrep_full', 'security_tools');
   } else if (path.startsWith('.github/workflows/') || path.startsWith('.github/actions/')) {
     enable(routes, 'unit', 'codeql', 'semgrep', 'semgrep_full', 'security_tools');
+    if (path.startsWith('.github/actions/')) enable(routes, 'quality');
   } else if (
     ['.github/threat-model.md', '.github/SECURITY.md', '.github/dependabot.yaml'].includes(path)
   ) {
