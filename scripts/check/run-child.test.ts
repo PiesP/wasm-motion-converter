@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -358,16 +358,17 @@ test(
   {
     skip: process.platform === 'win32',
   },
-  async () => {
+  async ({ onTestFinished }) => {
     const dir = mkdtempSync(join(tmpdir(), 'wmc-command-signal-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     const childScript = join(dir, 'child.mjs');
     const marker = join(dir, 'marker');
     writeFileSync(
       childScript,
       `import { writeFileSync } from 'node:fs';
-writeFileSync(process.argv[2], 'ready');
 process.on('SIGTERM', () => { writeFileSync(process.argv[2], 'stopped'); process.exit(0); });
 setInterval(() => {}, 1000);
+process.stdout.write('ready\\n');
 `
     );
     const runnerUrl = new URL('./run-child.ts', import.meta.url).href;
@@ -379,21 +380,42 @@ setInterval(() => {}, 1000);
         '-e',
         `import { runChild } from ${JSON.stringify(runnerUrl)}; process.exitCode = await runChild(${JSON.stringify(childScript)}, [${JSON.stringify(marker)}]);`,
       ],
-      { stdio: 'ignore' }
+      // Own a process group for cleanup and keep its inherited stdout open until the fixture exits.
+      { detached: true, stdio: ['ignore', 'pipe', 'inherit'] }
     );
-    try {
-      for (let attempt = 0; attempt < 100 && !existsSync(marker); attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
+    let hasClosed = false;
+    const closed = new Promise<number | null>((resolve) => {
+      supervisor.once('close', (code) => {
+        hasClosed = true;
+        resolve(code);
+      });
+    });
+    const failed = new Promise<never>((_, reject) => supervisor.once('error', reject));
+    onTestFinished(async () => {
+      if (!hasClosed && supervisor.pid !== undefined) {
+        try {
+          process.kill(-supervisor.pid, 'SIGKILL');
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
+        }
       }
-      assert.equal(readFileSync(marker, 'utf8'), 'ready');
-      const closed = new Promise<number | null>((resolve) => supervisor.once('close', resolve));
-      supervisor.kill('SIGTERM');
-      const code = await closed;
-      assert.equal(code, 143);
-      assert.equal(readFileSync(marker, 'utf8'), 'stopped');
-    } finally {
-      supervisor.kill('SIGKILL');
-      rmSync(dir, { recursive: true, force: true });
-    }
+      await closed;
+    });
+
+    const ready = new Promise<string>((resolve, reject) => {
+      let output = '';
+      supervisor.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        output += chunk;
+        if (output.includes('\n')) resolve(output);
+      });
+      supervisor.once('close', () => reject(new Error('Supervisor closed before readiness')));
+      AbortSignal.timeout(2_000).addEventListener('abort', () => {
+        reject(new Error('Child did not become ready'));
+      });
+    });
+    assert.equal(await Promise.race([ready, failed]), 'ready\n');
+    assert.ok(supervisor.kill('SIGTERM'));
+    assert.equal(await Promise.race([closed, failed]), 143);
+    assert.equal(readFileSync(marker, 'utf8'), 'stopped');
   }
 );
