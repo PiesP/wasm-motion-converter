@@ -3,17 +3,17 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  closeSync,
   copyFileSync,
   createReadStream,
   mkdtempSync,
-  openSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buffer } from 'node:stream/consumers';
 
 const tlcUrl = 'https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar';
 const tlcDigest = '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88';
@@ -100,39 +100,48 @@ async function check(directory: string, signal: AbortSignal): Promise<number> {
     stagedConfig,
     readFileSync(stagedConfig, 'utf8').replace('EarlyReturn = FALSE', 'EarlyReturn = TRUE')
   );
-  const controlLog = join(directory, 'control.log');
-  const log = openSync(controlLog, 'wx');
-  let controlStatus: number;
-  try {
-    controlStatus = await runTlc('control', log);
-  } finally {
-    closeSync(log);
-  }
-  const output = readFileSync(controlLog);
-  process.stdout.write(output);
-  // TLC 2.19 exits 12 for an invariant violation.
-  if (controlStatus !== 12 || !output.includes('Invariant CreditConservation is violated')) {
-    throw new Error('Early-return control did not produce the expected counterexample');
-  }
+  await checkEarlyReturn(directory, (fd) => runTlc('control', fd));
+  signal.throwIfAborted();
   return 0;
 }
 
-const controller = new AbortController();
-const cancel = (signal: NodeJS.Signals): void => controller.abort(signal);
-const scratch = mkdtempSync(join(tmpdir(), 'owned-read-credit-'));
-process.on('SIGINT', cancel);
-process.on('SIGTERM', cancel);
-try {
-  process.exitCode = await check(scratch, controller.signal);
-} catch (error) {
-  if (controller.signal.aborted) {
-    process.exitCode = controller.signal.reason === 'SIGINT' ? 130 : 143;
-  } else {
-    console.error(error instanceof Error ? error.message : error);
-    process.exitCode = 1;
+export async function checkEarlyReturn(
+  directory: string,
+  runControl: (fd: number) => Promise<number>
+): Promise<void> {
+  // Read the handle inherited by TLC, even if a different file now occupies the path.
+  const log = await open(join(directory, 'control.log'), 'wx+');
+  try {
+    const status = await runControl(log.fd);
+    const output = await buffer(log.createReadStream({ start: 0, autoClose: false }));
+    process.stdout.write(output);
+    // TLC 2.19 exits 12 for an invariant violation.
+    if (status !== 12 || !output.includes('Invariant CreditConservation is violated')) {
+      throw new Error('Early-return control did not produce the expected counterexample');
+    }
+  } finally {
+    await log.close();
   }
-} finally {
-  rmSync(scratch, { recursive: true, force: true });
-  process.off('SIGINT', cancel);
-  process.off('SIGTERM', cancel);
+}
+
+if (import.meta.main) {
+  const controller = new AbortController();
+  const cancel = (signal: NodeJS.Signals): void => controller.abort(signal);
+  const scratch = mkdtempSync(join(tmpdir(), 'owned-read-credit-'));
+  process.on('SIGINT', cancel);
+  process.on('SIGTERM', cancel);
+  try {
+    process.exitCode = await check(scratch, controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      process.exitCode = controller.signal.reason === 'SIGINT' ? 130 : 143;
+    } else {
+      console.error(error instanceof Error ? error.message : error);
+      process.exitCode = 1;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    process.off('SIGINT', cancel);
+    process.off('SIGTERM', cancel);
+  }
 }
