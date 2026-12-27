@@ -17,6 +17,14 @@ describe('dependency review policy', () => {
     }
   });
 
+  it('excludes only the reviewed workflow decision action from GitHub Actions updates', () => {
+    const updates = dependabot.split(/^ {2}- package-ecosystem: "github-actions"$/m)[1] ?? '';
+    expect(updates.match(/^ {4}ignore:\n((?: {6}[^\n]+\n)+)/m)?.[1]).toBe(
+      '      - dependency-name: "PiesP/wasm-motion-converter/.github/actions/workflow-decision"\n'
+    );
+    expect(updates).toContain('    open-pull-requests-limit: 3\n');
+  });
+
   it('grants no workflow or CI script automated PR approval or merge path', () => {
     const sources = ['.github/workflows', 'scripts/ci'].flatMap((directory) =>
       readdirSync(resolve(root, directory))

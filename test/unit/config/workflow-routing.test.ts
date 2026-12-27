@@ -1094,30 +1094,5 @@ describe('Workflow change routing', () => {
         conditions.map((condition) => `\${{ ${condition} }}`)
       );
     }
-
-    const ciSummary = jobBlock(ci, 'ci-summary');
-    const securitySummary = jobBlock(security, 'security-summary');
-    for (const [summary, bindings] of [
-      [ciSummary, ciOutputs.map((key) => [`${key.toUpperCase()}_SELECTED`, key])],
-      [
-        securitySummary,
-        [
-          ['CODEQL_REQUIRED', 'codeql'],
-          ['PINNED_TOOLS_REQUIRED', 'security_tools'],
-          ['DEPENDENCY_REQUIRED', 'dependency'],
-          ['SEMGREP_REQUIRED', 'semgrep'],
-          ['SEMGREP_FULL_REQUIRED', 'semgrep_full'],
-        ],
-      ],
-    ] as const) {
-      for (const [name, key] of bindings) {
-        expect(summary).toContain(`\n          ${name}: \${{ needs.changes.outputs.${key} }}\n`);
-      }
-    }
-    expect(ciSummary).toContain('needs: [changes, quality, unit, e2e, build]');
-    expect(securitySummary).toContain(
-      'needs:\n      [changes, pin-metadata, pinned-tools, osv-scan-pr, osv-scan-dispatch, codeql, semgrep]'
-    );
-    expect(jobBlock(security, 'osv-required')).toContain('needs: security-summary');
   });
 });

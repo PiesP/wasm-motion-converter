@@ -472,18 +472,22 @@ jobs:
         with:
           sarif_file: semgrep.sarif
 
-  security-summary:
-    name: Security scan summary
+  security-decision:
+    name: Validate security job results
     if: ${{ always() }}
     needs:
       [changes, pin-metadata, pinned-tools, osv-scan-pr, osv-scan-dispatch, codeql, semgrep]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
+    permissions: {}
     steps:
-      - name: Summarize and validate event-specific scans
+      - uses: PiesP/browser-core/automation/actions/prepare-node-trust@381b4ca733494cf069212cd0d16458389a83c623
+        id: node_trust
+
+      - name: Evaluate event-specific security results
+        uses: PiesP/wasm-motion-converter/.github/actions/workflow-decision@23057ce615b47009786abfabaaac92af1ddbba0c
         env:
+          WORKFLOW_DECISION: security
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           PIN_METADATA_RESULT: ${{ needs.pin-metadata.result }}
@@ -499,6 +503,25 @@ jobs:
           DEPENDENCY_REQUIRED: ${{ needs.changes.outputs.dependency }}
           SEMGREP_REQUIRED: ${{ needs.changes.outputs.semgrep }}
           SEMGREP_FULL_REQUIRED: ${{ needs.changes.outputs.semgrep_full }}
+
+  security-summary:
+    name: Security scan summary
+    if: ${{ always() }}
+    needs:
+      [changes, pin-metadata, pinned-tools, osv-scan-pr, osv-scan-dispatch, codeql, semgrep, security-decision]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Record scan outcomes independently of the decision runtime
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          PIN_METADATA_RESULT: ${{ needs.pin-metadata.result }}
+          PINNED_TOOLS_RESULT: ${{ needs.pinned-tools.result }}
+          OSV_PR_RESULT: ${{ needs.osv-scan-pr.result }}
+          OSV_FULL_RESULT: ${{ needs.osv-scan-dispatch.result }}
+          CODEQL_RESULT: ${{ needs.codeql.result }}
+          SEMGREP_RESULT: ${{ needs.semgrep.result }}
         run: |
           set -euo pipefail
 
@@ -516,73 +539,9 @@ jobs:
             echo "| Semgrep | $SEMGREP_RESULT |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          failed=0
-          expect_success() {
-            local label="$1"
-            local result="$2"
-            if [[ "$result" != "success" ]]; then
-              echo "Expected $label to succeed for $EVENT_NAME, got: $result" >&2
-              failed=1
-            fi
-          }
-
-          expect_when_required() {
-            local required="$1"
-            local label="$2"
-            local result="$3"
-            if [[ "$required" == "true" ]]; then
-              expect_success "$label" "$result"
-            elif [[ "$result" != "skipped" ]]; then
-              echo "Expected irrelevant $label to skip for $EVENT_NAME, got: $result" >&2
-              failed=1
-            fi
-          }
-
-          expect_success "security routing" "$CHANGES_RESULT"
-          expect_success "scanner pin metadata" "$PIN_METADATA_RESULT"
-          if [[ ! "$OSV_SCANNER_IMAGE" =~ ^ghcr[.]io/google/osv-scanner-action@sha256:[0-9a-f]{64}$ ]]; then
-            echo "Missing or invalid reviewed OSV scanner image output" >&2
-            failed=1
-          fi
-          if [[ ! "$SEMGREP_IMAGE" =~ ^semgrep/semgrep:[0-9]+[.][0-9]+[.][0-9]+@sha256:[0-9a-f]{64}$ ]]; then
-            echo "Missing or invalid reviewed Semgrep image output" >&2
-            failed=1
-          fi
-          for selection in "$CODEQL_REQUIRED" "$PINNED_TOOLS_REQUIRED" "$DEPENDENCY_REQUIRED" "$SEMGREP_REQUIRED" "$SEMGREP_FULL_REQUIRED"; do
-            if [[ ! "$selection" =~ ^(true|false)$ ]]; then
-              echo "Missing or invalid security routing decision: $selection" >&2
-              failed=1
-            fi
-          done
-
-          expect_when_required "$CODEQL_REQUIRED" "CodeQL" "$CODEQL_RESULT"
-          expect_success "Semgrep" "$SEMGREP_RESULT"
-          case "$EVENT_NAME" in
-            pull_request)
-              expect_success "OSV PR diff" "$OSV_PR_RESULT"
-              expect_when_required "false" "OSV full alternate" "$OSV_FULL_RESULT"
-              ;;
-            merge_group)
-              expect_success "OSV full" "$OSV_FULL_RESULT"
-              expect_when_required "false" "OSV PR alternate" "$OSV_PR_RESULT"
-              ;;
-            push|schedule)
-              expect_when_required "$PINNED_TOOLS_REQUIRED" "pinned tool freshness" "$PINNED_TOOLS_RESULT"
-              expect_success "OSV full" "$OSV_FULL_RESULT"
-              expect_when_required "false" "OSV PR alternate" "$OSV_PR_RESULT"
-              ;;
-            workflow_dispatch)
-              expect_success "pinned tool freshness" "$PINNED_TOOLS_RESULT"
-              expect_success "OSV full" "$OSV_FULL_RESULT"
-              expect_when_required "false" "OSV PR alternate" "$OSV_PR_RESULT"
-              ;;
-            *)
-              echo "Unsupported security workflow event: $EVENT_NAME" >&2
-              failed=1
-              ;;
-          esac
-
-          exit "$failed"
+      - name: Require a successful security decision
+        if: ${{ always() && needs.security-decision.result != 'success' }}
+        run: exit 1
 
   osv-required:
     # Keep the live required name while the event-selected scan jobs use unique identities.
@@ -591,6 +550,7 @@ jobs:
     needs: security-summary
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions: {}
     steps:
       - name: Require the event-selected OSV security decision
         env:
