@@ -76,6 +76,8 @@ jobs:
     name: Classify security changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       dependency: ${{ steps.route.outcome == 'success' && steps.route.outputs.dependency || 'true' }}
       codeql: ${{ steps.route.outcome == 'success' && steps.route.outputs.codeql || 'true' }}
@@ -104,61 +106,12 @@ jobs:
           install-dependencies: 'false'
 
       - name: 🧭 Classify changed paths
-        id: classify
+        id: route
         if: ${{ steps.routing_checkout.outcome == 'success' && steps.routing_runtime.outcome == 'success' }}
         continue-on-error: true
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          TRUSTED_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          classifier=scripts/ci/classify-workflow-changes.ts
-          case "$EVENT_NAME" in
-            pull_request | merge_group)
-              classifier="$RUNNER_TEMP/trusted-classify-workflow-changes.ts"
-              [[ "$TRUSTED_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-              # A trusted base without this file fails routing and enables every gate.
-              git show "$TRUSTED_BASE_SHA:scripts/ci/classify-workflow-changes.ts" > "$classifier"
-              ;;
-          esac
-          node --experimental-strip-types "$classifier"
-
-      - name: 🛡️ Resolve fail-open routing
-        id: route
-        if: ${{ always() }}
-        continue-on-error: true
-        env:
-          CLASSIFY_OUTCOME: ${{ steps.classify.outcome }}
-          DEPENDENCY: ${{ steps.classify.outputs.dependency }}
-          CODEQL: ${{ steps.classify.outputs.codeql }}
-          SEMGREP: ${{ steps.classify.outputs.semgrep }}
-          SEMGREP_FULL: ${{ steps.classify.outputs.semgrep_full }}
-          SECURITY_TOOLS: ${{ steps.classify.outputs.security_tools }}
-        run: |
-          set -euo pipefail
-          valid=true
-          for value in "$DEPENDENCY" "$CODEQL" "$SEMGREP" "$SEMGREP_FULL" "$SECURITY_TOOLS"; do
-            if [[ ! "$value" =~ ^(true|false)$ ]]; then
-              valid=false
-            fi
-          done
-
-          if [[ "$CLASSIFY_OUTCOME" != "success" || "$valid" != "true" ]]; then
-            echo "Change routing failed; enabling every security gate."
-            DEPENDENCY=true
-            CODEQL=true
-            SEMGREP=true
-            SEMGREP_FULL=true
-            SECURITY_TOOLS=true
-          fi
-
-          {
-            echo "dependency=$DEPENDENCY"
-            echo "codeql=$CODEQL"
-            echo "semgrep=$SEMGREP"
-            echo "semgrep_full=$SEMGREP_FULL"
-            echo "security_tools=$SECURITY_TOOLS"
-          } >> "$GITHUB_OUTPUT"
+        uses: PiesP/browser-core/automation/actions/classify-changes@4bd33a16f92e6913b948f8130c67222b8217263d
+        with:
+          profile: converter
 
   pinned-tools:
     name: 🔄 Pinned tool freshness
@@ -200,7 +153,7 @@ jobs:
           observation="$RUNNER_TEMP/scanner-pin-observation.json"
           result=0
           node --experimental-strip-types "${{ steps.scanner_helper.outputs.helper-path }}" check --json "$pin_metadata" > "$observation" || result=$?
-          OBSERVATION="$observation" node -e '
+          OBSERVATION="$observation" node - <<'NODE'
             const observation = JSON.parse(require("node:fs").readFileSync(process.env.OBSERVATION, "utf8"));
             for (const check of observation.checks ?? []) {
               if (check.status === "different" && check.id !== "osv_digest")
@@ -213,7 +166,7 @@ jobs:
             }
             if (observation.semgrepDigest?.status === "not_checked") console.log("semgrep_digest: not_checked");
             if (observation.status === "incomplete") console.error("check-pinned-tools: incomplete observation; review artifact.");
-          '
+          NODE
           exit "$result"
 
       - name: 📊 Upload scanner pin observation

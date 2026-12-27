@@ -1,14 +1,115 @@
 // GitHub Actions expressions are literal workflow assertions.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { describe, expect, it } from 'vite-plus/test';
 
 const root = resolve(import.meta.dirname, '../../..');
-const classifier = resolve(root, 'scripts/ci/classify-workflow-changes.ts');
+const classifierPath = 'scripts/ci/classify-workflow-changes.ts';
+const classifier = resolve(root, classifierPath);
+const reviewedProviderSha = '4bd33a16f92e6913b948f8130c67222b8217263d';
+const ciOutputs = ['quality', 'unit', 'e2e', 'build'];
+const securityOutputs = ['dependency', 'codeql', 'semgrep', 'semgrep_full', 'security_tools'];
+const providerOutputs = ['all', ...ciOutputs, ...securityOutputs];
+const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
+const security = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
+
+// Treat these files as offline copies of the reviewed action, independent of the runtime gitlink.
+function providerFile(name: string, sha256: string): Buffer {
+  const bytes = readFileSync(resolve(root, 'test/fixtures/classifier-provider', `${name}.txt`));
+  expect(createHash('sha256').update(bytes).digest('hex'), name).toBe(sha256);
+  return bytes;
+}
+
+function providerAction() {
+  return providerFile(
+    'action.yaml',
+    '60a9e6ecf0564be24f08428485ec24cb0a1e5e9131f1c380933ffe1a65005823'
+  ).toString('utf8');
+}
+
+function actionFixture(directory: string, checkout: string) {
+  const action = providerAction();
+  const source = providerFile(
+    'classify.ts',
+    'a91a05f9bc11b8062ccb2b41e485854c2772c243b7b727115de99ea8b6ae65bc'
+  );
+  const command = action.match(/^ {6}run: (.+)$/m)?.[1];
+  if (!command) throw new Error('Classifier action has no run command');
+
+  const actionPath = join(directory, 'reviewed provider');
+  const runner = join(directory, 'runner temp');
+  const eventPath = join(directory, 'event.json');
+  const output = join(directory, 'github output');
+  const previousOutput = 'existing=true\n';
+  mkdirSync(actionPath);
+  mkdirSync(runner);
+  writeFileSync(join(actionPath, 'classify.ts'), source);
+  return (event: string, payload: unknown = {}, base = '', githubSha = '', head = githubSha) => {
+    writeFileSync(eventPath, JSON.stringify(payload));
+    writeFileSync(output, previousOutput);
+    const result = spawnSync('bash', ['-e', '-c', command], {
+      cwd: checkout,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+        CLASSIFIER_PROFILE: 'converter',
+        EVENT_NAME: event,
+        GITHUB_EVENT_NAME: event,
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_SHA: githubSha,
+        BASE_SHA: base,
+        HEAD_SHA: head,
+        GITHUB_ACTION_PATH: actionPath,
+        GITHUB_OUTPUT: output,
+        RUNNER_TEMP: runner,
+      },
+      timeout: 5_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.stdout).toBe('');
+    expect(readdirSync(runner)).toEqual([]);
+    const bytes = readFileSync(output, 'utf8');
+    expect(bytes.startsWith(previousOutput)).toBe(true);
+    const appended = bytes.slice(previousOutput.length);
+    const outputs = Object.fromEntries(
+      appended
+        .trimEnd()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => line.split('=', 2))
+    );
+    return { status: result.status, stderr: result.stderr, appended, outputs };
+  };
+}
+
+function effectiveOutputs(
+  keys: readonly string[],
+  outcome: string,
+  outputs: Record<string, string>
+) {
+  // The literal job expressions are verified below. GitHub treats the string 'false' as truthy.
+  return Object.fromEntries(
+    keys.map((key) => [key, (outcome === 'success' && outputs[key]) || 'true'])
+  );
+}
+
+function allSelected(keys: readonly string[]) {
+  return Object.fromEntries(keys.map((key) => [key, 'true']));
+}
 
 function classify(files: string[]): Record<string, string> {
   const result = spawnSync(
@@ -132,11 +233,9 @@ function policyOwnershipFixture() {
   mkdirSync(bin);
   const log = join(directory, 'calls');
   writeFileSync(log, '');
-  const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
   const quality = stepBlock(jobBlock(ci, 'quality'), '✅ Run quality gate');
   const policy = stepBlock(jobBlock(ci, 'unit'), '🧪 Run policy tests when quality is unaffected');
   const coverage = stepBlock(jobBlock(ci, 'unit'), '🧪 Run unit coverage thresholds');
-  const normalizer = stepBlock(jobBlock(ci, 'changes'), '🛡️ Resolve fail-open routing');
   expect(quality).toContain("if: ${{ needs.changes.outputs.quality == 'true' }}");
   for (const step of [policy, coverage]) {
     expect(step).toContain("if: ${{ needs.changes.outputs.unit == 'true' }}");
@@ -173,27 +272,6 @@ esac
     });
   return {
     directory,
-    trustedExtraction(event: string) {
-      const step = stepBlock(jobBlock(ci, 'changes'), '🧭 Classify changed paths');
-      return execute(runBody(step), {
-        EVENT_NAME: event,
-        TRUSTED_BASE_SHA: 'a'.repeat(40),
-        RUNNER_TEMP: directory,
-      });
-    },
-    normalize(input: NodeJS.ProcessEnv) {
-      const output = join(directory, 'routing');
-      writeFileSync(output, '');
-      const result = execute(runBody(normalizer), { ...input, GITHUB_OUTPUT: output });
-      expect(result.error).toBeUndefined();
-      expect(result.status, result.stderr).toBe(0);
-      return Object.fromEntries(
-        readFileSync(output, 'utf8')
-          .trim()
-          .split('\n')
-          .map((line) => line.split('='))
-      );
-    },
     run(qualitySelected: string, unitSelected: string, failures: NodeJS.ProcessEnv = {}) {
       writeFileSync(log, '');
       const result: { quality?: number | null; policy?: number | null; coverage?: number | null } =
@@ -244,20 +322,37 @@ describe('Workflow change routing', () => {
 
   it('executes the maintained quality and unit policy commands once for each normal routing pair', () => {
     const f = policyOwnershipFixture();
+    const { directory, git, write } = gitFixture();
     try {
-      for (const [quality, unit, expectedPolicy, expectedCoverage] of [
-        ['true', 'true', ['quality:test:ci'], ['unit:test:cov']],
-        ['true', 'false', ['quality:test:ci'], []],
-        ['false', 'true', ['unit:test:ci'], ['unit:test:cov']],
-        ['false', 'false', [], []],
+      write(classifierPath, readFileSync(classifier, 'utf8'));
+      git('add', classifierPath);
+      git('commit', '-qm', 'initial checkout');
+      const route = actionFixture(f.directory, directory);
+      for (const [path, expectedCi, expectedPolicy, expectedCoverage] of [
+        [
+          'test/unit/example.ts',
+          ['true', 'true', 'false', 'false'],
+          ['quality:test:ci'],
+          ['unit:test:cov'],
+        ],
+        ['test/e2e/example.ts', ['true', 'false', 'true', 'false'], ['quality:test:ci'], []],
+        [
+          '.github/workflows/security.yaml',
+          ['false', 'true', 'false', 'false'],
+          ['unit:test:ci'],
+          ['unit:test:cov'],
+        ],
+        ['README.md', ['false', 'false', 'false', 'false'], [], []],
       ] as const) {
-        const routing = f.normalize({
-          CLASSIFY_OUTCOME: 'success',
-          QUALITY: quality,
-          UNIT: unit,
-          E2E: 'false',
-          BUILD: 'false',
-        });
+        const before = git('rev-parse', 'HEAD');
+        write(path, 'candidate\n');
+        git('add', path);
+        git('commit', '-qm', path);
+        const after = git('rev-parse', 'HEAD');
+        const result = route('push', { before, after }, before, after);
+        expect(result.status, result.stderr).toBe(0);
+        const routing = effectiveOutputs(ciOutputs, 'success', result.outputs);
+        expect(Object.values(routing)).toEqual(expectedCi);
         const run = f.run(routing.quality ?? '', routing.unit ?? '');
         expect(Object.values(run.statuses).every((status) => status === 0)).toBe(true);
         expect(run.calls.filter((call) => call.endsWith(':test:ci'))).toEqual(expectedPolicy);
@@ -265,58 +360,113 @@ describe('Workflow change routing', () => {
       }
     } finally {
       rmSync(f.directory, { recursive: true, force: true });
+      rmSync(directory, { recursive: true, force: true });
     }
   });
 
   it('executes conservative routing for missing, malformed or failed classification without losing policy', () => {
     const f = policyOwnershipFixture();
     try {
-      for (const input of [
-        {
-          CLASSIFY_OUTCOME: 'failure',
-          QUALITY: 'false',
-          UNIT: 'false',
-          E2E: 'false',
-          BUILD: 'false',
-        },
-        { CLASSIFY_OUTCOME: 'success', QUALITY: '', UNIT: 'false', E2E: 'false', BUILD: 'false' },
-        {
-          CLASSIFY_OUTCOME: 'success',
-          QUALITY: 'invalid',
-          UNIT: 'false',
-          E2E: 'false',
-          BUILD: 'false',
-        },
-        { CLASSIFY_OUTCOME: 'skipped', QUALITY: '', UNIT: '', E2E: '', BUILD: '' },
-      ]) {
-        const routing = f.normalize(input);
-        expect(routing).toEqual({ quality: 'true', unit: 'true', e2e: 'true', build: 'true' });
+      const route = actionFixture(f.directory, f.directory);
+      const cli = join(f.directory, classifierPath);
+      const valid = providerOutputs.map((key) => `${key}=false\n`).join('');
+      mkdirSync(dirname(cli), { recursive: true });
+      const expectPolicy = (outcome: string, outputs: Record<string, string>) => {
+        const routing = effectiveOutputs(ciOutputs, outcome, outputs);
+        expect(routing).toEqual(allSelected(ciOutputs));
+        expect(effectiveOutputs(securityOutputs, outcome, outputs)).toEqual(
+          allSelected(securityOutputs)
+        );
         const run = f.run(routing.quality ?? '', routing.unit ?? '');
         expect(run.calls.filter((call) => call.endsWith(':test:ci'))).toEqual(['quality:test:ci']);
         expect(run.statuses.coverage).toBe(0);
+      };
+      const missingCli = route('push');
+      expect(missingCli.status).toBe(1);
+      expect(missingCli.stderr).toContain('Consumer classifier process failed.');
+      expect(missingCli.appended).toBe('');
+      expectPolicy('failure', missingCli.outputs);
+      for (const [stdout, exit, error] of [
+        [valid, 17, 'Consumer classifier process failed.'],
+        [valid.replace('quality=false\n', ''), 0, 'Missing consumer classifier outputs.'],
+        [
+          valid.replace('quality=false\n', 'quality=\n'),
+          0,
+          'Invalid consumer classifier output value.',
+        ],
+        [
+          valid.replace('quality=false\n', 'quality=invalid\n'),
+          0,
+          'Invalid consumer classifier output value.',
+        ],
+        [
+          `${valid}quality=true\n`,
+          0,
+          'Unexpected, duplicate, or malformed consumer classifier output.',
+        ],
+        [valid.trimEnd(), 0, 'Consumer classifier output must end with a newline.'],
+      ] as const) {
+        writeFileSync(
+          cli,
+          `process.stdout.write(${JSON.stringify(stdout)}); process.exitCode = ${exit};`
+        );
+        const result = route('push');
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(error);
+        expect(result.appended).toBe('');
+        expectPolicy('failure', result.outputs);
       }
+      expectPolicy('skipped', {});
       const unitFallback = f.run('', 'true');
       expect(unitFallback.calls.filter((call) => call.endsWith(':test:ci'))).toEqual([
         'unit:test:ci',
       ]);
-      for (const event of ['pull_request', 'merge_group']) {
-        const unavailable = f.trustedExtraction(event);
-        expect(unavailable.error).toBeUndefined();
-        expect(unavailable.status).not.toBe(0);
-        expect(unavailable.stderr).toMatch(/not a git repository|bad object|invalid object/);
-        const routing = f.normalize({
-          CLASSIFY_OUTCOME: 'failure',
-          QUALITY: '',
-          UNIT: '',
-          E2E: '',
-          BUILD: '',
-        });
-        expect(routing).toEqual({ quality: 'true', unit: 'true', e2e: 'true', build: 'true' });
-      }
     } finally {
       rmSync(f.directory, { recursive: true, force: true });
     }
   });
+
+  it.each(['pull_request', 'merge_group'])(
+    'uses only the trusted classifier during %s',
+    (event) => {
+      const { directory, git, write } = gitFixture();
+      try {
+        write('README.md', 'initial\n');
+        git('add', 'README.md');
+        git('commit', '-qm', 'base without classifier');
+        const absentBase = git('rev-parse', 'HEAD');
+        write(classifierPath, readFileSync(classifier, 'utf8'));
+        git('add', classifierPath);
+        git('commit', '-qm', 'base with classifier');
+        const trustedBase = git('rev-parse', 'HEAD');
+        write('README.md', 'candidate\n');
+        git('add', 'README.md');
+        git('commit', '-qm', 'docs change');
+        const head = git('rev-parse', 'HEAD');
+        write(classifierPath, 'throw new Error("Checked-out classifier must not execute");\n');
+        const route = actionFixture(directory, directory);
+        const withBase = (base: string) =>
+          event === 'pull_request'
+            ? route(event, { pull_request: { base: { sha: base } } }, base, head)
+            : route(event, { merge_group: { base_sha: base, head_sha: head } }, base, head);
+
+        expect(git('ls-tree', absentBase, '--', classifierPath)).toBe('');
+        const missing = withBase(absentBase);
+        expect(missing.status, missing.stderr).toBe(0);
+        expect(missing.stderr).toContain(
+          'Trusted consumer classifier is unavailable. Selecting every gate.'
+        );
+        expect(missing.outputs).toEqual(allSelected(providerOutputs));
+
+        const trusted = withBase(trustedBase);
+        expect(trusted.status, trusted.stderr).toBe(0);
+        expect(trusted.stderr).toBe('');
+        expect(trusted.outputs).toEqual(classify(['README.md']));
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  );
 
   it('preserves required owner failures and independent coverage failures', () => {
     const f = policyOwnershipFixture();
@@ -750,8 +900,6 @@ describe('Workflow change routing', () => {
   );
 
   it('preserves required check names and broad required-workflow triggers', () => {
-    const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
-    const security = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
     const requiredNames = [
       'pr-gate/quality',
       'pr-gate/unit',
@@ -787,49 +935,169 @@ describe('Workflow change routing', () => {
     expect(security).toContain('No Semgrep-relevant changes');
   });
 
-  it('turns routing checkout, execution, and output failures into full validation', () => {
-    const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
-    const security = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
-    const ciChanges = jobBlock(ci, 'changes');
-    const securityChanges = jobBlock(security, 'changes');
+  it('runs the reviewed converter action after trusted Node setup with full checkout history', () => {
+    const action = providerAction();
+    expect(action).toContain('working-directory: ${{ github.workspace }}');
+    expect(action).toContain('CLASSIFIER_PROFILE: ${{ inputs.profile }}');
+    expect(action).toContain('EVENT_NAME: ${{ github.event_name }}');
+    expect(action).toContain(
+      'BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}'
+    );
+    expect(action).toContain(
+      'HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}'
+    );
+    expect(jobBlock(security, 'changes')).toMatch(
+      /\n    permissions:\n      contents: read\n    outputs:/
+    );
+    expect(ci).toMatch(/\npermissions:\n  contents: read\n\n/u);
 
-    for (const changes of [ciChanges, securityChanges]) {
-      expect(changes.match(/continue-on-error: true/g)).toHaveLength(4);
-      expect(changes).toContain("if: ${{ steps.routing_checkout.outcome == 'success' }}");
-      expect(changes).toContain("steps.routing_runtime.outcome == 'success'");
-      expect(changes).toContain("install-dependencies: 'false'");
-      expect(changes).toContain(
-        'uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e'
+    for (const [workflow, outputs] of [
+      [ci, ciOutputs],
+      [security, securityOutputs],
+    ] as const) {
+      const changes = jobBlock(workflow, 'changes');
+      const [declarations, steps] = changes.split('\n    steps:\n');
+      expect(steps?.trimEnd())
+        .toBe(`      - uses: PiesP/browser-core/automation/actions/prepare-node-trust@381b4ca733494cf069212cd0d16458389a83c623
+        id: node_trust
+
+      - name: 📥 Checkout routing inputs
+        id: routing_checkout
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: 📦 Setup routing Node without dependencies
+        id: routing_runtime
+        if: \${{ steps.routing_checkout.outcome == 'success' }}
+        continue-on-error: true
+        uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
+        with:
+          install-dependencies: 'false'
+
+      - name: 🧭 Classify changed paths
+        id: route
+        if: \${{ steps.routing_checkout.outcome == 'success' && steps.routing_runtime.outcome == 'success' }}
+        continue-on-error: true
+        uses: PiesP/browser-core/automation/actions/classify-changes@${reviewedProviderSha}
+        with:
+          profile: converter`);
+      expect(declarations?.split('\n    outputs:\n')[1]?.split('\n')).toEqual(
+        outputs.map(
+          (key) =>
+            `      ${key}: \${{ steps.route.outcome == 'success' && steps.route.outputs.${key} || 'true' }}`
+        )
       );
-      expect(changes.indexOf('id: routing_runtime')).toBeLessThan(changes.indexOf('id: classify'));
-      expect(changes).toContain('if: ${{ always() }}');
-      expect(changes).toContain('CLASSIFY_OUTCOME: ${{ steps.classify.outcome }}');
-      expect(changes).toContain('if [[ "$CLASSIFY_OUTCOME" != "success"');
-      expect(changes).toContain('outputs:\n');
-      expect(changes).toContain('steps.route.outputs.');
-      expect(changes).toContain("steps.route.outcome == 'success'");
-      expect(changes).toContain("|| 'true'");
-    }
-
-    for (const output of ['QUALITY', 'UNIT', 'E2E', 'BUILD']) {
-      expect(ciChanges).toContain(`${output}=true`);
-    }
-    for (const output of ['DEPENDENCY', 'CODEQL', 'SEMGREP', 'SEMGREP_FULL', 'SECURITY_TOOLS']) {
-      expect(securityChanges).toContain(`${output}=true`);
+      for (const key of outputs) {
+        expect(action).toMatch(
+          new RegExp(
+            `^  ${key}:\n    description: .+\n    value: \\$\\{\\{ steps\\.classify\\.outputs\\.${key} \\}\\}$`,
+            'm'
+          )
+        );
+      }
     }
   });
 
-  it('executes the change classifier from the trusted base revision for PR-like events', () => {
-    const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
-    const security = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
-
-    for (const workflow of [ci, security]) {
-      const changes = jobBlock(workflow, 'changes');
-      expect(changes).toContain('pull_request | merge_group');
-      expect(changes).toContain(
-        'git show "$TRUSTED_BASE_SHA:scripts/ci/classify-workflow-changes.ts"'
+  it('wires each CI and security gate to its routing output and existing event conditions', () => {
+    const selected = (key: string) => `needs.changes.outputs.${key} == 'true'`;
+    const skipped = (key: string) => `needs.changes.outputs.${key} != 'true'`;
+    const guarded = (condition: string) =>
+      `steps.node_trust.outcome == 'success' && (${condition})`;
+    const routeConditions = (workflow: string, job: string) =>
+      Array.from(
+        jobBlock(workflow, job).matchAll(/^ {4,8}if: (>-(?:\n {10}.+)+|[^\n]+)/gm),
+        ([, condition]) => condition ?? ''
+      )
+        .filter((condition) => condition.includes('needs.changes.outputs.'))
+        .map((condition) => condition.replace(/^>-\n/u, '').replace(/\s+/gu, ' ').trim());
+    const protectedPush = "(github.event_name == 'push' && github.ref == 'refs/heads/master')";
+    const fullSemgrepEvent =
+      "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')";
+    const dependencyUpload = guarded(
+      `!cancelled() && steps.osv-report.outputs.sarif-upload == 'true' && (${selected('dependency')})`
+    );
+    for (const [workflow, job, conditions] of [
+      [ci, 'quality', [skipped('quality'), ...Array<string>(3).fill(selected('quality'))]],
+      [ci, 'unit', [skipped('unit'), ...Array<string>(10).fill(selected('unit'))]],
+      [
+        ci,
+        'e2e',
+        [
+          skipped('e2e'),
+          ...Array<string>(9).fill(selected('e2e')),
+          guarded(`${selected('e2e')} && failure() && !cancelled()`),
+        ],
+      ],
+      [
+        ci,
+        'build',
+        [
+          `${skipped('build')} && !${protectedPush}`,
+          ...Array<string>(5).fill(`${selected('build')} || ${protectedPush}`),
+        ],
+      ],
+      [
+        security,
+        'pinned-tools',
+        [
+          `(github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && ${selected('security_tools')}`,
+        ],
+      ],
+      [
+        security,
+        'osv-scan-pr',
+        [skipped('dependency'), ...Array<string>(9).fill(selected('dependency')), dependencyUpload],
+      ],
+      [
+        security,
+        'osv-scan-dispatch',
+        [skipped('dependency'), ...Array<string>(8).fill(selected('dependency')), dependencyUpload],
+      ],
+      [security, 'codeql', [selected('codeql')]],
+      [
+        security,
+        'semgrep',
+        [
+          skipped('semgrep'),
+          selected('semgrep'),
+          `${selected('semgrep_full')} && ${fullSemgrepEvent}`,
+          `${selected('semgrep')} && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'`,
+          guarded(`${selected('semgrep')} && !cancelled() && hashFiles('semgrep.sarif') != ''`),
+        ],
+      ],
+    ] as const) {
+      expect(routeConditions(workflow, job), job).toEqual(
+        conditions.map((condition) => `\${{ ${condition} }}`)
       );
-      expect(changes).toContain('node --experimental-strip-types "$classifier"');
     }
+
+    const ciSummary = jobBlock(ci, 'ci-summary');
+    const securitySummary = jobBlock(security, 'security-summary');
+    for (const [summary, bindings] of [
+      [ciSummary, ciOutputs.map((key) => [`${key.toUpperCase()}_SELECTED`, key])],
+      [
+        securitySummary,
+        [
+          ['CODEQL_REQUIRED', 'codeql'],
+          ['PINNED_TOOLS_REQUIRED', 'security_tools'],
+          ['DEPENDENCY_REQUIRED', 'dependency'],
+          ['SEMGREP_REQUIRED', 'semgrep'],
+          ['SEMGREP_FULL_REQUIRED', 'semgrep_full'],
+        ],
+      ],
+    ] as const) {
+      for (const [name, key] of bindings) {
+        expect(summary).toContain(`\n          ${name}: \${{ needs.changes.outputs.${key} }}\n`);
+      }
+    }
+    expect(ciSummary).toContain('needs: [changes, quality, unit, e2e, build]');
+    expect(securitySummary).toContain(
+      'needs:\n      [changes, pin-metadata, pinned-tools, osv-scan-pr, osv-scan-dispatch, codeql, semgrep]'
+    );
+    expect(jobBlock(security, 'osv-required')).toContain('needs: security-summary');
   });
 });
