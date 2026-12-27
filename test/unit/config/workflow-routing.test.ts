@@ -230,7 +230,7 @@ describe('Workflow change routing', () => {
   it.each([
     'test/unit/services/owned-read-credit-model/OwnedReadCredit.tla',
     'test/unit/services/owned-read-credit-model/OwnedReadCredit.cfg',
-    'test/unit/services/owned-read-credit-model/check.sh',
+    'test/unit/services/owned-read-credit-model/check.ts',
     'test/unit/services/owned-demux-source-reads.test.ts',
   ])('routes %s to quality and unit without selecting E2E or builds', (path) => {
     expect(classify([path])).toMatchObject({
