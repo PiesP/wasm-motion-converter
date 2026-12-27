@@ -570,6 +570,7 @@
     "public/test-video-contract-vp9.webm",
     "public/test-video-matroska-metadata.mkv",
     "validation/windows/offline-recovery.ts",
+    "validation/windows/helpers/owned-browser-process.ts",
     "scripts/test/pages-file-url.ts",
     "scripts/test/regular-file.ts",
     "scripts/test/retired-webp-assets.ts",
