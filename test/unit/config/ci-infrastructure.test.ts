@@ -108,8 +108,12 @@ describe('CI and Pages infrastructure', () => {
   it('preserves security gates while routing expensive scans by changed path', () => {
     const workflow = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
 
-    expect(workflow).toContain('name: Classify security changes');
-    expect(workflow).toContain('node --experimental-strip-types "$classifier"');
+    const changes = jobBlock(workflow, 'changes');
+    expect(changes).toContain('name: Classify security changes');
+    expect(changes).toMatch(
+      /uses: PiesP\/browser-core\/automation\/actions\/classify-changes@[0-9a-f]{40}\n        with:\n          profile: converter\n/
+    );
+    expect(changes).not.toContain('run:');
     expect(workflow).toContain("needs.changes.outputs.security_tools == 'true'");
     expect(workflow).toContain("needs.changes.outputs.dependency == 'true'");
     expect(workflow).toContain("needs.changes.outputs.codeql == 'true'");
