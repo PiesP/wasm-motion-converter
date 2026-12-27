@@ -1,3 +1,5 @@
+<!-- Internal PR for the maintainer or authorized automation. Please use GitHub Issues for public feedback. -->
+
 # Summary
 
 Explain what changed and why.

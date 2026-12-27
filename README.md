@@ -45,9 +45,11 @@ runtime code from a CDN.
 
 ## Development
 
-This project is developed with assistance from AI tools. Setup and validation
-instructions are in [Contributing](./CONTRIBUTING.md); test profiles and fixtures
-are in the [testing guide](./test/README.md).
+One maintainer develops this project with AI assistance. External pull requests
+and patches are not accepted.
+
+See the [development guide](./CONTRIBUTING.md) for setup and validation and
+the [testing guide](./test/README.md) for test profiles and fixtures.
 
 ## Support
 
@@ -57,7 +59,7 @@ are in the [testing guide](./test/README.md).
 
 ## License
 
-Project contributions use the [MIT license](./LICENSE). The distributed
+Project code is distributed under the [MIT license](./LICENSE). The distributed
 WASM modules include material with additional terms. See the
 [license and source notices](./public/LICENSES.md) and the
 [GIF quantizer provenance review](https://github.com/PiesP/wasm-motion-converter/issues/532).

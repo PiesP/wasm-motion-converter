@@ -1,16 +1,15 @@
-# Contributing
+# Feedback and development
 
 ## Contribution policy
 
-External bug reports and feature requests are welcome through GitHub Issues.
-External pull requests are not accepted. Implementation, documentation,
-maintenance, and release decisions belong to the maintainer and authorized
-automation. Describe the problem and desired behavior, not a patch.
+A single maintainer develops and reviews changes with AI assistance.
+Report bugs and request features through GitHub Issues. Describe what
+happened, what you expected and why it matters. External pull requests
+and patches are not accepted. The maintainer decides what to implement
+and release. Authorized automation may open internal pull requests.
 Report vulnerabilities privately under the repository's security policy.
 Reports do not guarantee implementation, individual support, or a timeline.
 This policy does not restrict rights granted by the applicable license.
-
-Thanks for improving **dropconvert**.
 
 ## Communication
 
@@ -37,6 +36,8 @@ Thanks for improving **dropconvert**.
 Avoid attaching sensitive or private files.
 
 ## Development setup
+
+The following instructions cover local builds and internal maintenance.
 
 Install the reviewed global Vite+ CLI, then use its project-selected Node and
 package manager. `.node-version`, `packageManager`, and the default workspace
@@ -231,7 +232,7 @@ for full frame, timing, pixel, loop, and browser playback acceptance.
 
 ## Validation
 
-Run the narrowest relevant test while working. Before opening a pull request, run:
+Run the narrowest relevant test while working. Before opening an internal pull request, run:
 
 ```bash
 vp run verify
