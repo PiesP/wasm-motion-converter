@@ -12,7 +12,9 @@ import {
 describe('Linux Chromium process-memory sampling', () => {
   it('keeps RSS diagnostic-only when smaps_rollup is unavailable', async () => {
     const readTextFile = vi.fn(async (path: string) => {
-      if (path.endsWith('/smaps_rollup')) throw new Error('permission denied');
+      if (path.endsWith('/smaps_rollup')) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
       return 'Name:\tchromium\nVmRSS:\t4096 kB\n';
     });
 
@@ -21,7 +23,21 @@ describe('Linux Chromium process-memory sampling', () => {
       rssMB: 4,
       pssSource: 'unavailable',
       rssSource: 'status',
-      errors: ['smaps_rollup: read failed'],
+      errors: ['smaps_rollup: read failed (EACCES)'],
+    });
+  });
+
+  it.each(['ENOENT', 'ESRCH', 'EPERM'])('keeps both metrics unavailable on %s', async (code) => {
+    const readTextFile = vi.fn(async () => {
+      throw Object.assign(new Error('proc read failed'), { code });
+    });
+
+    await expect(readLinuxProcessMemory(202, readTextFile)).resolves.toEqual({
+      pssMB: null,
+      rssMB: null,
+      pssSource: 'unavailable',
+      rssSource: 'unavailable',
+      errors: [`smaps_rollup: read failed (${code})`, `status: read failed (${code})`],
     });
   });
 

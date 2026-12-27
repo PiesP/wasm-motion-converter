@@ -44,6 +44,7 @@ import {
 } from '../../scripts/test/retired-webp-assets.ts';
 import { hasLegacyWebpInRetiredBuild } from '../../scripts/test/retired-webp-worker.ts';
 import { measureColdTransfer, readBuild } from './app-update.ts';
+import { terminateOwnedBrowserTree } from './helpers/owned-browser-process.ts';
 import { instrumentOwnedInstance, parseAnimatedWebp } from './helpers/owned-vp8-product.ts';
 
 type Build = Awaited<ReturnType<typeof readBuild>>;
@@ -3125,9 +3126,9 @@ async function waitForProcess<T>(exit: Promise<T>, timeout: number): Promise<T |
 }
 
 async function stopOwnedBrowser(
-  child: ChildProcess,
   exit: ReturnType<typeof exitOf>,
-  browser: Browser | undefined
+  browser: Browser | undefined,
+  terminate: () => Promise<void>
 ) {
   if (browser?.isConnected()) {
     // Closing an attached Playwright browser only disconnects its transport.
@@ -3145,21 +3146,16 @@ async function stopOwnedBrowser(
   } else {
     const ended = await waitForProcess(exit, 250);
     if (ended) {
+      if (ended.error) throw ended.error;
       if (browser) throw new Error('Owned installed browser disconnected before normal close');
       return;
     }
   }
 
-  const root = process.env.SystemRoot;
-  assert(root && isAbsolute(root) && child.pid, 'Cannot terminate the owned browser process');
-  const killer = spawn(
-    join(root, 'System32', 'taskkill.exe'),
-    ['/PID', String(child.pid), '/T', '/F'],
-    { windowsHide: true, stdio: 'ignore', shell: false }
-  );
-  const killed = await waitForProcess(exitOf(killer), 5_000);
-  if (!killed) killer.kill();
-  assert(await waitForProcess(exit, 5_000), 'Owned installed browser did not exit');
+  await terminate();
+  const ended = await waitForProcess(exit, 5_000);
+  assert(ended, 'Owned installed browser did not exit');
+  if (ended.error) throw ended.error;
   throw new Error('Owned installed browser required forced process cleanup');
 }
 
@@ -3205,47 +3201,67 @@ async function prepareInstalledProfile(browser: Browser, bundleRoot: string) {
   assert.equal(basename(executable).toLowerCase(), `${channel}.exe`);
   const profilePath = await mkdtemp(join(bundleRoot, '.wmc-owned-removal-'));
   let active: (() => Promise<void>) | undefined;
+  let cleanupHold: Error | undefined;
   return {
     channel,
     async launch() {
+      if (cleanupHold) throw cleanupHold;
       assert(!active, 'The previous owned installed browser has not closed');
       const downloadsPath = await mkdtemp(join(profilePath, 'downloads-'));
       const userData = join(profilePath, 'persistent');
       await mkdir(userData, { recursive: true });
       await rm(join(userData, 'DevToolsActivePort'), { force: true });
-      const child = spawn(
-        executable,
-        [
-          `--user-data-dir=${userData}`,
-          '--remote-debugging-address=127.0.0.1',
-          '--remote-debugging-port=0',
-          '--enable-automation',
-          '--disable-background-networking',
-          '--disable-component-update',
-          '--disable-sync',
-          '--no-first-run',
-          '--no-default-browser-check',
-          '--mute-audio',
-          '--lang=en-US',
-          'about:blank',
-        ],
-        { stdio: 'ignore', shell: false }
-      );
+      const args = [
+        `--user-data-dir=${userData}`,
+        '--remote-debugging-address=127.0.0.1',
+        '--remote-debugging-port=0',
+        '--enable-automation',
+        '--disable-background-networking',
+        '--disable-component-update',
+        '--disable-sync',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--mute-audio',
+        '--lang=en-US',
+        'about:blank',
+      ];
+      const child = spawn(executable, args, { stdio: 'ignore', shell: false });
       const exit = exitOf(child);
       let connected: Browser | undefined;
+      let verifiedBrowser: Browser | undefined;
       let observedDownloads: BrowserContext | undefined;
       const close = async () => {
+        if (cleanupHold) throw cleanupHold;
         if (observedDownloads) ownedDownloads.delete(observedDownloads);
         try {
-          await stopOwnedBrowser(child, exit, connected);
-        } finally {
-          if (child.exitCode !== null || child.signalCode !== null || !child.pid) {
-            active = undefined;
-            if (connected?.isConnected()) {
+          try {
+            await stopOwnedBrowser(exit, verifiedBrowser, () => {
+              assert(child.pid, 'Owned browser PID is unavailable');
+              return terminateOwnedBrowserTree({
+                pid: child.pid,
+                parentPid: process.pid,
+                executable,
+                args,
+                userData,
+              });
+            });
+          } finally {
+            const childSettled = child.exitCode !== null || child.signalCode !== null || !child.pid;
+            if (childSettled) active = undefined;
+            if ((childSettled || !verifiedBrowser) && connected?.isConnected()) {
+              // An unverified endpoint may be disconnected, never sent Browser.close.
               const detached = connected.close().then(() => true);
-              assert(await waitForProcess(detached, 5_000), 'Owned CDP connection did not detach');
+              assert(await waitForProcess(detached, 5_000), 'CDP connection did not detach');
             }
           }
+        } catch (cause) {
+          cleanupHold = new Error(
+            `Owned browser cleanup failed; retained profile at ${profilePath}`,
+            {
+              cause,
+            }
+          );
+          throw cleanupHold;
         }
       };
       active = close;
@@ -3261,6 +3277,7 @@ async function prepareInstalledProfile(browser: Browser, bundleRoot: string) {
         assert(context && connected.contexts().length === 1, 'Expected the owned default profile');
         assert(child.pid, 'Owned browser PID is unavailable');
         assert.equal(await installedExecutable(connected, child.pid), executable);
+        verifiedBrowser = connected;
         const cdp = await connected.newBrowserCDPSession();
         // Keep the event-enabled session for the lifetime of this owned process.
         await cdp.send('Browser.setDownloadBehavior', {
@@ -3293,6 +3310,7 @@ async function prepareInstalledProfile(browser: Browser, bundleRoot: string) {
       }
     },
     async dispose() {
+      if (cleanupHold) throw cleanupHold;
       await active?.();
       await rm(profilePath, { recursive: true, force: true });
     },

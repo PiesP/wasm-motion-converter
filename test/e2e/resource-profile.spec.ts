@@ -24,7 +24,12 @@ import {
   readLinuxProcessMemory,
   summarizeProcessMemory,
 } from './fixtures/process-memory';
-import { captureSamplesDuringOperation } from './fixtures/resource-sampling';
+import {
+  captureSamplesDuringOperation,
+  type ChromiumProcessInfo,
+  nextQuietResourceSampleCount,
+  conversionCpuSeconds,
+} from './fixtures/resource-sampling';
 import {
   clickConvert,
   dismissWarningDialog,
@@ -120,12 +125,6 @@ const workloads: ConversionWorkload[] = [
     };
   }),
 ];
-
-interface ChromiumProcessInfo {
-  type: string;
-  id: number;
-  cpuTime: number;
-}
 
 interface ResourceSample {
   timestampMs: number;
@@ -392,17 +391,7 @@ async function runMeasuredConversion(
   );
   expect(encodedOutput.byteLength).toBe(output!.size);
   const outputSha256 = createHash('sha256').update(encodedOutput).digest('hex');
-  const initialProcessIds = samples[0]!.cpuProcesses
-    .map(({ id }) => id)
-    .sort()
-    .join(',');
-  const cpuProcessSetStable = samples.every(
-    (sample) =>
-      sample.cpuProcesses
-        .map(({ id }) => id)
-        .sort()
-        .join(',') === initialProcessIds
-  );
+  const cpuSeconds = conversionCpuSeconds(samples);
 
   await page.evaluate(() => window.__TEST_HELPERS__?.resetApp());
   await page.requestGC();
@@ -419,10 +408,8 @@ async function runMeasuredConversion(
       profileCopyPathCounts: profile?.copyPathCounts ?? null,
       encoderRoute: profile!.encoderRoute,
       transcoding,
-      cpuSeconds: cpuProcessSetStable
-        ? samples.at(-1)!.cpuTimeSeconds - samples[0]!.cpuTimeSeconds
-        : null,
-      cpuProcessSetStable,
+      cpuSeconds,
+      cpuProcessSetStable: cpuSeconds !== null,
       samples,
       outputBytes: output!.size,
       outputSha256,
@@ -752,9 +739,7 @@ test.describe('opt-in Chromium resource profile', () => {
       while (quietSamples < 2 && performance.now() - quietStartedAt < 5_000) {
         await page.waitForTimeout(250);
         const current = await sampleResources(page, browserCdp);
-        const cpuDelta = current.cpuTimeSeconds - previous.cpuTimeSeconds;
-        const pssDelta = Math.abs(current.pssMB - previous.pssMB);
-        quietSamples = cpuDelta <= 0.05 && pssDelta <= 8 ? quietSamples + 1 : 0;
+        quietSamples = nextQuietResourceSampleCount(previous, current, quietSamples);
         previous = current;
       }
       const quietLatencyMs = performance.now() - quietStartedAt;
