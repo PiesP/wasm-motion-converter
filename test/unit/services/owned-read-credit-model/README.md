@@ -1,10 +1,10 @@
 # Owned demux read-credit verification
 
-From the repository root, run the finite model and its early-return control on
-Linux with Bash, JDK 21, curl, and GNU coreutils.
+From the repository root, run the finite model and its early-return control
+with the project's pinned Node.js runtime, JDK 21 and curl.
 
 ```bash
-bash test/unit/services/owned-read-credit-model/check.sh
+node --experimental-strip-types test/unit/services/owned-read-credit-model/check.ts
 vp test run --project unit test/unit/services/owned-demux-source-reads.test.ts
 ```
 

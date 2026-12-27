@@ -22,6 +22,13 @@ replication. Do not mix artifacts across attempts.
   the workflow's input contract. Only the generated WebM clips and credits (7 days)
   and numeric/hash reports (14 days) are uploaded.
 
+To generate the fixtures locally, use the project's pinned Node.js runtime with
+curl and FFmpeg on PATH. Pass a new directory whose parent exists.
+
+```sh
+node --experimental-strip-types validation/performance/fixtures.ts /path/to/new/clips
+```
+
 ## Scope
 
 Two independent Ubuntu 24.04 x64 jobs each compare both commits on one VM.

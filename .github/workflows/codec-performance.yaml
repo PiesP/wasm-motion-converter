@@ -38,11 +38,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: PiesP/browser-core/automation/actions/setup-project@5cbbf208035f4e771725d37f43bfdc73c3d7043e
+        with:
+          install-dependencies: 'false'
       - name: Generate matched clips from public and synthetic inputs
         run: |
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
-          bash validation/performance/fixtures.sh "$RUNNER_TEMP/clips"
+          node --experimental-strip-types validation/performance/fixtures.ts "$RUNNER_TEMP/clips"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codec-fixtures

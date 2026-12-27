@@ -31,4 +31,29 @@ describe('qualified Vite+ setup action', () => {
     expect(ci).not.toContain('uses: pnpm/action-setup@');
     expect(ci).not.toContain('run: pnpm install');
   });
+
+  it.each([
+    ['codec-performance.yaml', 'fixtures', 'validation/performance/fixtures.ts'],
+    [
+      'owned-read-credit-model.yaml',
+      'check',
+      'test/unit/services/owned-read-credit-model/check.ts',
+    ],
+  ])(
+    'sets up the runtime before running %s validation without project dependencies',
+    (file, name, script) => {
+      const workflow = readFileSync(resolve(root, '.github/workflows', file), 'utf8');
+      const body = job(workflow, name);
+      const trust = body.indexOf('prepare-node-trust@');
+      const checkout = body.indexOf('Checkout source');
+      const setup = body.indexOf(
+        `${provider}\n        with:\n          install-dependencies: 'false'`
+      );
+      const command = body.indexOf(`node --experimental-strip-types ${script}`);
+      expect(trust).toBeGreaterThanOrEqual(0);
+      expect(checkout).toBeGreaterThan(trust);
+      expect(setup).toBeGreaterThan(checkout);
+      expect(command).toBeGreaterThan(setup);
+    }
+  );
 });
