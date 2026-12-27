@@ -9,12 +9,14 @@ from the reviewed tool-metadata source by the `pin-metadata` job. Failed metadat
 preparation fails the event-selected OSV job and security summary even when
 dependency routing would make that job a no-op. The alternate OSV job skips.
 
-The PR diff and full OSV jobs have distinct check names. The single
-`pr-gate/osv / osv-scan` compatibility job requires `Security scan summary` to
-succeed, which validates routing, reviewed scanner metadata, the event-selected
-OSV job, Semgrep, and applicable CodeQL and tool-freshness results. An unaffected
-dependency path is an explicit successful no-op in its selected OSV job; it is
-not a fresh dependency scan. Successful CodeQL analysis establishes completed
+The PR diff and full OSV jobs have distinct check names. The `security-decision`
+job validates routing, reviewed scanner metadata, the event-selected OSV job,
+Semgrep, and applicable CodeQL and tool-freshness results. The shell-only
+`Security scan summary` job writes the seven scan outcomes independently of the
+decision runtime and fails if the decision did not succeed. The single
+`pr-gate/osv / osv-scan` compatibility job requires that summary to succeed.
+An unaffected dependency path is an explicit successful no-op in its selected OSV
+job; it is not a fresh dependency scan. Successful CodeQL analysis establishes completed
 analysis, not zero CodeQL alerts. The separate CI workflow emits `CI gate
 summary`, which requires completed routing and successful quality, unit, E2E,
 and build jobs, including their explicit unaffected-path no-ops. The settings
@@ -50,3 +52,23 @@ The retired workflow test also had optional real-container reporter cases gated
 by `OSV_TEST_CONTAINER_RUNTIME`. Those are runtime evidence, separate from the
 unit and workflow-composition checks above; do not count a fake-Docker test as
 a real-container run.
+
+## Workflow decision updates and rollback
+
+Both workflows prepare runner trust and call `.github/actions/workflow-decision`
+from the same reviewed full commit SHA. The action uses the runner's Node 24
+runtime and receives routing, event, and result values through its environment.
+It requires no workspace checkout, dependency installation, or access token.
+
+For a future action update, keep the currently pinned action files in a test
+fixture for the pin and digest checks while exercising the new source separately.
+Land the new action through the protected branch first. After reviewing its files
+and testing the isolated entry point, update both workflow pins and the reviewed
+digests in `test/unit/config/ci-infrastructure.test.ts` together. The checked-out
+files can serve as the digest check inputs once both pins refer to that source.
+Dependabot leaves this action reference for manual updates.
+
+Roll back to a previous reviewed full SHA with its matching file digests. For the
+first activation, rolling back the activation commit restores the original shell
+decisions. Verify the required contexts on the rollback candidate without changing
+their names.

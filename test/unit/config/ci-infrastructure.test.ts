@@ -1,7 +1,9 @@
 // GitHub Actions expressions are literal workflow assertions.
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
@@ -10,6 +12,29 @@ import cloudflare from '../../../cloudflare.config.ts';
 import bundler from '../../../wrangler.config.ts';
 
 const root = resolve(import.meta.dirname, '../../..');
+const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
+const security = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
+const reviewedDecisionSha = '23057ce615b47009786abfabaaac92af1ddbba0c';
+const reviewedDecisionFiles = {
+  'action.yaml': '47e5b7ec673e1657a2d748b7f9c6c7afdc703e7b026a68a6cabf92da51f21aea',
+  'index.mjs': '62ee15c699a422641d7c6dff1038f6ff507da526a410889558321e641002ea00',
+  'decision.ts': 'cbe0eb7ec1292cb8b602ab1f75dfcca645219b2de32a95653056b0fc8cc0d41e',
+};
+const scanResults = {
+  CHANGES_RESULT: 'changes',
+  PIN_METADATA_RESULT: 'pin-metadata',
+  PINNED_TOOLS_RESULT: 'pinned-tools',
+  OSV_PR_RESULT: 'osv-scan-pr',
+  OSV_FULL_RESULT: 'osv-scan-dispatch',
+  CODEQL_RESULT: 'codeql',
+  SEMGREP_RESULT: 'semgrep',
+};
+
+function resultBindings(jobs: Record<string, string>) {
+  return Object.fromEntries(
+    Object.entries(jobs).map(([env, job]) => [env, `\${{ needs.${job}.result }}`])
+  );
+}
 
 function jobBlock(workflow: string, jobId: string): string {
   const marker = `  ${jobId}:\n`;
@@ -21,21 +46,25 @@ function jobBlock(workflow: string, jobId: string): string {
   return workflow.slice(start, nextJob === -1 ? undefined : afterMarker + nextJob);
 }
 
-function runWorkflowScript(file: string, job: string, env: Record<string, string>) {
-  const workflow = readFileSync(resolve(root, `.github/workflows/${file}`), 'utf8');
-  const script = jobBlock(workflow, job).split('        run: |\n')[1];
-  if (!script) throw new Error(`${job} decision script not found`);
-  return spawnSync('bash', ['-c', script.replace(/^ {10}/gm, '')], {
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      GITHUB_STEP_SUMMARY: '/dev/null',
-      ...env,
-    },
-  });
+function stepEnvironment(step: string) {
+  return Object.fromEntries(
+    Array.from(step.matchAll(/^ {10}([A-Za-z_][A-Za-z0-9_]*): (.+)$/gm), ([, name, binding]) => [
+      name,
+      binding,
+    ])
+  );
 }
 
-function runSummary(mode: 'ci' | 'security', env: Record<string, string>) {
+function runWorkflowScript(step: string, env: NodeJS.ProcessEnv = {}) {
+  const script = step.match(/^ {8}run: (.*)$/m)?.[1];
+  if (!script) throw new Error(`Shell step has no run command: ${step}`);
+  const command =
+    script === '|' ? step.split('        run: |\n')[1]?.replace(/^ {10}/gm, '') : script;
+  if (!command) throw new Error(`Shell step has no command body: ${step}`);
+  return spawnSync('bash', ['-e', '-c', command], { encoding: 'utf8', env });
+}
+
+function runSummary(mode: 'ci' | 'security', env: NodeJS.ProcessEnv) {
   let stdout = '';
   let stderr = '';
   const status = runWorkflowDecision(
@@ -50,17 +79,11 @@ function runSummary(mode: 'ci' | 'security', env: Record<string, string>) {
     }
   );
 
-  const bash = runWorkflowScript(`${mode}.yaml`, `${mode}-summary`, env);
-  expect({ status, stdout, stderr }).toEqual({
-    status: bash.status,
-    stdout: bash.stdout,
-    stderr: bash.stderr,
-  });
   return { status, stdout, stderr };
 }
 
-function runCiSummary(event: string, results: Record<string, string> = {}) {
-  return runSummary('ci', {
+function ciEnvironment(event: string, results: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
     EVENT_NAME: event,
     CHANGES_RESULT: 'success',
     QUALITY_SELECTED: 'true',
@@ -72,15 +95,15 @@ function runCiSummary(event: string, results: Record<string, string> = {}) {
     E2E_RESULT: 'success',
     BUILD_RESULT: 'success',
     ...results,
-  });
+  };
 }
 
-function runSecuritySummary(event: string, results: Record<string, string> = {}) {
+function securityEnvironment(event: string, results: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const pins = JSON.parse(readFileSync(resolve(root, 'scripts/ci/pinned-tools.json'), 'utf8')) as {
     osv: { image: string };
     semgrep: { image: string };
   };
-  return runSummary('security', {
+  return {
     EVENT_NAME: event,
     CHANGES_RESULT: 'success',
     PIN_METADATA_RESULT: 'success',
@@ -99,7 +122,15 @@ function runSecuritySummary(event: string, results: Record<string, string> = {})
     SEMGREP_REQUIRED: 'true',
     SEMGREP_FULL_REQUIRED: 'true',
     ...results,
-  });
+  };
+}
+
+function runCiSummary(event: string, results?: NodeJS.ProcessEnv) {
+  return runSummary('ci', ciEnvironment(event, results));
+}
+
+function runSecuritySummary(event: string, results?: NodeJS.ProcessEnv) {
+  return runSummary('security', securityEnvironment(event, results));
 }
 
 describe('CI and Pages infrastructure', () => {
@@ -150,15 +181,72 @@ describe('CI and Pages infrastructure', () => {
     expect(workflow).toContain(
       "github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || github.event_name == 'merge_group'"
     );
-    expect(workflow).toContain('security-summary:');
-    expect(workflow).toContain('expect_when_required "$CODEQL_REQUIRED" "CodeQL" "$CODEQL_RESULT"');
-    expect(workflow).toContain('expect_success "Semgrep" "$SEMGREP_RESULT"');
-    expect(workflow).toContain('expect_success "OSV full" "$OSV_FULL_RESULT"');
+  });
+
+  it('runs the reviewed decision action after trust setup with only declared job inputs', () => {
+    for (const [workflow, jobId, mode, needs, bindings] of [
+      [
+        ci,
+        'ci-summary',
+        'ci',
+        'needs: [changes, quality, unit, e2e, build]',
+        {
+          ...resultBindings({
+            CHANGES_RESULT: 'changes',
+            QUALITY_RESULT: 'quality',
+            UNIT_RESULT: 'unit',
+            E2E_RESULT: 'e2e',
+            BUILD_RESULT: 'build',
+          }),
+          QUALITY_SELECTED: '${{ needs.changes.outputs.quality }}',
+          UNIT_SELECTED: '${{ needs.changes.outputs.unit }}',
+          E2E_SELECTED: '${{ needs.changes.outputs.e2e }}',
+          BUILD_SELECTED: '${{ needs.changes.outputs.build }}',
+        },
+      ],
+      [
+        security,
+        'security-decision',
+        'security',
+        'needs:\n      [changes, pin-metadata, pinned-tools, osv-scan-pr, osv-scan-dispatch, codeql, semgrep]',
+        {
+          ...resultBindings(scanResults),
+          OSV_SCANNER_IMAGE: '${{ needs.pin-metadata.outputs.OSV_SCANNER_IMAGE }}',
+          SEMGREP_IMAGE: '${{ needs.pin-metadata.outputs.SEMGREP_IMAGE }}',
+          CODEQL_REQUIRED: '${{ needs.changes.outputs.codeql }}',
+          PINNED_TOOLS_REQUIRED: '${{ needs.changes.outputs.security_tools }}',
+          DEPENDENCY_REQUIRED: '${{ needs.changes.outputs.dependency }}',
+          SEMGREP_REQUIRED: '${{ needs.changes.outputs.semgrep }}',
+          SEMGREP_FULL_REQUIRED: '${{ needs.changes.outputs.semgrep_full }}',
+        },
+      ],
+    ] as const) {
+      const job = jobBlock(workflow, jobId);
+      expect(job).toContain(`\n    ${needs}\n`);
+      expect(job).toContain('\n    runs-on: ubuntu-24.04\n');
+      expect(job).toContain('\n    permissions: {}\n');
+      expect(job.match(/^\s+if: .*$/gm)).toEqual(['    if: ${{ always() }}']);
+      expect(job).not.toMatch(/^\s+(continue-on-error|run|with|working-directory|outputs):/m);
+      const steps = job.split(/^ {6}- /m).slice(1);
+      expect(steps).toHaveLength(2);
+      expect(steps[0]?.trimEnd()).toMatch(
+        /^uses: PiesP\/browser-core\/automation\/actions\/prepare-node-trust@[0-9a-f]{40}\n {8}id: node_trust$/u
+      );
+      const decision = steps[1] ?? '';
+      expect(decision).toContain(
+        `\n        uses: PiesP/wasm-motion-converter/.github/actions/workflow-decision@${reviewedDecisionSha}\n`
+      );
+      expect(stepEnvironment(decision)).toEqual({
+        WORKFLOW_DECISION: mode,
+        EVENT_NAME: '${{ github.event_name }}',
+        ...bindings,
+      });
+    }
   });
 
   it('rejects incomplete CI routing and skipped or failed dependent jobs', () => {
     expect(runCiSummary('pull_request').status).toBe(0);
-    for (const changes of ['failure', 'cancelled', 'skipped', '']) {
+    for (const changes of ['failure', 'cancelled', 'skipped', '', undefined]) {
       expect(runCiSummary('pull_request', { CHANGES_RESULT: changes }).status, changes).toBe(1);
     }
     for (const selected of [
@@ -167,12 +255,12 @@ describe('CI and Pages infrastructure', () => {
       'E2E_SELECTED',
       'BUILD_SELECTED',
     ]) {
-      for (const invalid of ['', 'unknown', 'TRUE']) {
+      for (const invalid of ['', 'unknown', 'TRUE', undefined]) {
         expect(runCiSummary('pull_request', { [selected]: invalid }).status, selected).toBe(1);
       }
     }
     for (const result of ['QUALITY_RESULT', 'UNIT_RESULT', 'E2E_RESULT', 'BUILD_RESULT']) {
-      for (const outcome of ['', 'failure', 'cancelled', 'skipped']) {
+      for (const outcome of ['', 'failure', 'cancelled', 'skipped', undefined]) {
         expect(runCiSummary('pull_request', { [result]: outcome }).status, result).toBe(1);
       }
     }
@@ -227,7 +315,7 @@ describe('CI and Pages infrastructure', () => {
         required.push('PINNED_TOOLS_RESULT');
       }
       for (const check of required) {
-        for (const outcome of ['failure', 'cancelled', 'skipped']) {
+        for (const outcome of ['failure', 'cancelled', 'skipped', '', undefined]) {
           expect(runSecuritySummary(event, { [check]: outcome }).status, check).toBe(1);
         }
       }
@@ -273,12 +361,13 @@ describe('CI and Pages infrastructure', () => {
         PINNED_TOOLS_RESULT: '',
       }).status
     ).toBe(0);
+    expect(runSecuritySummary('pull_request', { PINNED_TOOLS_RESULT: undefined }).status).toBe(1);
     expect(runSecuritySummary('unknown').status).toBe(1);
   });
 
   it('rejects failed prerequisites, invalid security routing, and an unexpected OSV alternate', () => {
     for (const prerequisite of ['CHANGES_RESULT', 'PIN_METADATA_RESULT']) {
-      for (const outcome of ['', 'failure', 'cancelled', 'skipped']) {
+      for (const outcome of ['', 'failure', 'cancelled', 'skipped', undefined]) {
         expect(
           runSecuritySummary('pull_request', { [prerequisite]: outcome }).status,
           prerequisite
@@ -292,7 +381,7 @@ describe('CI and Pages infrastructure', () => {
       'SEMGREP_REQUIRED',
       'SEMGREP_FULL_REQUIRED',
     ]) {
-      for (const invalid of ['', 'unknown', 'TRUE', 'false ']) {
+      for (const invalid of ['', 'unknown', 'TRUE', 'false ', undefined]) {
         expect(runSecuritySummary('pull_request', { [selected]: invalid }).status, selected).toBe(
           1
         );
@@ -323,6 +412,7 @@ describe('CI and Pages infrastructure', () => {
           `ghcr.io/google/osv-scanner-action@sha256:${'a'.repeat(63)}`,
           `semgrep/semgrep:1.184.0@sha256:${'A'.repeat(64)}`,
           `ghcr.io/google/osv-scanner-action@sha256:${'a'.repeat(65)}`,
+          undefined,
         ]) {
           const result = runSecuritySummary(event, { ...noOp, [output]: invalid });
           expect(result.status, `${event} ${output}: ${invalid}`).toBe(1);
@@ -332,35 +422,134 @@ describe('CI and Pages infrastructure', () => {
     }
   );
 
-  it('rejects unsupported action modes and neutralizes workflow commands in diagnostics', () => {
-    const entry = resolve(root, '.github/actions/workflow-decision/index.mjs');
-    const hostile = 'unexpected\r\n:::error::forged\u001b\u2028##[error]forged';
-    for (const [env, prefix] of [
-      [{}, 'Unsupported workflow decision: '],
-      [{ WORKFLOW_DECISION: hostile }, 'Unsupported workflow decision: unexpected'],
-      [
-        { WORKFLOW_DECISION: 'ci', EVENT_NAME: 'push', CHANGES_RESULT: hostile },
-        'CI routing did not complete: unexpected',
-      ],
-    ] as const) {
-      const result = spawnSync(process.execPath, [entry], { encoding: 'utf8', env });
-      expect(result.status, result.stderr).toBe(1);
-      expect(result.stdout).toBe('');
-      expect(result.stderr.startsWith(prefix)).toBe(true);
-      expect(result.stderr.split('\n')).toHaveLength(2);
-      expect(result.stderr).not.toMatch(/::|##\[|[\r\u001b\u2028]/u);
+  it('runs only the reviewed Node action files and neutralizes commands in diagnostics', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'wmc-workflow-decision-'));
+    try {
+      const cwd = join(directory, 'empty workspace');
+      mkdirSync(cwd);
+      for (const [file, digest] of Object.entries(reviewedDecisionFiles)) {
+        const source = readFileSync(resolve(root, '.github/actions/workflow-decision', file));
+        expect(createHash('sha256').update(source).digest('hex'), file).toBe(digest);
+        writeFileSync(join(directory, file), source);
+      }
+      const action = readFileSync(join(directory, 'action.yaml'), 'utf8');
+      expect(action).toMatch(/\nruns:\n  using: node24\n  main: index\.mjs\n$/u);
+      const entry = join(directory, 'index.mjs');
+      const execute = (env: NodeJS.ProcessEnv) =>
+        spawnSync(process.execPath, [entry], { cwd, encoding: 'utf8', env });
+
+      for (const [mode, env] of [
+        ['ci', ciEnvironment('push')],
+        ['security', securityEnvironment('pull_request')],
+      ] as const) {
+        const result = execute({ ...env, WORKFLOW_DECISION: mode });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stderr).toBe('');
+      }
+
+      const hostile = 'unexpected\r\n:::error::forged\u001b\u2028##[error]forged';
+      for (const [env, prefix] of [
+        [{}, 'Unsupported workflow decision: '],
+        [{ WORKFLOW_DECISION: hostile }, 'Unsupported workflow decision: unexpected'],
+        [
+          { WORKFLOW_DECISION: 'ci', EVENT_NAME: 'push', CHANGES_RESULT: hostile },
+          'CI routing did not complete: unexpected',
+        ],
+      ] as const) {
+        const result = execute(env);
+        expect(result.status, result.stderr).toBe(1);
+        expect(result.stdout).toBe('');
+        expect(result.stderr.startsWith(prefix)).toBe(true);
+        expect(result.stderr.split('\n')).toHaveLength(2);
+        expect(result.stderr).not.toMatch(/::|##\[|[\r\u001b\u2028]/u);
+      }
+      expect(readdirSync(cwd)).toEqual([]);
+      expect(readdirSync(directory).sort()).toEqual(
+        [...Object.keys(reviewedDecisionFiles), 'empty workspace'].sort()
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('writes all seven security outcomes independently and propagates any unsuccessful decision', () => {
+    const summary = jobBlock(security, 'security-summary');
+    expect(summary).toContain('\n    if: ${{ always() }}\n');
+    expect(summary).toContain('\n    permissions: {}\n');
+    expect(summary).toContain(
+      '\n    needs:\n      [changes, pin-metadata, pinned-tools, osv-scan-pr, osv-scan-dispatch, codeql, semgrep, security-decision]\n'
+    );
+    expect(summary).not.toMatch(/^\s+(uses|continue-on-error|with|working-directory):/m);
+    const steps = summary.split(/^ {6}- /m).slice(1);
+    expect(steps).toHaveLength(2);
+    const [report = '', requireDecision = ''] = steps;
+    expect(report).not.toMatch(/^\s+if:/m);
+    expect(stepEnvironment(report)).toEqual(resultBindings(scanResults));
+    expect(requireDecision.trimEnd()).toBe(`name: Require a successful security decision
+        if: \${{ always() && needs.security-decision.result != 'success' }}
+        run: exit 1`);
+
+    const directory = mkdtempSync(join(tmpdir(), 'wmc-security-summary-'));
+    try {
+      const table = join(directory, 'step summary');
+      const results = {
+        CHANGES_RESULT: 'success',
+        PIN_METADATA_RESULT: 'failure',
+        PINNED_TOOLS_RESULT: 'skipped',
+        OSV_PR_RESULT: 'cancelled',
+        OSV_FULL_RESULT: 'skipped',
+        CODEQL_RESULT: 'failure',
+        SEMGREP_RESULT: 'success',
+      };
+      for (const decision of ['success', 'failure', 'cancelled', 'skipped', '']) {
+        writeFileSync(table, 'Existing summary\n');
+        const reportResult = runWorkflowScript(report, { ...results, GITHUB_STEP_SUMMARY: table });
+        expect(reportResult.status, reportResult.stderr).toBe(0);
+        // The workflow condition above selects the failure step for every non-success result.
+        if (decision !== 'success')
+          expect(runWorkflowScript(requireDecision).status, decision).toBe(1);
+        expect(readFileSync(table, 'utf8')).toBe(`Existing summary
+## Security scan results
+
+| Check | Result |
+| --- | --- |
+| Security routing | success |
+| Scanner pin metadata | failure |
+| Pinned tool freshness | skipped |
+| OSV PR diff | cancelled |
+| OSV full | skipped |
+| CodeQL | failure |
+| Semgrep | success |
+`);
+      }
+      expect(runWorkflowScript(report, { ...results, GITHUB_STEP_SUMMARY: directory }).status).toBe(
+        1
+      );
+      expect(
+        runWorkflowScript(report, {
+          ...results,
+          CODEQL_RESULT: undefined,
+          GITHUB_STEP_SUMMARY: table,
+        }).status
+      ).toBe(1);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
     }
   });
 
   it('makes the single public OSV context depend on the completed security decision', () => {
-    expect(
-      runWorkflowScript('security.yaml', 'osv-required', { SECURITY_RESULT: 'success' }).status
-    ).toBe(0);
-    for (const outcome of ['', 'failure', 'cancelled', 'skipped']) {
-      expect(
-        runWorkflowScript('security.yaml', 'osv-required', { SECURITY_RESULT: outcome }).status,
-        outcome
-      ).toBe(1);
+    const relay = jobBlock(security, 'osv-required');
+    expect(relay).toContain('\n    if: ${{ always() }}\n');
+    expect(relay).toContain('\n    needs: security-summary\n');
+    expect(relay).toContain('\n    permissions: {}\n');
+    expect(relay).not.toMatch(/^\s+(uses|continue-on-error|with):/m);
+    expect(relay.match(/^\s+if: .*$/gm)).toEqual(['    if: ${{ always() }}']);
+    expect(stepEnvironment(relay)).toEqual({
+      SECURITY_RESULT: '${{ needs.security-summary.result }}',
+    });
+    expect(runWorkflowScript(relay, { SECURITY_RESULT: 'success' }).status).toBe(0);
+    for (const outcome of ['', 'failure', 'cancelled', 'skipped', undefined]) {
+      expect(runWorkflowScript(relay, { SECURITY_RESULT: outcome }).status, outcome).toBe(1);
     }
   });
 

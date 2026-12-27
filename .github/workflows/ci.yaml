@@ -6,7 +6,7 @@ name: 🏗️ CI
 # - Run browser E2E tests
 # - Build the production app
 #
-# Triggered on: Push/PR to master + merge queue
+# Triggered on: Push/PR to master, merge queue and manual dispatch
 
 # Security: All third-party actions pinned to full commit SHAs.
 
@@ -306,9 +306,15 @@ jobs:
     needs: [changes, quality, unit, e2e, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions: {}
     steps:
+      - uses: PiesP/browser-core/automation/actions/prepare-node-trust@381b4ca733494cf069212cd0d16458389a83c623
+        id: node_trust
+
       - name: Validate routing and selected CI jobs
+        uses: PiesP/wasm-motion-converter/.github/actions/workflow-decision@23057ce615b47009786abfabaaac92af1ddbba0c
         env:
+          WORKFLOW_DECISION: ci
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           QUALITY_SELECTED: ${{ needs.changes.outputs.quality }}
@@ -319,30 +325,3 @@ jobs:
           UNIT_RESULT: ${{ needs.unit.result }}
           E2E_RESULT: ${{ needs.e2e.result }}
           BUILD_RESULT: ${{ needs.build.result }}
-        run: |
-          set -euo pipefail
-
-          [[ "$EVENT_NAME" =~ ^(pull_request|push|merge_group|workflow_dispatch)$ ]]
-          [[ "$CHANGES_RESULT" == success ]] || { echo "CI routing did not complete: $CHANGES_RESULT" >&2; exit 1; }
-          for selection in "$QUALITY_SELECTED" "$UNIT_SELECTED" "$E2E_SELECTED" "$BUILD_SELECTED"; do
-            [[ "$selection" =~ ^(true|false)$ ]] || { echo "Missing or invalid CI routing decision: $selection" >&2; exit 1; }
-          done
-
-          failed=0
-          for gate in quality unit e2e build; do
-            case "$gate" in
-              quality) selected="$QUALITY_SELECTED"; result="$QUALITY_RESULT" ;;
-              unit) selected="$UNIT_SELECTED"; result="$UNIT_RESULT" ;;
-              e2e) selected="$E2E_SELECTED"; result="$E2E_RESULT" ;;
-              build) selected="$BUILD_SELECTED"; result="$BUILD_RESULT" ;;
-            esac
-            if [[ "$result" != success ]]; then
-              echo "CI $gate ($selected) did not succeed: $result" >&2
-              failed=1
-            elif [[ "$selected" == false && "$gate" != build ]]; then
-              echo "CI $gate: explicit unchanged-path no-op; validation did not run."
-            elif [[ "$selected" == false ]]; then
-              echo "CI build: no-op on PR/merge-group/manual, protected push still builds."
-            fi
-          done
-          exit "$failed"

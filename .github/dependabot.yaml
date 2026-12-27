@@ -128,6 +128,9 @@ updates:
       - "ci"
       - "dependencies"
       - "automated"
+    # Advance this Action only after reviewing changes to its executable files.
+    ignore:
+      - dependency-name: "PiesP/wasm-motion-converter/.github/actions/workflow-decision"
     groups:
       codeql:
         patterns:
