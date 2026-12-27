@@ -138,8 +138,8 @@ The crate experiment notes describe the sources and outcomes of earlier comparis
 
 | Surface | Contract; stage and side effects | Verification / status |
 | --- | --- | --- |
-| `.github/workflows/ci.yaml`, `security.yaml` changed-path jobs | `scripts/ci/classify-workflow-changes.ts` uses the trusted base on PR/merge-group and protected checkout on push, reads Git event and NUL-safe no-renames diff, writes conservative fixed gate outputs. | `test/unit/config/workflow-routing.test.ts` exercises real temporary Git repositories; verify exact-SHA hosted gates run relevant jobs. |
-| `.github/workflows/security.yaml` pinned tools and OSV | `scripts/ci/pinned-tools.json` owns tool versions/digests; trusted private `pinned-tools.ts` and `check-pinned-tools.ts` provide image env and freshness checks. The independently pinned browser-core `automation/actions/prepare-osv` supplies the private `consumer` OSV helper; `packages/core` is the runtime gitlink. | `test/unit/config/pinned-tools-cli.test.ts`, `test/unit/config/osv-workflow-composition.test.ts`, and provider OSV fixtures; `docs/osv-workflow.md` explains trust order and live-container limits. |
+| `.github/workflows/ci.yaml`, `security.yaml` changed-path jobs | The pinned browser-core `automation/actions/classify-changes` action runs the `converter` profile after Node setup. It loads `scripts/ci/classify-workflow-changes.ts` from the trusted PR/merge-group base or the protected checkout on push, validates the complete output set, and leaves the caller to select every gate on action failure. | `test/unit/config/workflow-routing.test.ts` executes the reviewed action snapshot against real temporary Git repositories and checks caller routing expressions. Verify hosted gates on the candidate SHA. |
+| `.github/workflows/security.yaml` pinned tools and OSV | `scripts/ci/pinned-tools.json` owns tool versions and digests. The pinned browser-core `automation/actions/prepare-scanner-pins` supplies the private helper for image outputs and freshness checks. The independently pinned `automation/actions/prepare-osv` supplies the private `consumer` OSV helper. | `test/unit/config/pinned-tools-cli.test.ts`, `test/unit/config/osv-workflow-composition.test.ts`, and provider OSV fixtures. See `docs/osv-workflow.md` for trust order and live-container limits. |
 | `.github/dependabot.yaml`, `update-browser-core.yaml` | Dependabot opens npm and GitHub Actions update PRs for maintainer review; repository workflows do not approve or merge dependency updates. `scripts/ci/update-browser-core.ts` verifies remote SHA/impact and owns gitlink PR preparation/publication. Runner shell passes event inputs and bounded output/checkout glue. | `test/unit/config/{dependency-review-policy,browser-core-automation}.test.ts` and `scripts/ci/repository-authority.test.ts`; hosted exact-SHA checks establish privileged results. |
 | `.githooks/pre-commit`, `.githooks/pre-push` | Minimal Git-launched Bash guard rejects detached/default-branch commits and direct default-branch pushes before pinned Node setup. | `test/unit/config/git-hooks.test.ts`. Retain as a small pre-runtime Git adapter; revisit if the hook installer guarantees pinned Node for every local Git invocation without loosening the refusal. |
 | Test subprocess callers | `test/unit/config/{command-adapters,workflow-routing,git-hooks,node-script-boundaries,playwright-profile}.test.ts`, `scripts/check/run-child.test.ts`, and `scripts/ci/repository-authority.test.ts` exercise CLI, child-process and Git behavior in fixtures. Provider tests own OSV parser/scanner behavior. | Keep callers and NodeNext configs aligned; browser media and production deployments require separate checks. |
@@ -182,7 +182,10 @@ strength. Focused malformed tests do not replace installed-browser resource,
 output, cancellation and same-document recovery acceptance. Neither suite runs
 a destructive out-of-memory test.
 
-Small workflow shell blocks remain runner bootstrap, checkout, output, and action-launch adapters; revisit them when tested Node entrypoints preserve trusted-source and write ordering. The Git hooks remain Bash because Git invokes them before pinned Node setup.
+Workflow shell handles bootstrap, trusted checkout, private file staging and
+action invocation. The required summaries validate job results in shell without
+checking out or executing candidate code. Git invokes the Bash hooks before
+pinned Node setup.
 
 ## Local media diagnosis
 

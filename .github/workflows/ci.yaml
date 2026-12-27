@@ -63,59 +63,12 @@ jobs:
           install-dependencies: 'false'
 
       - name: 🧭 Classify changed paths
-        id: classify
+        id: route
         if: ${{ steps.routing_checkout.outcome == 'success' && steps.routing_runtime.outcome == 'success' }}
         continue-on-error: true
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          TRUSTED_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          classifier=scripts/ci/classify-workflow-changes.ts
-          case "$EVENT_NAME" in
-            pull_request | merge_group)
-              classifier="$RUNNER_TEMP/trusted-classify-workflow-changes.ts"
-              [[ "$TRUSTED_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-              # The first migration PR has no TypeScript file in its trusted base;
-              # extraction then fails and the routing step enables every gate.
-              git show "$TRUSTED_BASE_SHA:scripts/ci/classify-workflow-changes.ts" > "$classifier"
-              ;;
-          esac
-          node --experimental-strip-types "$classifier"
-
-      - name: 🛡️ Resolve fail-open routing
-        id: route
-        if: ${{ always() }}
-        continue-on-error: true
-        env:
-          CLASSIFY_OUTCOME: ${{ steps.classify.outcome }}
-          QUALITY: ${{ steps.classify.outputs.quality }}
-          UNIT: ${{ steps.classify.outputs.unit }}
-          E2E: ${{ steps.classify.outputs.e2e }}
-          BUILD: ${{ steps.classify.outputs.build }}
-        run: |
-          set -euo pipefail
-          valid=true
-          for value in "$QUALITY" "$UNIT" "$E2E" "$BUILD"; do
-            if [[ ! "$value" =~ ^(true|false)$ ]]; then
-              valid=false
-            fi
-          done
-
-          if [[ "$CLASSIFY_OUTCOME" != "success" || "$valid" != "true" ]]; then
-            echo "Change routing failed; enabling every CI gate."
-            QUALITY=true
-            UNIT=true
-            E2E=true
-            BUILD=true
-          fi
-
-          {
-            echo "quality=$QUALITY"
-            echo "unit=$UNIT"
-            echo "e2e=$E2E"
-            echo "build=$BUILD"
-          } >> "$GITHUB_OUTPUT"
+        uses: PiesP/browser-core/automation/actions/classify-changes@4bd33a16f92e6913b948f8130c67222b8217263d
+        with:
+          profile: converter
 
   quality:
     name: pr-gate/quality
