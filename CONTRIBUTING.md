@@ -184,9 +184,11 @@ output, cancellation and same-document recovery acceptance. Neither suite runs
 a destructive out-of-memory test.
 
 Workflow shell handles bootstrap, trusted checkout, private file staging and
-action invocation. The required summaries validate job results in shell without
-checking out or executing candidate code. Git invokes the Bash hooks before
-pinned Node setup.
+action invocation. The CI and security decisions use the pinned TypeScript
+Action under the runner's Node 24 without checking out candidate code.
+The independent security summary prints all seven results even if the Action
+cannot start. The OSV compatibility check requires that summary to succeed.
+Git invokes the Bash hooks before pinned Node setup.
 
 ## Local media diagnosis
 
