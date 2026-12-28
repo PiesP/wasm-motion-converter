@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 const root = resolve(import.meta.dirname, '../../..');
-const definition = resolve(root, 'scripts/build/node-build-definitions/26.15.0');
+const definition = resolve(root, 'scripts/build/node-build-definitions/26.15.1');
 
 function runDefinition(os: string, arch: string, options: Record<string, string | undefined> = {}) {
   return spawnSync(
@@ -50,7 +50,7 @@ function runDefinition(os: string, arch: string, options: Record<string, string 
 
 describe('Pages node-build definition', () => {
   it('matches the exact project runtime pin', () => {
-    expect(readFileSync(resolve(root, '.node-version'), 'utf8').trim()).toBe('26.15.0');
+    expect(readFileSync(resolve(root, '.node-version'), 'utf8').trim()).toBe('26.15.1');
   });
 
   it.each(['x86_64', 'amd64'])('installs only the official Linux %s binary', (arch) => {
@@ -58,8 +58,8 @@ describe('Pages node-build definition', () => {
 
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout.trim().split('\n')).toEqual([
-      'node-v26.15.0-linux-x64',
-      'https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.gz#a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0',
+      'node-v26.15.1-linux-x64',
+      'https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.gz#1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd',
       'copy',
     ]);
   });
