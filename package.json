@@ -81,7 +81,6 @@
     "@babel/types": "8.1.8",
     "@playwright/test": "^1.66.1",
     "@tailwindcss/vite": "4.3.5",
-    "@types/dom-webcodecs": "^0.1.19",
     "@types/node": "26.6.12",
     "@vitest/browser-playwright": "catalog:",
     "@vitest/coverage-v8": "catalog:",
