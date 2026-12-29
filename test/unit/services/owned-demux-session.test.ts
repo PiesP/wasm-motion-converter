@@ -541,3 +541,116 @@ describe('owned demux verified key boundaries', () => {
     }
   });
 });
+
+describe('large indexed MP4 ranges', () => {
+  const wasm = () =>
+    WebAssembly.compile(
+      Uint8Array.from(
+        readFileSync(new URL('../../../src/services/owned-demux.wasm', import.meta.url))
+      )
+    );
+  const fixture = (name: string) =>
+    Buffer.from(
+      readFileSync(
+        new URL(`../../fixtures/owned-demux/${name}.mp4.base64`, import.meta.url),
+        'utf8'
+      ),
+      'base64'
+    );
+
+  it('seeks, reads and reimports a single co64 chunk above 4 GiB without materializing the gap', async () => {
+    // Replace the fixture's one stco entry and move the complete media and
+    // metadata after a virtual largesize box. The gap contains no media.
+    const original = fixture('avc-baseline');
+    const offset = 2 ** 32;
+    const entry = original.indexOf('stco');
+    expect(original.readUInt32BE(entry + 8)).toBe(1);
+    const first = original.readUInt32BE(entry + 12);
+    const header = Buffer.from(original.subarray(0, 48));
+    header.writeUInt32BE(1, 32);
+    header.write('free', 36);
+    header.writeBigUInt64BE(BigInt(offset), 40);
+    const expanded = Buffer.concat([
+      original.subarray(0, entry + 12),
+      Buffer.alloc(4),
+      original.subarray(entry + 12),
+    ]);
+    for (const box of ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stco']) {
+      const start = original.indexOf(box) - 4;
+      expect(start).toBeGreaterThan(first);
+      expanded.writeUInt32BE(original.readUInt32BE(start) + 4, start);
+    }
+    expanded.write('co64', entry);
+    expanded.writeBigUInt64BE(BigInt(first + offset), entry + 12);
+    const source = new Blob();
+    Object.defineProperty(source, 'size', { value: offset + expanded.byteLength });
+    const ranges: number[] = [];
+    vi.spyOn(source, 'slice').mockImplementation((start = 0, end = source.size) => {
+      expect(end - start).toBeLessThanOrEqual(64 * 1024);
+      const bytes = new Uint8Array(end - start);
+      if (start === 0) bytes.set(header.subarray(0, bytes.length));
+      else {
+        expect(start).toBeGreaterThanOrEqual(offset + 32);
+        bytes.set(expanded.subarray(start - offset, end - offset));
+      }
+      ranges.push(start);
+      return new Blob([bytes]);
+    });
+    const module = await wasm();
+    const session = new OwnedDemuxSession(source, module);
+    const restored = new OwnedDemuxSession(source, module);
+    try {
+      await session.analyze();
+      const snapshot = await session.exportIndex();
+      expect(snapshot).not.toBeNull();
+      await restored.importIndex(snapshot!);
+      for (const current of [session, restored]) {
+        expect(await current.findVerifiedKey(0)).toBe(0);
+        const packet = current.packet(0);
+        expect(packet.offset).toBe(BigInt(first + offset));
+        expect(new Uint8Array(await current.readPacket(packet))).toEqual(
+          Uint8Array.from(original.subarray(first, first + packet.byteLength))
+        );
+      }
+      expect(ranges).toContain(first + offset);
+    } finally {
+      session.release();
+      restored.release();
+    }
+  });
+
+  it('keeps fragment-only input at the previous limit and rejects excess file sizes before reading', async () => {
+    const module = await wasm();
+    const fragment = fixture('avc-fragmented');
+    const makeFile = (length: number) => {
+      const source = new Blob();
+      Object.defineProperty(source, 'size', { value: length });
+      vi.spyOn(source, 'slice').mockImplementation((start = 0, end = length) => {
+        expect(start).toBe(0);
+        const bytes = new Uint8Array(end);
+        bytes.set(fragment.subarray(0, end));
+        new DataView(bytes.buffer).setUint32(fragment.length, length - fragment.length);
+        bytes.set([0x66, 0x72, 0x65, 0x65], fragment.length + 4);
+        return new Blob([bytes]);
+      });
+      return source;
+    };
+    const allowed = new OwnedDemuxSession(makeFile(512 * 1024 ** 2), module);
+    try {
+      expect((await allowed.analyze()).packetCount).toBeGreaterThan(0);
+    } finally {
+      allowed.release();
+    }
+    const over = makeFile(16 * 1024 ** 3 + 1);
+    expect(() => new OwnedDemuxSession(over, module)).toThrow('input size limit');
+    expect(over.slice).not.toHaveBeenCalled();
+    const source = makeFile(512 * 1024 ** 2 + 1);
+    const session = new OwnedDemuxSession(source, module);
+    try {
+      await expect(session.analyze()).rejects.toThrow('parser error 4');
+      expect(source.slice).toHaveBeenCalledOnce();
+    } finally {
+      session.release();
+    }
+  });
+});

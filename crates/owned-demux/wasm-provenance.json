@@ -22,18 +22,18 @@
     "crates/owned-demux/rust-toolchain.toml": "280e26d220c2f11e1ab937fe810f4e7d2a53754f29c662457a6ca6b9f622a95e",
     "crates/owned-demux/src/codec_metadata.rs": "f1c65fd17a0792749614ae401c5ab5428c9322a55dbcc978862f75c541e4fb2a",
     "crates/owned-demux/src/ebml.rs": "2294f8460667b7f3833ac9754beb7cc4970260c20c9ba273662705672ae208a7",
-    "crates/owned-demux/src/lib.rs": "3cdaea466b4354c65ff5f5ded5a797e15b0bbc7212d1d1e3762545676dfbc471",
+    "crates/owned-demux/src/lib.rs": "8df9f72ce6f456d42eb5a21deb71ec3a52845b366f91ce25fa48874e7e341ac2",
     "crates/owned-demux/src/mp4.rs": "88aad4f4b652c306ef644eb9bb5707cdeb4fff7df0caa22e96a4f7003f0c5815",
-    "crates/owned-demux/src/mp4_compact.rs": "b10ae1495684a927f7485658b19bf11e86bc485b245fd0310bf5b4c20cde9f8b",
+    "crates/owned-demux/src/mp4_compact.rs": "6579fe62dc5736b6782059bd00264348b9f31ea51524f181a69405d9a537ce6f",
     "crates/owned-demux/src/snapshot.rs": "417138104c8a9c58b97ad9f6a41a159eae221a4c7efd799c7f4005acf1b0ec2a",
     "crates/owned-demux/src/ts.rs": "bd3753291822d54dbb6a7bf2bebae33d39ad1f558ae738efcf104e643062842a",
     "scripts/build/build-owned-demux-wasm.ts": "1dd38ea5ac6abb3b932178e3878f6a257f0694458d0225c82319d481ab1c2945",
     "scripts/build/build-gif-scalar-wasm.ts": "83920c77b98f7e163655621013ab5a01e5713f2ef6f0d492262ce1c8ee414f0c"
   },
   "artifact": {
-    "sha256": "ec4323f9a4ff32fc3071a559bd7217a1b925e333b1fee50fd124651a51d4650f",
+    "sha256": "b45a4b679012d45704b5dc6babf717dca85643229649f65a945d1d8c8086cfcb",
     "rawBytes": 142643,
-    "gzipBytes": 57628,
+    "gzipBytes": 57629,
     "maxLinearBytes": 67108864
   }
 }

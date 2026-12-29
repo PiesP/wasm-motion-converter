@@ -54,7 +54,7 @@ describe('validateVideoFile', () => {
   });
 
   it('admits only a valid leading MP4 box up to the extended size limit', async () => {
-    const maximum = 2 * 1024 ** 3;
+    const maximum = 16 * 1024 ** 3;
     const standard = 500 * 1024 * 1024;
     const ftyp = new Uint8Array(16);
     const field = new DataView(ftyp.buffer);
@@ -65,7 +65,15 @@ describe('validateVideoFile', () => {
       Object.defineProperty(input, 'size', { value: size });
       return input;
     };
-    for (const size of [512 * 1024 ** 2, 512 * 1024 ** 2 + 1, maximum]) {
+    for (const size of [
+      512 * 1024 ** 2,
+      512 * 1024 ** 2 + 1,
+      2 ** 31,
+      2 ** 32 - 1,
+      2 ** 32,
+      2 ** 32 + 1,
+      maximum,
+    ]) {
       const source = file('clip.mp4', size, ftyp);
       const read = vi.spyOn(source, 'slice');
       expect((await validateVideoFile(source, mockT)).valid).toBe(true);

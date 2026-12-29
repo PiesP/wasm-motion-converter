@@ -1211,7 +1211,7 @@ mod tests {
         raw.extend(atom(b"stss", &keys));
         let len = raw.len();
         assert!(matches!(
-            CompactBuilder::new(raw, (0, len), 16_800_100, &mut track()),
+            CompactBuilder::new(raw, (0, len), 16_800_100, &track()),
             Err(Error::ResourceLimit)
         ));
     }
@@ -1492,7 +1492,9 @@ mod tests {
         }
         let mut co64 = vec![0; 8];
         co64[4..8].copy_from_slice(&4u32.to_be_bytes());
-        for offset in [100u64, 200, 300, 400] {
+        // The first sample in the last chunk straddles the 32-bit offset boundary.
+        let boundary = 1u64 << 32;
+        for offset in [100u64, 200, 300, boundary - 3] {
             co64.extend_from_slice(&offset.to_be_bytes());
         }
         let mut stsc = vec![0; 8];
@@ -1527,7 +1529,7 @@ mod tests {
         ]
         .concat();
         let mut track = track();
-        let mut index = complete(raw, 1000, &mut track).unwrap();
+        let mut index = complete(raw, boundary + 12, &mut track).unwrap();
         assert_eq!(index.count(), 6);
         assert_eq!(index.max_packet(), 8);
         assert_eq!(track.duration, 135);
@@ -1535,7 +1537,7 @@ mod tests {
             (0..6)
                 .map(|i| query_packet(&mut index, i).offset)
                 .collect::<Vec<_>>(),
-            [100, 103, 200, 300, 400, 407]
+            [100, 103, 200, 300, boundary - 3, boundary + 4]
         );
         assert_eq!(
             (0..6)

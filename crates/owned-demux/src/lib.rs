@@ -21,7 +21,7 @@ pub const PACKET_BUDGET: u32 = 16 * 1024 * 1024 - 1024;
 pub const MAX_SAMPLES: usize = 100_000_000;
 const STANDARD_INPUT_LIMIT: u64 = 500 * 1024 * 1024;
 const FRAGMENTED_MP4_INPUT_LIMIT: u64 = 512 * 1024 * 1024;
-const MP4_INPUT_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+const MP4_INPUT_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -1735,10 +1735,11 @@ mod tests {
 
     #[test]
     fn extended_mp4_can_skip_to_a_box_above_the_standard_limit() {
-        let mut session = Mp4Session::new(MP4_INPUT_LIMIT).unwrap();
+        let limit = FRAGMENTED_MP4_INPUT_LIMIT;
+        let mut session = Mp4Session::new(limit).unwrap();
         assert_eq!(session.step(1), Status::NeedInput);
         session.input[..16].copy_from_slice(b"\0\0\0\x10ftypisom\0\0\0\0");
-        let next_box = MP4_INPUT_LIMIT - 8;
+        let next_box = limit - 8;
         session.input[16..20].copy_from_slice(&((next_box - 16) as u32).to_be_bytes());
         session.input[20..24].copy_from_slice(b"free");
         session.feed(INPUT_CAPACITY).unwrap();
@@ -1752,6 +1753,32 @@ mod tests {
             })
         );
         assert_eq!(session.input.capacity(), INPUT_CAPACITY);
+    }
+
+    #[test]
+    fn extended_mdat_skips_preserve_both_halves_of_the_next_offset() {
+        for len in [
+            (1u64 << 32) + 7,
+            (1u64 << 32) + 8,
+            (1u64 << 32) + 9,
+            MP4_INPUT_LIMIT,
+        ] {
+            let mut session = Mp4Session::new(len).unwrap();
+            assert_eq!(session.step(1), Status::NeedInput);
+            session.input[..16].copy_from_slice(b"\0\0\0\x10ftypisom\0\0\0\0");
+            session.input[16..24].copy_from_slice(b"\0\0\0\x01mdat");
+            session.input[24..32].copy_from_slice(&(len - 24).to_be_bytes());
+            session.feed(INPUT_CAPACITY).unwrap();
+            assert_eq!(session.step(3), Status::NeedInput);
+            assert_eq!(
+                session.request(),
+                Some(Request {
+                    offset: len - 8,
+                    length: 8
+                })
+            );
+            assert_eq!(session.input.capacity(), INPUT_CAPACITY);
+        }
     }
 
     #[test]

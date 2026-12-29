@@ -123,7 +123,7 @@ The idle selected state retains no parser instance or codec scratch peak.
 ## Bounds and qualification limits
 
 The standard input limit is 500 MiB. The host admits file-backed range reads
-up to 2 GiB when the source has a leading ordinary MP4 file-type box.
+up to 16 GiB when the source has a leading ordinary MP4 file-type box.
 Above 512 MiB the selected video track must have a populated classic sample
 table. Fragment-only tracks retain the previous limit. File length and packet
 positions are 64-bit integers. Only the current requested ranges enter memory.
