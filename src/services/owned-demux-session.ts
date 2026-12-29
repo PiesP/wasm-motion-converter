@@ -483,12 +483,14 @@ export class OwnedDemuxSession {
             steps === 0 &&
             this.source.size > MAX_FILE_SIZE &&
             rangeContainerTag(window, this.source.size) === 2
-          )
+          ) {
             this.headers = new EbmlHeaderReads(
               this.source,
               (length) => this.chargeMetadataRead(length),
               signal
             );
+            await this.headers.prime(window);
+          }
           yieldDeadline = 0;
           signal?.throwIfAborted();
           if (!this.active) throw new Error('Owned demux session released during read');
