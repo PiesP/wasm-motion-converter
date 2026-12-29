@@ -26,17 +26,17 @@ function digest(bytes: Uint8Array) {
 
 // Validate and read through one handle. Neither a path replacement nor a
 // growing file may turn the size check into an unbounded read.
-async function readBoundedFile(path: string, minBytes: number, maxBytes: number) {
+export async function readBoundedFile(path: string, minBytes: number, maxBytes: number) {
   const input = await open(path, 'r');
   try {
     const info = await input.stat();
     assert(info.isFile(), 'Expected a regular file');
     const { size } = info;
-    assert(size >= minBytes && size <= maxBytes, 'Unexpected MP4 validation file size');
+    assert(size >= minBytes && size <= maxBytes, 'Unexpected validation file size');
     const bytes = Buffer.alloc(size);
     for (let offset = 0; offset < size;) {
       const { bytesRead } = await input.read(bytes, offset, size - offset, offset);
-      assert(bytesRead > 0, 'Truncated MP4 validation file');
+      assert(bytesRead > 0, 'Truncated validation file');
       offset += bytesRead;
     }
     assert.equal((await input.stat()).size, size);
@@ -99,7 +99,15 @@ export const LARGE_MP4_RANGES = [
   { id: 'end', start: 398, end: 400, startDisplay: '6:38.0', endDisplay: '6:40.0' },
 ] as const;
 
-export async function selectLargeMp4Range(page: Page, range: (typeof LARGE_MP4_RANGES)[number]) {
+export type LargeTrimRange = {
+  id: 'start' | 'middle' | 'end';
+  start: number;
+  end: number;
+  startDisplay: string;
+  endDisplay: string;
+};
+
+export async function selectLargeMp4Range(page: Page, range: LargeTrimRange) {
   const start = page.locator('#trim-start-input');
   const end = page.locator('#trim-end-input');
   // Reset start first when returning from the previous format's end case.

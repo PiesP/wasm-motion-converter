@@ -118,6 +118,13 @@ validation/windows/inputs/output-finalization-v2.json
 /validation/windows/inputs/owned-vp8-owner-retention.json
 /validation/windows/inputs/owned-vp8-product-v8-low-inputs.json
 /validation/windows/owned-vp8-inputs/v8.webm
+/validation/windows/inputs/large-container-trim.json
+/validation/windows/inputs/large-container-webm.bin
+/validation/windows/inputs/large-container-mkv.bin
+/validation/windows/inputs/large-container-fmp4.bin
+/dist-validation/large-container-webm.bin
+/dist-validation/large-container-mkv.bin
+/dist-validation/large-container-fmp4.bin
 /validation/windows/inputs/large-mp4-trim.json
 /validation/windows/inputs/large-mp4-trim.bin
 /dist-validation/large-mp4-trim.bin

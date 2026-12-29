@@ -119,6 +119,28 @@ describe('Windows campaign preparation contract', () => {
     expect(profile.assets).toContain('validation/windows/large-mp4-trim.ts');
   });
 
+  it('limits the large-container recipes to the focused installed Edge profile', () => {
+    const selected = profile.preparation.scenarios['large-container-trim']!;
+    const generated = ['webm', 'mkv', 'fmp4'].map(
+      (kind) => `dist-validation/large-container-${kind}.bin`
+    );
+    expect(selected.browsers).toEqual(['msedge']);
+    expect(selected.modes).toEqual(['desktop']);
+    expect(selected.selector).toBe('large-container-trim.json');
+    expect(selected.required_inputs).toEqual([
+      'dist',
+      ...generated,
+      `validation/windows/inputs/${selected.selector}`,
+    ]);
+    expect(selected.generated_assets).toEqual(generated);
+    expect(selected.build_commands).toEqual([
+      ['vp', 'run', 'prepare:large-container-trim'],
+      ['vp', 'run', 'build:ci'],
+    ]);
+    for (const path of generated) expect(profile.assets).not.toContain(path);
+    expect(profile.assets).toContain('validation/windows/large-container-trim.ts');
+  });
+
   it('keeps settings-schema inputs scoped to the branch that executes it', () => {
     const selected = profile.preparation.scenarios['settings-schema']!;
     expect(selected.selector).toBe('settings-schema.json');
