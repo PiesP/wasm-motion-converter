@@ -52,9 +52,9 @@ export interface BaseEncoderOptions {
   pressureCadenceRatio?: number | undefined;
   /** Callback fired after each frame is decoded */
   onFrameDecoded?: ((frameIndex: number, totalFrames: number) => void) | undefined;
-  /**
-   * Callback fired after each frame is encoded.
-   */
+  /** Updated advisory before reporting each encoded frame. */
+  onOutputSizeWarning?: ((warning: boolean) => void) | undefined;
+  /** Callback fired after each frame is encoded. */
   onFrameEncoded?: ((encodedFrameCount: number, totalFrames: number) => void) | undefined;
   /** Terminal exact counts, emitted after the encoder has finished consuming input. */
   onEncodingComplete?: ((counts: EncoderFrameCounts) => void) | undefined;

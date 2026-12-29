@@ -28,7 +28,12 @@ import type { BaseEncoderOptions } from './encoder-common';
 import { planHalfScaleGifSource } from './frame-utils';
 import { OwnedGifWriter } from './gif-owned-writer';
 import { createGifScalarQuantizer } from './gif-scalar-wasm';
-import { OutputLimitError, resolveOutputLimits } from './output-limits';
+import {
+  OutputLimitError,
+  projectsOverOutputBudget,
+  resolveOutputLimits,
+  selectedDurationMs,
+} from './output-limits';
 
 const QUALITY_COLORS: Record<BaseEncoderOptions['quality'], number> = {
   low: 64, // 128 → 64: perceptual studies show banding is visible below ~32 colors,
@@ -203,6 +208,7 @@ export async function encodeGif(
 
   const startTime = performance.now();
 
+  const clipMs = selectedDurationMs(demux);
   // Streaming encoder — writes frames one at a time
   const estimatedFrames = Math.max(1, Math.floor(demux.totalFrames / (opts.frameDecimation ?? 1)));
   const estimatedBytes = Math.min(w * h * estimatedFrames * GIF_LZW_RATIO, GIF_MAX_BUFFER_BYTES);
@@ -685,6 +691,15 @@ export async function encodeGif(
       releaseInput();
     }
 
+    opts.onOutputSizeWarning?.(
+      projectsOverOutputBudget(
+        persistedBytes + encoder.outputBytes,
+        outputFrames,
+        outputTotalDelay * 10,
+        clipMs,
+        sink ? (opts.maxOutputBytes ?? Infinity) : outputLimits.maxOutputBytes
+      )
+    );
     // Report encoding progress (50~90% range in pipeline)
     if (opts.onFrameEncoded) {
       opts.onFrameEncoded(encodeIdx + 1, estimatedTotalFrames);

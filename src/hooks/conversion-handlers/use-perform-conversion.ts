@@ -3,6 +3,7 @@
 
 import type { ConvertTabGif } from '@hooks/use-tab-gif-result';
 import { getErrorMessage, isCancellationError } from '@piesp/browser-core/error';
+import { DecoderInputPacketLimitError } from '@services/conversion-limit-errors';
 import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
 import { buildConversionRequest } from '@services/conversion-worker/build-conversion-request';
 import {
@@ -19,18 +20,22 @@ import { validateOutput } from '@services/error-recovery';
 import { resolveConversionDimensions } from '@services/frame-utils';
 import { StoredGifResultLostError } from '@services/gif-document-result';
 import { GifStorageQuotaError } from '@services/gif-storage-quota-error';
+import { OutputLimitError } from '@services/output-limits';
 import { clearOwnedInputSelection } from '@services/owned-input-index-cache';
 import {
   ownedVp8FailureKind,
   OWNED_VP8_FAILURE_CODES,
   type OwnedVp8FailureKind,
 } from '@services/owned-vp8-errors';
+import { WebpParallelMemoryLimitError } from '@services/webp-parallel-memory-limit-error';
 import { showConfirmation } from '@stores/confirmation-store';
 import { conversionSettings } from '@stores/conversion-settings-store';
 import {
   appState,
+  errorContext,
   inputFile,
   setAppState,
+  setConversionOutputSizeWarning,
   setConversionResults,
   setConversionStatusMessage,
   setCurrentFrame,
@@ -103,6 +108,8 @@ function findKnownConversionFailure(error: unknown): KnownConversionFailure | un
     if (
       current instanceof ConversionMemoryLimitError ||
       current instanceof GifStorageQuotaError ||
+      current instanceof OutputLimitError ||
+      current instanceof DecoderInputPacketLimitError ||
       current instanceof WorkerMemoryLimitError ||
       current instanceof WorkerTimeoutError
     ) {
@@ -271,13 +278,15 @@ async function performConversion(
   t: TFunction,
   intent: ConversionIntent,
   videoDurationMs?: number,
-  convertTabGif?: ConvertTabGif
+  convertTabGif?: ConvertTabGif,
+  singleWebpTask = false
 ): Promise<void> {
   const { isActive, runId, signal } = intent;
 
   try {
     batch(() => {
       transitionToState('converting');
+      setConversionOutputSizeWarning(false);
       setConversionStatusMessage('');
       setConversionResults([]);
     });
@@ -353,14 +362,16 @@ async function performConversion(
       signal,
       file,
       metadata?.duration,
-      metadata?.framerate
+      metadata?.framerate,
+      singleWebpTask
     );
 
     const blob = await validateOutputBlob(output, settings);
+    signal.throwIfAborted();
     await handleResult(blob, file, settings, outputDimensions, runtime, startTimeMs, isActive);
     if (isActive()) focusDownloadButton();
   } catch (error) {
-    await handleConversionError(error, isActive, runtime, t, settings);
+    await handleConversionError(error, isActive, runtime, t, settings, Boolean(convertTabGif));
   }
 }
 
@@ -388,6 +399,8 @@ function runMemoryCheck(
     estFrames: plan.estimatedFrames,
   });
 
+  // Broader forecasts are advisory. Preserve the existing high/full cadence policy.
+  if (settings.quality !== 'high' || settings.scale !== 1) return undefined;
   const memoryPressureCadenceRatio = resolveMemoryPressureDecimation(plan, memCheck.level);
   if (memoryPressureCadenceRatio !== undefined) {
     logger.warn('conversion', 'Restricting presentation cadence due to memory pressure', {
@@ -408,6 +421,8 @@ function createProgressCallback(
   return (progress) => {
     if (!isActive()) return;
     batch(() => {
+      if (progress.outputSizeWarning !== undefined)
+        setConversionOutputSizeWarning(progress.outputSizeWarning);
       runtime.updateProgress(progress.progress, progress.phase, progress.outputFrames);
       runtime.updateMemoryUsage(progress.memoryMB);
       if (progress.currentFrame != null) setCurrentFrame(progress.currentFrame);
@@ -455,7 +470,8 @@ async function executePipeline(
   signal: AbortSignal,
   file: File,
   duration?: number,
-  framerate?: number
+  framerate?: number,
+  singleWebpTask = false
 ): Promise<ArrayBuffer | Blob> {
   if (!serializedConfig) {
     throw new Error('Unable to extract VideoDecoderConfig — cannot run conversion pipeline');
@@ -476,7 +492,11 @@ async function executePipeline(
       duration,
       framerate
     );
-    return runConversionPipeline(request, progressCallback, signal);
+    return runConversionPipeline(
+      { ...request, parallelWebpOutput: 'blob', singleWebpTask },
+      progressCallback,
+      signal
+    );
   }
 
   return runPipelineWithFallback(
@@ -585,7 +605,8 @@ async function handleConversionError(
   isActive: () => boolean,
   runtime: ConversionRuntimeController,
   t: TFunction,
-  settings: ConversionSettings
+  settings: ConversionSettings,
+  tabGif: boolean
 ): Promise<void> {
   if (!isActive()) return;
 
@@ -613,6 +634,12 @@ async function handleConversionError(
     knownFailure?.code
   );
   context.originalError = errorMessage_;
+  if (error instanceof WebpParallelMemoryLimitError) {
+    context.recovery = 'singleWebpTask';
+    delete context.suggestion;
+  } else if (context.code === 'OUTPUT_BYTE_LIMIT' && settings.format === 'gif' && !tabGif) {
+    context.type = 'gifOutputSize';
+  }
   if (knownFailure?.retryPhase) {
     context.recovery = 'retry';
     context.phase = knownFailure.retryPhase;
@@ -699,7 +726,19 @@ export function handleRetry(
       const settings = conversionSettings();
       const intent = runtime.beginConversionIntent();
       if (!intent) return;
-      void performConversion(file, settings, metadata, runtime, t, intent, undefined, convertTabGif)
+      const singleWebpTask =
+        settings.format === 'webp' && errorContext()?.recovery === 'singleWebpTask';
+      void performConversion(
+        file,
+        settings,
+        metadata,
+        runtime,
+        t,
+        intent,
+        undefined,
+        convertTabGif,
+        singleWebpTask
+      )
         .catch((error) =>
           logger.error('conversion', 'Retry conversion failed', { error: getErrorMessage(error) })
         )

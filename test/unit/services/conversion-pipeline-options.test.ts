@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   createWorkerPool: vi.fn(),
   demuxVideo: vi.fn(),
   disposeWorkerPool: vi.fn(),
+  getOptimalWorkerCount: vi.fn(),
   encodeGif: vi.fn(),
   encodeWebp: vi.fn(),
   encodeWebpOffscreen: vi.fn(),
@@ -43,12 +44,17 @@ vi.mock('@services/offscreen-webp-encoder', () => ({
 vi.mock('@services/worker-pool', () => ({
   createWorkerPool: mocks.createWorkerPool,
   disposeWorkerPool: mocks.disposeWorkerPool,
-  WebpWorkerPool: { getOptimalWorkerCount: () => 1 },
+  WebpWorkerPool: { getOptimalWorkerCount: mocks.getOptimalWorkerCount },
 }));
 
 import { runConversionPipeline } from '@services/conversion-pipeline';
 import { getLastConversionProfileReport } from '@services/conversion-profile-store';
+import * as decoderService from '@services/decoder-service';
 import { getOwnedVp8ModuleBytes, ownedVp8ModuleState } from '@services/owned-vp8-module-state';
+import {
+  WebpFrameMemoryLimitError,
+  WebpParallelMemoryLimitError,
+} from '@services/webp-parallel-memory-limit-error';
 
 const baseRequest: ConversionRequest = {
   inputBuffer: new ArrayBuffer(8),
@@ -88,6 +94,7 @@ beforeEach(() => {
   demuxResult.dispose.mockClear();
   mocks.demuxVideo.mockReset().mockResolvedValue(demuxResult);
   mocks.createWorkerPool.mockReset().mockReturnValue(null);
+  mocks.getOptimalWorkerCount.mockReset().mockReturnValue(1);
   mocks.encodeGif.mockReset().mockResolvedValue(new Uint8Array([1, 2, 3]));
   mocks.encodeWebp.mockReset().mockResolvedValue(new Uint8Array([1, 2, 3]));
   mocks.encodeWebpOffscreen.mockReset().mockResolvedValue(new Uint8Array([1, 2, 3]));
@@ -496,6 +503,65 @@ describe('main conversion pipeline encoder options', () => {
 
     expect(mocks.encodeWebpOffscreen).not.toHaveBeenCalled();
     expect(mocks.encodeWebp).toHaveBeenCalledOnce();
+  });
+
+  it('offers a single-task recovery for parallel frame budget failures and publishes the same bytes', async () => {
+    stubCanvasWebpSupport();
+    vi.stubGlobal('Worker', class {});
+    const frameFailure = new WebpFrameMemoryLimitError('WebP frame memory test failure');
+    const makePool = (workerCount: number) => ({
+      activeWorkers: workerCount,
+      encode: async ({ id }: { id: number }) => ({
+        id,
+        bitstream: Uint8Array.of(0x10, 0, 0, 0x9d, 1, 0x2a, 16, 0, 16, 0),
+      }),
+    });
+    mocks.getOptimalWorkerCount.mockReturnValueOnce(2);
+    mocks.createWorkerPool.mockImplementation(makePool);
+    const decode = vi
+      .spyOn(decoderService, 'decodeFrames')
+      .mockRejectedValueOnce(frameFailure)
+      .mockImplementation(async (_demux, options) => {
+        await options.onFrameAvailable(new Uint8Array(16 * 16 * 4), 100, 0, undefined, {
+          startUs: 0,
+          endUs: 100_000,
+        });
+        return {
+          totalInputFrames: 1,
+          consumedChunks: 1,
+          decodedFrames: 1,
+          selectedFrames: 1,
+          duplicateTimestamps: 0,
+          presentationEndUs: 100_000,
+          skippedByDecimation: 0,
+          smartSkipped: 0,
+          sourceTotalMs: 100,
+          outputTotalMs: 100,
+          tailAccumulatedMs: 0,
+        };
+      });
+    try {
+      const request = { ...baseRequest, format: 'webp' as const };
+      const failed = runConversionPipeline(request, vi.fn());
+      await expect(failed).rejects.toBeInstanceOf(WebpParallelMemoryLimitError);
+      await expect(failed).rejects.toMatchObject({ cause: frameFailure });
+      expect(mocks.createWorkerPool).toHaveBeenCalledWith(2);
+      expect(mocks.disposeWorkerPool).toHaveBeenCalledOnce();
+      const original = await runConversionPipeline(request, vi.fn());
+      expect(original).toBeInstanceOf(ArrayBuffer);
+      const recovered = await runConversionPipeline(
+        { ...request, parallelWebpOutput: 'blob', singleWebpTask: true },
+        vi.fn()
+      );
+      if (!(recovered instanceof Blob)) throw new Error('Expected the WebP mux Blob');
+      expect(recovered.type).toBe('image/webp');
+      expect(await recovered.arrayBuffer()).toEqual(original);
+      expect(mocks.createWorkerPool).toHaveBeenLastCalledWith(1);
+      expect(decode.mock.lastCall?.[1]).toMatchObject({ stagedCopyLookahead: false });
+      expect(decode.mock.lastCall?.[1].frameMemoryBudget?.maxOutstandingTasks).toBe(1);
+    } finally {
+      decode.mockRestore();
+    }
   });
 
   it('creates only one memory-safe RGBA Worker for full-resolution 4K WebP', async () => {

@@ -520,9 +520,9 @@ same-realm owner.
 | Main-thread conversion | `runConversionPipeline` owns demux, decoder, encoder, optional WebP Worker pool and the main-realm buffer-pool boundary. | It clears the realm pool at start and after processing, and disposes conversion resources in `finally`; its abort path terminates the WebP Worker pool. |
 | Main-realm frame and decoder work | `frame-utils.ts` borrows `acquire`/`release`; `decoder-service.ts` returns skipped or failed pixels and transfers selected CPU pixels to an awaited consumer. It can lend an eligible decoded frame to the retained GIF encoder. | The receiving encoder returns handed-off CPU pixels after use. The decoder closes a borrowed frame after its read settles. `pooled-buffer.ts` returns its borrowed pixels in `finally`. |
 | GIF, serial WebP and Canvas WebP encoders | `gif-encoder-service.ts`, `webp-encoder-service.ts` and `offscreen-webp-encoder.ts` borrow and return frame buffers. The retained GIF path can copy an unscaled opaque VideoFrame into the encoder’s reserved WASM input. | The encoder keeps that destination until asynchronous readback settles and uses the existing CPU path when direct input is unavailable. The pipeline clears the realm pool after settlement. |
-| Parallel WebP task and Worker pool | `parallel-webp-encoder.ts` hands RGBA pixels to its conversion-scoped `WebpWorkerPool`; the pipeline owns pool disposal. Encoding Workers do not import `globalBufferPool`. | On failed transfer, `worker-pool.ts` returns attached pixels; after successful transfer it calls `releaseTransferred` in the sending realm. The Worker owns transferred pixels until task completion or failure. The encoder does not dispose the Worker pool. |
+| Parallel WebP task and Worker pool | `parallel-webp-encoder.ts` hands RGBA pixels to its conversion-scoped `WebpWorkerPool`; the pipeline owns pool disposal. Encoding Workers do not import `globalBufferPool`. | On failed transfer, `worker-pool.ts` returns attached pixels; after successful transfer it calls `releaseTransferred` in the sending realm. The Worker owns transferred pixels until task completion or failure. After admitting the overlap with the compressed backing, retire the completed task's pixel reservation. Keep its slot, result bytes and pressure charge through ordered muxing. The encoder does not dispose the Worker pool. |
 | GIF conversion Worker realm | `main-thread-proxy.ts` owns Worker creation, input transfer, timeout, cancellation and termination; `pipeline-worker.ts` borrows its own realm-local pool. | The Worker pipeline clears its realm pool in `finally`; the proxy terminates the Worker. Main-realm clearing cannot settle Worker-realm accounting. |
-| Returned output | The GIF Worker publishes a composite immutable `Blob`. The main-thread GIF fallback and WebP paths return exact output buffers, which the UI wraps in a result `Blob`. | Output is outside the frame pool. Clearing the pool does not release or invalidate the returned result. |
+| Returned output | The GIF Worker and parallel Canvas WebP UI publish immutable `Blob` results. The main-thread GIF fallback, serial Canvas and software VP8 return exact output buffers. Programmatic WebP callers still receive bytes by default. | Output is outside the frame pool. Clearing the pool does not release or invalidate the returned result. |
 
 `BufferPool.clear()` drops retained buckets **and resets active-allocation
 accounting**. Zero active bytes after a clear therefore does not prove that a
@@ -602,11 +602,27 @@ not revise the #427 race finding or the settings writer's separate ownership.
 The existing serialized decoder/config, duration and framerate boundary is
 reused across Worker, main-thread and Worker-unavailable fallback paths.
 
+Output advice uses the selected clip and the format limits. The forecast is
+approximate. During encoding, four emitted frames spanning at least 250 ms
+allow an updated warning based on completed container bytes and display time.
+The warning neither rejects the conversion nor changes its settings.
+Keeping the existing high/full pressure policy avoids changing
+the cadence of newly assessed jobs. The 480p and 720p presets fit inside
+854 × 480 and 1280 × 720 boxes in the source orientation without upscaling.
+Schema 3 preserves older percentages and protects new presets from older tabs.
+
+A parallel Canvas frame-budget refusal can offer a fresh single-task retry.
+It limits both the Worker pool and target concurrency, leaving the decoded
+source limits, quality and output ceilings intact. Output byte, frame and
+input packet refusals carry distinct codes and do not trigger that recovery.
+
 The proxy permits main-thread fallback for `WorkerUnavailableError`. Timeout,
 memory, pipeline and cancellation failures terminate the current job.
-`OutputLimitError` identifies the output ceiling. The owned VP8 host reports
-load and ABI failures with a retry phase that the UI preserves when offering
-another conversion attempt.
+`OutputLimitError` distinguishes the output byte and frame ceilings.
+`DecoderInputPacketLimitError` identifies the independent input packet ceiling.
+The UI recommends settings or clip changes for each ceiling. The owned VP8
+host reports load and ABI failures with a retry phase that the UI preserves
+when offering another conversion attempt.
 
 Main and Worker conversion-owned memory guards emit `ConversionMemoryLimitError`;
 the Worker entry sends its `OUT_OF_MEMORY` code with the diagnostic text. The UI

@@ -136,7 +136,7 @@ describe('owned VP8 conversion-wide admission', () => {
     const next = fixture();
     const target = await next.frames.acquireTarget();
     next.broker.reserve(383 * MIB, 0);
-    expect(() => target.reserveResultBytes(2 * MIB)).toThrow(OwnedVp8MemoryAdmissionError);
+    expect(() => target.completeTarget(2 * MIB)).toThrow(OwnedVp8MemoryAdmissionError);
     expect(next.frames.usage.resultBytes).toBe(0);
     target.release();
     next.broker.dispose();

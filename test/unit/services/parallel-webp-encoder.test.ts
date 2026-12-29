@@ -191,6 +191,7 @@ describe('createStreamingWebpEncoder tail timing', () => {
       await encoder.submit(new Uint8Array(16), 100);
     }
     expect(mocks.tasks.size).toBe(4);
+    expect(budget.usage.targetBytes).toBe(4 * budget.targetTaskBytes);
 
     let fifthAccepted = false;
     const fifthSubmission = encoder.submit(new Uint8Array(16), 100).then(() => {
@@ -207,6 +208,10 @@ describe('createStreamingWebpEncoder tail timing', () => {
       });
     }
     await vi.waitFor(() => expect(budget.usage.resultBytes).toBe(3 * 1024 + 64));
+    expect(budget.usage.targetBytes).toBe(budget.targetTaskBytes);
+    expect(budget.presentationPressureBytes).toBe(
+      budget.usage.totalBytes + 3 * budget.targetTaskBytes
+    );
     expect(fifthAccepted).toBe(false);
     expect(mocks.tasks.size).toBe(4);
 

@@ -42,6 +42,7 @@ export const [errorContext, setErrorContext] = createSignal<ErrorContext | null>
 // ---------------------------------------------------------------------------
 
 export const [conversionProgress, setConversionProgress] = createSignal<number>(0);
+export const [conversionOutputSizeWarning, setConversionOutputSizeWarning] = createSignal(false);
 export const [conversionStatusMessage, setConversionStatusMessage] = createSignal<string>('');
 export const [outputFrames, setOutputFrames] = createSignal<number | undefined>(undefined);
 const [, setCurrentFrame] = createSignal<number | undefined>(undefined);

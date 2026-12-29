@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
+import { selectedDurationMs } from '@services/output-limits';
 import { StreamingWebpMuxer } from '@services/streaming-webp-encoder';
-import { describe, expect, it } from 'vite-plus/test';
+import { describe, expect, it, vi } from 'vite-plus/test';
 
 /** Create a minimal dummy VP8 bitstream for testing muxer structure only. */
 function dummyBitstream(size = 100, seed = 0): Uint8Array {
@@ -13,6 +14,33 @@ function dummyBitstream(size = 100, seed = 0): Uint8Array {
 }
 
 describe('StreamingWebpMuxer', () => {
+  it('uses only the selected timeline for projections', () => {
+    expect(
+      selectedDurationMs({ duration: 20, trimStartUs: 10_000_000, trimEndUs: 12_000_000 })
+    ).toBe(2000);
+    expect(selectedDurationMs({ duration: 20, trimStartUs: 18_000_000 })).toBe(2000);
+    expect(
+      selectedDurationMs({ duration: 20, trimStartUs: 18_000_000, trimEndUs: 25_000_000 })
+    ).toBe(2000);
+  });
+
+  it('uses only emitted WebP records and their covered time for the size warning', () => {
+    const muxer = new StreamingWebpMuxer(16, 16, { maxOutputBytes: 1024 });
+    for (let i = 0; i < 4; i++) {
+      muxer.addPresentationFrame(dummyBitstream(100, i), {
+        startUs: i * 100_000,
+        endUs: (i + 1) * 100_000,
+      });
+    }
+    expect(muxer.projectsOverBudget(2000)).toBe(false);
+    muxer.addPresentationFrame(dummyBitstream(100, 4), {
+      startUs: 400_000,
+      endUs: 500_000,
+    });
+    expect(muxer.projectsOverBudget(2000)).toBe(true);
+    expect(muxer.projectsOverBudget(500)).toBe(false);
+    expect(muxer.projectsOverBudget(NaN)).toBe(false);
+  });
   it.each([0, 1, 2, 3, 10, 65535])(
     'writes total playback count %i without changing frame data',
     async (count) => {
@@ -336,6 +364,32 @@ describe('StreamingWebpMuxer', () => {
       expect(output.length).toBeGreaterThan(44); // header + at least one frame
     });
 
+    it('publishes the same bytes as a WebP Blob without materializing a full buffer', async () => {
+      const buildMuxer = () => {
+        const muxer = new StreamingWebpMuxer(16, 16, { maxFrames: 2 }, undefined, 3);
+        const profile = Uint8Array.of(7, 8, 9);
+        muxer.addPresentationFrame(dummyBitstream(99), { startUs: 0, endUs: 80_000 }, profile);
+        muxer.addPresentationFrame(
+          dummyBitstream(100, 1),
+          { startUs: 80_000, endUs: 133_000 },
+          profile
+        );
+        muxer.finishPresentation(133_000);
+        return muxer;
+      };
+      const original = await buildMuxer().finish();
+      const readback = vi.spyOn(Blob.prototype, 'arrayBuffer');
+      try {
+        const result = buildMuxer().finishBlob();
+        expect(result.type).toBe('image/webp');
+        expect(result.size).toBe(original.length);
+        expect(readback).not.toHaveBeenCalled();
+        expect(new Uint8Array(await result.arrayBuffer())).toEqual(original);
+      } finally {
+        readback.mockRestore();
+      }
+    });
+
     it('throws when no frames have been added', async () => {
       const muxer = new StreamingWebpMuxer(16, 16);
       await expect(muxer.finish()).rejects.toThrow('No frames added');
@@ -350,6 +404,9 @@ describe('StreamingWebpMuxer', () => {
       await expect(muxer.finish(controller.signal)).rejects.toMatchObject({
         name: 'AbortError',
       });
+      expect(() => muxer.finishBlob(controller.signal)).toThrow(
+        expect.objectContaining({ name: 'AbortError' })
+      );
     });
 
     it('preserves the RIFF container across 50 frames', async () => {

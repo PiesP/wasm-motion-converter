@@ -42,6 +42,7 @@ import {
   shouldSkipAdaptiveFrame,
 } from './adaptive-frame-skip';
 import { globalBufferPool } from './buffer-pool';
+import { DecoderInputPacketLimitError } from './conversion-limit-errors';
 import { ConversionMemoryLimitError } from './conversion-memory-limit-error';
 import type { ProfileCopyPathRecorder, ProfileOperationRecorder } from './conversion-profiler';
 import { type DemuxResult, getEncodedChunkRetainedBytes } from './demuxer-service';
@@ -68,6 +69,7 @@ import {
 } from './frame-utils';
 import { OwnedVp8MemoryAdmissionError } from './owned-vp8-core';
 import { createPresentationSampler, type PresentationInterval } from './presentation-timing';
+import { WebpFrameMemoryLimitError } from './webp-parallel-memory-limit-error';
 
 export type { PresentationInterval } from './presentation-timing';
 
@@ -298,6 +300,8 @@ export async function decodeFrames(
       ? (demux.config.displayAspectHeight ?? configuredSourceHeight)
       : configuredSourceHeight;
   const configuredAboveCap = paddedGifSource?.configuredAboveCap ?? false;
+  const FrameMemoryFailure =
+    frameMemoryBudget && pixelFormat === 'rgba' ? WebpFrameMemoryLimitError : Error;
   // Restrict outstanding decode requests as well as app-owned frames. Native
   // decoder references may remain internal after a request leaves this queue.
   const queuedSourceHeadroomCount = configuredAboveCap ? 1 : 9;
@@ -325,7 +329,7 @@ export async function decodeFrames(
         motionMemoryBytes
       );
   if (maxPendingConversions === 0) {
-    throw new Error(
+    throw new FrameMemoryFailure(
       'Decoded frame output memory limit exceeded (single frame exceeds byte budget)'
     );
   }
@@ -853,7 +857,9 @@ export async function decodeFrames(
     if (frameMemoryBudget) {
       const reservation = frameMemoryBudget.tryReserveSource(sourceBytes);
       if (!reservation) {
-        throw new Error('Unknown-duration frame lookbehind exceeds shared frame byte budget');
+        throw new FrameMemoryFailure(
+          'Unknown-duration frame lookbehind exceeds shared frame byte budget'
+        );
       }
       releaseReservation = () => reservation.release();
     } else {
@@ -1024,7 +1030,9 @@ export async function decodeFrames(
                   sourceReservationBytes
               )} source frame limit`;
           recordDecoderError(
-            new Error(`Decoded frame output memory limit exceeded (${memoryLimitDescription})`)
+            new FrameMemoryFailure(
+              `Decoded frame output memory limit exceeded (${memoryLimitDescription})`
+            )
           );
           frame.close();
           return;
@@ -1719,7 +1727,7 @@ export async function decodeFrames(
       if (nextChunk.done) break;
       if (trimEndReached) break;
       if (inputChunkCount >= inputChunkLimit) {
-        throw new Error(`Decoder input packet limit exceeded (${inputChunkLimit} packet limit)`);
+        throw new DecoderInputPacketLimitError(inputChunkLimit);
       }
       inputChunkCount++;
       if (hasProcessingFailure()) break;

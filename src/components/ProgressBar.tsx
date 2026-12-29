@@ -79,6 +79,7 @@ interface ProgressBarProps {
   busy?: boolean | undefined;
   status: string;
   statusMessage?: string | undefined;
+  outputSizeWarning?: string | undefined;
   showSpinner?: boolean | undefined;
   showElapsedTime?: boolean | undefined;
   startTime?: number | undefined;
@@ -103,6 +104,7 @@ const ProgressBar: Component<ProgressBarProps> = (props) => {
     'busy',
     'status',
     'statusMessage',
+    'outputSizeWarning',
     'showSpinner',
     'showElapsedTime',
     'startTime',
@@ -300,6 +302,11 @@ const ProgressBar: Component<ProgressBarProps> = (props) => {
             </span>
           </Show>
         </div>
+        <Show when={local.outputSizeWarning}>
+          <p role="status" class="text-sm text-text-secondary" data-testid="output-size-warning">
+            {local.outputSizeWarning}
+          </p>
+        </Show>
         <Show when={showDiagnostics()}>
           <details class="text-sm text-text-secondary" data-testid="progress-diagnostics">
             <summary class="w-fit min-h-target-minimum cursor-pointer content-center rounded-button px-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus">

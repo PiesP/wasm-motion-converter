@@ -115,6 +115,31 @@ describe('ProgressBar pipeline phase segments', () => {
     expect(segments[3]?.classList.contains('animate-pulse')).toBe(false);
   });
 
+  it('displays the output size advisory outside the collapsed diagnostics', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const dispose = render(
+      () => (
+        <ProgressBar
+          layout="vertical"
+          compact
+          progress={64}
+          status="Converting"
+          phase="encoding"
+          outputSizeWarning="The output may be too large."
+        />
+      ),
+      container
+    );
+    try {
+      const warning = container.querySelector('[data-testid="output-size-warning"]');
+      expect(warning?.textContent).toBe('The output may be too large.');
+      expect(warning?.closest('details')).toBeNull();
+    } finally {
+      dispose();
+    }
+  });
+
   it('preserves the progress diagnostic attribute in compact mode', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);

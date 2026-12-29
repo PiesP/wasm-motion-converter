@@ -5,7 +5,7 @@
 
 import Panel from '@components/ui/Panel';
 import { useLocale } from '@hooks/use-locale';
-import type { ConversionSettings } from '@t/conversion-types';
+import { scaleLabel, type ConversionSettings } from '@t/conversion-types';
 import { formatBytes, formatDurationSeconds } from '@utils/format-utils';
 import { DEFAULT_PLAY_COUNT } from '@utils/playback-count';
 import { resultDownloadName } from '@utils/result-download';
@@ -516,9 +516,7 @@ const ResultPreview: Component<ResultPreviewProps> = (props) => {
           </div>
           <div class="flex items-center gap-1">
             <dt>{t('result.scale')}</dt>
-            <dd data-result-scale>
-              {(local.settings.scale * SCALE_PERCENTAGE_MULTIPLIER).toFixed(0)}%
-            </dd>
+            <dd data-result-scale>{scaleLabel(local.settings.scale)}</dd>
           </div>
           <div class="flex items-center gap-1">
             <dt>{t('playback.title')}</dt>

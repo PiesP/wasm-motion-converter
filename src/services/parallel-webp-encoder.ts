@@ -32,6 +32,7 @@ import {
 } from './frame-memory';
 import type { OutputLimitOverrides } from './output-limits';
 import { StreamingWebpMuxer } from './streaming-webp-encoder';
+import { WebpFrameMemoryLimitError } from './webp-parallel-memory-limit-error';
 import type { EncodeTask, EncodeTaskResult, WebpWorkerPool } from './worker-pool';
 
 interface FrameEncodeResult {
@@ -49,6 +50,7 @@ export interface StreamingWebpEncoder {
     timing?: { startUs: number; endUs: number }
   ) => Promise<void>;
   finish: (presentationEndUs?: number) => Promise<Uint8Array>;
+  finishBlob: (presentationEndUs?: number) => Promise<Blob>;
   /** Signals the first asynchronous worker failure to the decoder immediately. */
   failureSignal: AbortSignal;
   /** Pad the last frame's duration (for tail-accumulated durations from decimation/smart-skip). */
@@ -84,7 +86,8 @@ export function createStreamingWebpEncoder(
   signal?: AbortSignal,
   sharedMemoryBudget?: WebpFrameMemoryBudget,
   profileOperation?: ProfileOperationRecorder,
-  playCount = 0
+  playCount = 0,
+  clipMs?: number
 ): StreamingWebpEncoder {
   const qualityF = getCanvasWebpQuality(quality);
 
@@ -101,7 +104,7 @@ export function createStreamingWebpEncoder(
   let encodedCount = 0;
   let firstEncodeError: Error | null = null;
   let pendingTailMs = 0;
-  const inFlight = new Set<Promise<EncodeTaskResult | void>>();
+  const inFlight = new Set<Promise<void>>();
   const outstandingTasks = new Map<number, OutstandingTask>();
   const failureController = new AbortController();
   let admissionBusy = false;
@@ -269,7 +272,7 @@ export function createStreamingWebpEncoder(
             throw new Error(`Invalid WebP worker response for task ${id}`);
           }
           const outstanding = outstandingTasks.get(id);
-          if (!outstanding || firstEncodeError) return result;
+          if (!outstanding || firstEncodeError) return;
           const { bitstream, iccProfile } = result;
           let resultBytes = retainedResultBytes(bitstream);
           // A transferred Canvas container can back both views while they wait for the muxer.
@@ -279,8 +282,10 @@ export function createStreamingWebpEncoder(
           ) {
             resultBytes += retainedResultBytes(iccProfile);
           }
-          if (!outstanding.reservation.reserveResultBytes(resultBytes)) {
-            throw new Error('WebP frame memory limit exceeded by encoded results');
+          if (!outstanding.reservation.completeTarget(resultBytes)) {
+            throw new WebpFrameMemoryLimitError(
+              'WebP frame memory limit exceeded by encoded results'
+            );
           }
           outstanding.state = 'result';
           if (result.bitstream.length > 0) encodedCount++;
@@ -302,12 +307,13 @@ export function createStreamingWebpEncoder(
               fps: 0,
               etaSeconds: null,
               memoryMB: null,
+              ...(clipMs !== undefined
+                ? { outputSizeWarning: muxer.projectsOverBudget(clipMs) }
+                : {}),
               currentFrame: completedFrames,
               totalFrames,
             });
           }
-
-          return result;
         })
         .catch((error: unknown) => {
           recordEncodeFailure(error, id);
@@ -332,7 +338,7 @@ export function createStreamingWebpEncoder(
     }
   };
 
-  const finish = async (presentationEndUs?: number): Promise<Uint8Array> => {
+  const finishInput = async (presentationEndUs?: number): Promise<void> => {
     await awaitWithCancellation(Promise.allSettled([...inFlight]));
 
     if (firstEncodeError) {
@@ -356,8 +362,16 @@ export function createStreamingWebpEncoder(
       muxer.padLastFrameDuration(pendingTailMs);
       pendingTailMs = 0;
     }
+  };
 
+  const finish = async (presentationEndUs?: number): Promise<Uint8Array> => {
+    await finishInput(presentationEndUs);
     return await muxer.finish(signal);
+  };
+
+  const finishBlob = async (presentationEndUs?: number): Promise<Blob> => {
+    await finishInput(presentationEndUs);
+    return muxer.finishBlob(signal);
   };
 
   const padLastFrame = (extraMs: number): void => {
@@ -378,6 +392,7 @@ export function createStreamingWebpEncoder(
   return {
     submit,
     finish,
+    finishBlob,
     failureSignal: failureController.signal,
     padLastFrame,
     dispose,

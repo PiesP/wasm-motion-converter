@@ -221,6 +221,75 @@ describe('frame memory reservations', () => {
     expect(budget.usage.totalBytes).toBe(0);
   });
 
+  it('releases completed target bytes while keeping decoder drain and single-task admission ordered', async () => {
+    const budget = new WebpFrameMemoryBudget({
+      codedWidth: 16,
+      codedHeight: 16,
+      displayWidth: 16,
+      displayHeight: 16,
+      targetWidth: 16,
+      targetHeight: 16,
+      workerCount: 1,
+      singleTarget: true,
+    });
+    expect(budget.allowsTargetLookahead).toBe(false);
+    const target = await budget.acquireTarget();
+    const canvasBytes = budget.usage.canvasBytes;
+    expect(target.completeTarget(16)).toBe(true);
+    expect(target.completeTarget(16)).toBe(false);
+    expect(budget.usage.totalBytes).toBe(canvasBytes + 16);
+    expect(budget.usage.targetBytes).toBe(0);
+    expect(budget.presentationPressureBytes).toBe(canvasBytes + 16 + budget.targetTaskBytes);
+
+    let drained = false;
+    const drain = budget.waitForTargets().then(() => {
+      drained = true;
+    });
+    let granted = false;
+    const next = budget.acquireTarget().then((reservation) => {
+      granted = true;
+      return reservation;
+    });
+    await Promise.resolve();
+    expect(drained).toBe(false);
+    expect(granted).toBe(false);
+    target.release();
+    target.release();
+    await drain;
+    (await next).release();
+    expect(budget.usage.totalBytes).toBe(canvasBytes);
+    budget.dispose();
+    expect(budget.usage.totalBytes).toBe(0);
+  });
+
+  it('reuses bytes from an out-of-order result without exceeding the handoff peak', async () => {
+    const budget = new WebpFrameMemoryBudget({
+      codedWidth: 32,
+      codedHeight: 16,
+      displayWidth: 32,
+      displayHeight: 16,
+      targetWidth: 32,
+      targetHeight: 16,
+      workerCount: 2,
+    });
+    const first = await budget.acquireTarget();
+    const second = await budget.acquireTarget();
+    const source = budget.tryReserveSource(
+      FRAME_PIPELINE_MEMORY_BUDGET_BYTES - budget.usage.totalBytes - 8
+    );
+    expect(source).not.toBeNull();
+    expect(second.completeTarget(9)).toBe(false);
+    expect(second.completeTarget(8)).toBe(true);
+    expect(budget.tryReserveSource(budget.targetTaskBytes)).not.toBeNull();
+    expect(budget.tryReserveSource(1)).toBeNull();
+    expect(budget.usage.totalBytes).toBe(FRAME_PIPELINE_MEMORY_BUDGET_BYTES);
+
+    first.release();
+    second.release();
+    budget.dispose();
+    expect(budget.usage.totalBytes).toBe(0);
+  });
+
   it('reserves and releases motion analysis within the same hard frame budget', () => {
     const budget = new WebpFrameMemoryBudget({
       codedWidth: 8,

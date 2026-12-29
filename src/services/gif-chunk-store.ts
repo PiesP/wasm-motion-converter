@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-import { BYTES_PER_MB } from '@utils/constants';
+import { BYTES_PER_MB, GIF_CHUNK_STORE_MAX_BYTES } from '@utils/constants';
 
 import type { GifChunkSink } from './gif-encoder-service';
 import { GifStorageQuotaError } from './gif-storage-quota-error';
 
 export const DOCUMENT_GIF_DATABASE = 'dropconvert-document-gif-v1';
-export const GIF_CHUNK_STORE_MAX_BYTES = 512 * BYTES_PER_MB;
+export { GIF_CHUNK_STORE_MAX_BYTES };
 const MAX_CHUNKS = 1024;
 const DELETE_BATCH = 16;
 const SLOT = 'output';

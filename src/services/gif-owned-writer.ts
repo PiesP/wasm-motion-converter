@@ -53,6 +53,10 @@ export class OwnedGifWriter {
     };
   }
 
+  get outputBytes(): number {
+    return this.sealedBytes + this.cursor;
+  }
+
   get retainedBytes(): number {
     return this.sealedBytes + this.buffer.byteLength;
   }

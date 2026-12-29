@@ -3,6 +3,8 @@
 
 import {
   buildConversionMemoryPlan,
+  conversionAdvice,
+  reducedScale,
   resolveMemoryPressureDecimation,
   serializeConversionInputs,
 } from '@hooks/conversion-handlers/conversion-planning';
@@ -31,16 +33,38 @@ const defaultMetadata: VideoMetadata = {
 };
 
 describe('buildConversionMemoryPlan', () => {
+  it('requires metadata and estimates all settings without changing their cadence', () => {
+    expect(buildConversionMemoryPlan(null, defaultSettings)).toBeNull();
+    for (const quality of ['low', 'medium', 'high'] as const) {
+      for (const scale of [0.25, 0.5, 0.75, 1, '720p', '480p'] as const) {
+        const settings = { ...defaultSettings, quality, scale };
+        const plan = buildConversionMemoryPlan(defaultMetadata, settings)!;
+        const { serializedOptions } = serializeConversionInputs(
+          defaultMetadata,
+          undefined,
+          settings
+        );
+        expect(plan.width).toBe(Math.floor(1920 * serializedOptions.scale));
+        expect(plan.height).toBe(Math.floor(1080 * serializedOptions.scale));
+        expect(serializedOptions.memoryPressureCadenceRatio).toBeUndefined();
+      }
+    }
+  });
+
   it.each([
-    ['missing metadata', null, { ...defaultSettings, quality: 'high' as const }],
-    ['non-high quality', defaultMetadata, defaultSettings],
-    [
-      'reduced scale',
-      defaultMetadata,
-      { ...defaultSettings, quality: 'high' as const, scale: 0.75 as const },
-    ],
-  ])('skips memory probing for %s', (_name, metadata, settings) => {
-    expect(buildConversionMemoryPlan(metadata, settings)).toBeNull();
+    [3840, 2160, '720p', 1280, 720],
+    [2160, 3840, '720p', 720, 1280],
+    [640, 480, '720p', 640, 480],
+    [3840, 2160, '480p', 853, 480],
+    [3840, 2160, 0.25, 960, 540],
+    [1, 1, 0.25, 1, 1],
+  ] as const)('fits %d × %d in %s without upscaling', (width, height, scale, w, h) => {
+    expect(
+      buildConversionMemoryPlan(
+        { ...defaultMetadata, width, height },
+        { ...defaultSettings, scale }
+      )
+    ).toMatchObject({ width: w, height: h });
   });
 
   it.each([
@@ -334,4 +358,36 @@ describe('serializeConversionInputs', () => {
       })
     );
   });
+});
+
+it('warns on the selected duration and storage route without blocking conversion', () => {
+  const clip = { ...defaultMetadata, duration: 600 };
+  expect(conversionAdvice(clip, { ...defaultSettings, format: 'webp' })).toBe('capacity.frames');
+  expect(conversionAdvice(clip, { ...defaultSettings, trimEnd: 24 })).toBe('capacity.gif');
+  expect(conversionAdvice(clip, { ...defaultSettings, trimEnd: 24 }, true)).toBeNull();
+  expect(conversionAdvice(clip, { ...defaultSettings, format: 'webp', trimEnd: 24 })).toBe(
+    'capacity.output'
+  );
+  expect(
+    conversionAdvice(clip, { ...defaultSettings, format: 'webp', scale: 0.25, trimEnd: 24 })
+  ).toBeNull();
+  expect(conversionAdvice({ ...clip, duration: 0 }, defaultSettings)).toBeNull();
+});
+
+it('preserves smaller outputs when reducing settings and keeps the special GIF guard', () => {
+  const metadata = { ...defaultMetadata, width: 3840, height: 2160 };
+  expect(reducedScale(0.25, metadata)).toBe(0.25);
+  expect(reducedScale('720p', metadata)).toBe('720p');
+  expect(reducedScale('720p', defaultMetadata)).toBe(0.5);
+  const oversized = {
+    ...metadata,
+    width: 4096,
+    height: 2458,
+    config: { codec: 'vp09.00.10.08', codedWidth: 4096, codedHeight: 2458 },
+  };
+  expect(conversionAdvice(oversized, { ...defaultSettings, scale: 0.25 })).toBe('capacity.halfGif');
+  expect(conversionAdvice(oversized, { ...defaultSettings, scale: 0.5 })).toBeNull();
+  expect(conversionAdvice({ ...oversized, rotation: 90 }, defaultSettings)).toBe(
+    'error.resolution'
+  );
 });

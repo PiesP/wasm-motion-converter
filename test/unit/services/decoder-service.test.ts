@@ -4860,7 +4860,10 @@ describe('decoder-service', () => {
           },
           { width: 8, height: 8, maxInputChunks: 2, onFrameAvailable: releasePixels }
         )
-      ).rejects.toThrow('Decoder input packet limit exceeded');
+      ).rejects.toMatchObject({
+        code: 'INPUT_PACKET_LIMIT',
+        message: 'Decoder input packet limit exceeded (2 packet limit)',
+      });
 
       expect(decodeCalls).toBe(2);
     });

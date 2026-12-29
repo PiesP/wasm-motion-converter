@@ -15,7 +15,7 @@ import { resolvePlayCount } from '@utils/playback-count';
 
 import type { ProfileOperationRecorder } from './conversion-profiler';
 import type { OutputLimitOverrides, OutputLimits } from './output-limits';
-import { OutputLimitError, resolveOutputLimits } from './output-limits';
+import { OutputLimitError, projectsOverOutputBudget, resolveOutputLimits } from './output-limits';
 import { extractVp8Chunk, validateVp8Frame } from './webp-bitstream';
 
 // ---------------------------------------------------------------------------
@@ -79,6 +79,7 @@ export class StreamingWebpMuxer {
   private readonly width: number;
   private readonly height: number;
   private frameCount = 0;
+  private emittedMs = 0;
   private totalFrameBytes = 0; // Sum of all frame bitstream bytes (for capacity planning)
   // Only locally allocated headers and frame chunks enter this collection.
   // Borrowed codec views retain their broader backing type at the input boundary.
@@ -193,6 +194,16 @@ export class StreamingWebpMuxer {
       pending.bitstream.byteLength +
       (pending.bitstream.byteLength & 1);
     return this.retainedBytes + (this.headerWritten ? 0 : this.headerSize()) + count * chunkBytes;
+  }
+
+  projectsOverBudget(clipMs: number): boolean {
+    return projectsOverOutputBudget(
+      this.currentOffset,
+      this.frameCount,
+      this.emittedMs,
+      clipMs,
+      this.limits.maxOutputBytes
+    );
   }
 
   /** Number of frames added so far. */
@@ -470,14 +481,15 @@ export class StreamingWebpMuxer {
     this.currentOffset += chunk.length;
     this.totalFrameBytes += paddedBitstreamLen;
     this.frameCount++;
+    this.emittedMs += Math.min(Math.round(durationMs), 0xffffff);
     if (muxStart !== null) this.profileOperation?.('webpMuxing', performance.now() - muxStart);
   }
 
   /**
-   * Finalize the container and return the complete WebP file.
-   * Patches the RIFF size, then records concatenation and the final output copy.
+   * Finalize the container as an immutable WebP result.
+   * The caller can publish this Blob or materialize exact bytes with finish().
    */
-  async finish(signal?: AbortSignal): Promise<Uint8Array> {
+  finishBlob(signal?: AbortSignal): Blob {
     if (this.pending) throw new Error('WebP presentation has no endpoint');
     if (this.frameCount === 0) {
       throw new Error('No frames added to muxer');
@@ -495,10 +507,15 @@ export class StreamingWebpMuxer {
     // Concatenate the owned chunks without assuming a browser-specific copy strategy.
     const finalizeStart = this.profileOperation ? performance.now() : null;
     const blob = new Blob(this.chunks, { type: 'image/webp' });
-    // The Blob owns its bytes now. Drop the muxer's references before readback.
+    // The Blob owns its bytes now. Drop the muxer's references before publication.
     this.chunks.length = 0;
     if (finalizeStart !== null)
       this.profileOperation?.('muxFinalization', performance.now() - finalizeStart);
+    return blob;
+  }
+
+  async finish(signal?: AbortSignal): Promise<Uint8Array> {
+    const blob = this.finishBlob(signal);
     const copyStart = this.profileOperation ? performance.now() : null;
     const output = new Uint8Array(await blob.arrayBuffer());
     if (copyStart !== null) this.profileOperation?.('outputCopy', performance.now() - copyStart);

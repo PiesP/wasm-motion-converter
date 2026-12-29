@@ -26,13 +26,19 @@ describe('classifyConversionError', () => {
     });
   });
 
-  it('classifies output budget failures as memory errors', () => {
-    const result = classifyConversionError('GIF output byte limit exceeded (268435456)', null);
-
-    expect(result).toMatchObject({ code: 'OUT_OF_MEMORY', type: 'memory' });
+  it.each([
+    ['GIF output byte limit exceeded (268435456)', 'OUTPUT_BYTE_LIMIT', 'outputSize'],
+    ['WebP output frame limit exceeded (9000)', 'OUTPUT_FRAME_LIMIT', 'outputFrames'],
+    [
+      'Decoder input packet limit exceeded (36000 packet limit)',
+      'INPUT_PACKET_LIMIT',
+      'inputPackets',
+    ],
+  ] as const)('classifies %s and retains the producer code', (diagnostic, code, type) => {
+    expect(classifyConversionError(diagnostic, null)).toMatchObject({ code, type });
     expect(
-      classifyConversionError('Decoder input packet limit exceeded (36000 packet limit)', null)
-    ).toMatchObject({ code: 'OUT_OF_MEMORY', type: 'memory' });
+      classifyConversionError('Reworded diagnostic', null, undefined, undefined, code)
+    ).toMatchObject({ code, type });
   });
 
   it('uses a producer memory code when diagnostic wording does not match a rule', () => {

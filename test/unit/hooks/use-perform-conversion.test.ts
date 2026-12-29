@@ -50,8 +50,9 @@ vi.mock('@stores/conversion-settings-store', () => ({
 
 vi.mock('@stores/conversion-store', () => ({
   appState: () => mocks.appState,
+  errorContext: () => mocks.setErrorContext.mock.lastCall?.[0],
   inputFile: () => {
-    const file = new File(['video'], 'video.mp4', { type: 'video/mp4' });
+    const file = new File(['video'], 'video.mp4', { type: 'video/mp4', lastModified: 1000 });
     Object.defineProperty(file, 'arrayBuffer', { value: mocks.readWholeFile });
     return file;
   },
@@ -59,6 +60,7 @@ vi.mock('@stores/conversion-store', () => ({
   setConversionProgress: mocks.setConversionProgress,
   setConversionResults: mocks.setConversionResults,
   setConversionStatusMessage: mocks.setConversionStatusMessage,
+  setConversionOutputSizeWarning: vi.fn(),
   setCurrentFrame: mocks.setCurrentFrame,
   setErrorContext: mocks.setErrorContext,
   setErrorMessage: mocks.setErrorMessage,
@@ -95,6 +97,7 @@ vi.mock('@utils/dom-utils', () => ({
 
 import { ConversionRuntimeController } from '@hooks/conversion-handlers/use-conversion-runtime-controller';
 import * as conversionModule from '@hooks/conversion-handlers/use-perform-conversion';
+import { DecoderInputPacketLimitError } from '@services/conversion-limit-errors';
 import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
 import {
   WorkerMemoryLimitError,
@@ -102,6 +105,7 @@ import {
   WorkerTimeoutError,
 } from '@services/conversion-worker/main-thread-proxy';
 import { GifStorageQuotaError } from '@services/gif-storage-quota-error';
+import { OutputLimitError } from '@services/output-limits';
 import {
   OwnedVp8AbiError,
   OwnedVp8InitializationAbiError,
@@ -110,6 +114,10 @@ import {
   OwnedVp8MemoryAdmissionError,
   OwnedVp8TrapError,
 } from '@services/owned-vp8-errors';
+import {
+  WebpParallelMemoryLimitError,
+  WebpFrameMemoryLimitError,
+} from '@services/webp-parallel-memory-limit-error';
 
 const { handleCancelConversion, handleConvert, handleDismissError, handleRetry } = conversionModule;
 
@@ -869,6 +877,19 @@ it.each([
   ['gif', new WorkerTimeoutError(1000), 'TIMEOUT', 'timeout'],
   [
     'gif',
+    new WorkerPipelineError('OUTPUT_BYTE_LIMIT', 'Changed diagnostic'),
+    'OUTPUT_BYTE_LIMIT',
+    'gifOutputSize',
+  ],
+  [
+    'webp',
+    new Error('Opaque frame failure', { cause: new OutputLimitError('webp', 'frame', 9000) }),
+    'OUTPUT_FRAME_LIMIT',
+    'outputFrames',
+  ],
+  ['webp', new DecoderInputPacketLimitError(1), 'INPUT_PACKET_LIMIT', 'inputPackets'],
+  [
+    'gif',
     new WorkerPipelineError('ENCODER_ERROR', 'Diagnostic changed'),
     'ENCODER_ERROR',
     'format',
@@ -892,6 +913,20 @@ it.each([
     ]);
   }
 );
+
+it('keeps ordinary size guidance when the GIF already uses tab storage', async () => {
+  mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });
+  const failure = new WorkerPipelineError('OUTPUT_BYTE_LIMIT', 'Changed diagnostic');
+  await handleConvert(createRuntime(), localizedProgressT, vi.fn().mockRejectedValueOnce(failure));
+
+  expect(mocks.setErrorContext).toHaveBeenCalledWith(
+    expect.objectContaining({
+      code: 'OUTPUT_BYTE_LIMIT',
+      type: 'outputSize',
+      originalError: failure.message,
+    })
+  );
+});
 
 it.each([
   new Error('Frame processing failed', {
@@ -966,4 +1001,47 @@ it('keeps a known nested Worker code and leaves an untyped failure on text fallb
   expect(mocks.setErrorContext).toHaveBeenCalledWith(
     expect.objectContaining({ code: 'UNKNOWN', type: 'general' })
   );
+});
+
+it('only retries a parallel frame refusal with a fresh single-task pipeline on explicit retry', async () => {
+  mocks.settings = { ...mocks.settings, format: 'webp', quality: 'medium', scale: '720p' };
+  mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });
+  mocks.runConversionPipeline.mockRejectedValueOnce(
+    new WebpParallelMemoryLimitError(new WebpFrameMemoryLimitError('frame limit'))
+  );
+  const runtime = createRuntime();
+  await handleConvert(runtime, localizedProgressT);
+  expect(mocks.runConversionPipeline).toHaveBeenCalledOnce();
+  expect(mocks.setErrorContext).toHaveBeenLastCalledWith(
+    expect.objectContaining({ recovery: 'singleWebpTask' })
+  );
+  mocks.appState = 'error';
+  handleRetry(runtime, localizedProgressT);
+  await vi.waitFor(() => expect(mocks.transitionToState).toHaveBeenLastCalledWith('done'));
+  const [first, second] = mocks.runConversionPipeline.mock.calls;
+  expect(first![0]).toMatchObject({ singleWebpTask: false, parallelWebpOutput: 'blob' });
+  expect(second![0]).toEqual({ ...first![0], singleWebpTask: true });
+  expect(second![2]).not.toBe(first![2]);
+});
+
+it('discards a WebP result stopped during header verification and publishes the exact retry Blob', async () => {
+  mocks.settings = { ...mocks.settings, format: 'webp' };
+  mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });
+  const blob = new Blob(['RIFF....WEBPpayload'], { type: 'image/webp' });
+  const prefix = blob.slice(0, 16);
+  const pending = Promise.withResolvers<ArrayBuffer>();
+  const read = vi.spyOn(prefix, 'arrayBuffer').mockReturnValueOnce(pending.promise);
+  const slice = vi.spyOn(blob, 'slice').mockReturnValueOnce(prefix);
+  mocks.runConversionPipeline.mockResolvedValueOnce(blob).mockResolvedValueOnce(blob);
+  const runtime = createRuntime();
+  const first = handleConvert(runtime, localizedProgressT);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+  expect(slice).toHaveBeenCalledWith(0, 16);
+  handleCancelConversion(runtime);
+  pending.resolve(await blob.arrayBuffer());
+  await first;
+  expect(mocks.transitionToState).not.toHaveBeenCalledWith('done');
+  expect(mocks.transitionToState).not.toHaveBeenCalledWith('error');
+  await handleConvert(runtime, localizedProgressT);
+  expect(mocks.setConversionResults.mock.lastCall?.[0][0].outputBlob).toBe(blob);
 });

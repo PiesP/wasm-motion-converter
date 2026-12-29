@@ -86,6 +86,16 @@ describe('owned VP8 product failures', () => {
     }
   );
 
+  it('preserves the frame ceiling through the software WebP route', async () => {
+    const limit = new OutputLimitError('webp', 'frame', 1);
+    const failure = new Error('Frame processing failed', { cause: limit });
+    mocks.encode.mockRejectedValueOnce(failure);
+
+    await expect(encodeWebpOwned(demux, options)).rejects.toBe(failure);
+    expect(mocks.targetReleased).toBe(true);
+    expect(mocks.retire).toHaveBeenCalledOnce();
+  });
+
   it.each([OwnedVp8TrapError, OwnedVp8CancelledError])(
     'propagates %s after retiring without an automatic retry',
     async (ErrorType) => {

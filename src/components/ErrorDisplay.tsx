@@ -54,6 +54,7 @@ const ErrorDisplay: Component<ErrorDisplayProps> = (props) => {
   );
 
   const userFriendlyMessage = createMemo((): string => {
+    if (local.recovery === 'singleWebpTask') return t('error.singleWebpTask');
     if (retryConversion() || !local.errorType || local.errorType === 'general') {
       return t('error.unknown');
     }

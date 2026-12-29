@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 vi.mock('@services/conversion-worker/pipeline-worker', () => ({
@@ -26,7 +25,52 @@ describe('conversion worker message security', () => {
     vi.resetModules();
   });
 
+  it.each(['OUTPUT_FRAME_LIMIT', 'OUTPUT_BYTE_LIMIT', 'INPUT_PACKET_LIMIT'] as const)(
+    'preserves %s without depending on the diagnostic wording',
+    async (code) => {
+      const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
+      vi.stubGlobal('self', workerScope);
+      const { runWorkerPipeline } = await import('@services/conversion-worker/pipeline-worker');
+      const { DecoderInputPacketLimitError } = await import('@services/conversion-limit-errors');
+      const { OutputLimitError } = await import('@services/output-limits');
+      const cause =
+        code === 'INPUT_PACKET_LIMIT'
+          ? new DecoderInputPacketLimitError(1)
+          : new OutputLimitError('gif', code === 'OUTPUT_FRAME_LIMIT' ? 'frame' : 'byte', 1);
+      const message = 'Opaque diagnostic';
+      vi.mocked(runWorkerPipeline).mockRejectedValueOnce(new Error(message, { cause }));
+      await import('@services/conversion-worker/worker');
+      workerScope.postMessage.mockClear();
+
+      await workerScope.onmessage?.({
+        source: null,
+        data: {
+          type: 'start',
+          requestId: 'conversion-limit',
+          inputBlob: new Blob(['video']),
+          config: { codec: 'vp09', codedHeight: 16, codedWidth: 16 },
+          options: {
+            format: 'gif',
+            fps: 30,
+            maxFrames: 1,
+            maxOutputBytes: 1024,
+            quality: 'medium',
+            scale: 1,
+            trimEnd: 0,
+            trimStart: 0,
+          },
+        },
+      } as unknown as MessageEvent);
+
+      expect(workerScope.postMessage).toHaveBeenCalledExactlyOnceWith(
+        { type: 'error', requestId: 'conversion-limit', message, code },
+        []
+      );
+    }
+  );
+
   it('preserves an owned memory refusal code at the Worker entry', async () => {
+    const { ConversionMemoryLimitError } = await import('@services/conversion-memory-limit-error');
     const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
     vi.stubGlobal('self', workerScope);
     const { runWorkerPipeline } = await import('@services/conversion-worker/pipeline-worker');
@@ -176,7 +220,7 @@ describe('conversion worker message security', () => {
     ['OwnedVp8InvalidInputError', 'invalid-input', 'ENCODER_ERROR'],
     ['OwnedVp8UnsupportedLayoutError', 'unsupported-layout', 'ENCODER_ERROR'],
     ['OwnedVp8UnsupportedPixelsError', 'unsupported-pixels', 'ENCODER_ERROR'],
-    ['OwnedVp8OutputLimitError', 'output-limit', 'OUT_OF_MEMORY'],
+    ['OwnedVp8OutputLimitError', 'output-limit', 'OUTPUT_BYTE_LIMIT'],
     ['OwnedVp8PartitionLimitError', 'partition-limit', 'ENCODER_ERROR'],
     ['OwnedVp8MemoryAdmissionError', 'resource', 'OUT_OF_MEMORY'],
     ['OwnedVp8BusyError', 'busy', 'ENCODER_ERROR'],

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024-2026 PiesP
 
+import { classifyConversionLimitMessage } from '@services/conversion-limit-errors';
 import { DECODED_FRAME_DIMENSION_LIMIT } from '@utils/constants';
 
 /**
@@ -14,13 +15,9 @@ import { DECODED_FRAME_DIMENSION_LIMIT } from '@utils/constants';
 export function classifyWorkerError(message: string): string {
   const lower = message.toLowerCase();
   if (lower.includes(DECODED_FRAME_DIMENSION_LIMIT.toLowerCase())) return 'FRAME_DIMENSION_LIMIT';
-  if (
-    /memory|oom|wasm\s*memory|stack\s*overflow|(?:output\s+(?:frame|byte)|input\s+packet)\s+limit/i.test(
-      lower
-    )
-  ) {
-    return 'OUT_OF_MEMORY';
-  }
+  const limitCode = classifyConversionLimitMessage(lower);
+  if (limitCode !== undefined) return limitCode;
+  if (/memory|oom|wasm\s*memory|stack\s*overflow/i.test(lower)) return 'OUT_OF_MEMORY';
   if (/timed?\s*out|timeout|stall|watchdog/i.test(lower)) return 'TIMEOUT';
   if (/cancel|abort/i.test(lower)) return 'CANCELLED';
   if (/codec|unsupported|not\s*found|decod(?:er|e)\s*fail/i.test(lower))

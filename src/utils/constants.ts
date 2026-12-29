@@ -69,6 +69,8 @@ export const WEBP_MAX_FRAMES = 9000;
 export const GIF_MAX_OUTPUT_FRAMES = 9_000;
 /** Maximum GIF output storage, including overlapping write and finalization allocations. */
 export const GIF_MAX_OUTPUT_BYTES = 256 * BYTES_PER_MB;
+/** Logical size limit of the separate document-owned GIF store. */
+export const GIF_CHUNK_STORE_MAX_BYTES = 512 * BYTES_PER_MB;
 
 /** Aggregate frame-pipeline and WebP-finalization memory envelope. */
 export const CONVERSION_MEMORY_BUDGET_BYTES = 512 * BYTES_PER_MB;

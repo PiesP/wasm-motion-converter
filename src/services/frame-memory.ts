@@ -4,6 +4,7 @@
 import { FRAME_PIPELINE_MEMORY_BUDGET_BYTES } from '@utils/constants';
 
 import { getPooledBufferSize } from './buffer-pool';
+import { WebpFrameMemoryLimitError } from './webp-parallel-memory-limit-error';
 
 const RGB_BYTES_PER_PIXEL = 3;
 const RGBA_BYTES_PER_PIXEL = 4;
@@ -30,6 +31,7 @@ type ReservationKind = 'analysis' | 'canvas' | 'source' | 'target';
 export class FrameMemoryReservation {
   private released = false;
   private retainedResultBytes = 0;
+  private targetCompleted = false;
 
   constructor(
     private readonly budget: WebpFrameMemoryBudget,
@@ -41,16 +43,18 @@ export class FrameMemoryReservation {
     return this.released;
   }
 
-  /** Charge an encoded result before it may be retained out of order. */
-  reserveResultBytes(bytes: number): boolean {
-    if (this.released || this.kind !== 'target') return false;
+  /** Charge the result at the existing handoff peak, then retire the completed task's pixels. */
+  completeTarget(bytes: number): boolean {
+    if (this.released || this.kind !== 'target' || this.targetCompleted) return false;
     if (!this.budget.growResult(this, bytes)) return false;
-    this.retainedResultBytes += bytes;
+    this.retainedResultBytes = bytes;
+    this.targetCompleted = true;
+    this.budget.retireTargetWorkingBytes(this.bytes);
     return true;
   }
 
-  get resultBytes(): number {
-    return this.retainedResultBytes;
+  get targetWorkingBytes(): number {
+    return this.kind === 'target' && !this.targetCompleted ? this.bytes : 0;
   }
 
   release(): void {
@@ -75,13 +79,15 @@ export interface WebpFrameMemoryBudgetOptions {
   targetHeight: number;
   workerCount: number;
   sourceHeadroomFrames?: number;
+  /** Disable concurrent pixel tasks while retaining Canvas accounting. */
+  singleTarget?: boolean;
   /** Serial software VP8 retains one decoder canvas and one RGB target task. */
   serialSoftware?: boolean;
 }
 
 export interface WebpWorkerBudgetOptions extends Omit<
   WebpFrameMemoryBudgetOptions,
-  'serialSoftware' | 'sourceHeadroomFrames' | 'workerCount'
+  'serialSoftware' | 'singleTarget' | 'sourceHeadroomFrames' | 'workerCount'
 > {
   requestedWorkers: number;
   analysisBytes?: number;
@@ -182,11 +188,13 @@ export class WebpFrameMemoryBudget {
     const persistentCanvasBytes = canvasBytes * (options.serialSoftware ? 1 : requestedWorkers + 1);
     const canvasReservation = this.reserveImmediate('canvas', persistentCanvasBytes);
     if (!canvasReservation) {
-      throw new Error('WebP frame memory limit exceeded by persistent canvases');
+      throw new WebpFrameMemoryLimitError(
+        'WebP frame memory limit exceeded by persistent canvases'
+      );
     }
     if (persistentCanvasBytes + this.targetTaskBytes > FRAME_PIPELINE_MEMORY_BUDGET_BYTES) {
       canvasReservation.release();
-      throw new Error('WebP frame memory limit exceeded by one encoder task');
+      throw new WebpFrameMemoryLimitError('WebP frame memory limit exceeded by one encoder task');
     }
 
     const headroomTaskCapacity = Math.max(
@@ -198,9 +206,10 @@ export class WebpFrameMemoryBudget {
     );
     // Native Workers may keep two target tasks in flight when source headroom
     // permits it. The conversion-owned software path keeps one target lease.
-    this.maxOutstandingTasks = options.serialSoftware
-      ? 1
-      : Math.max(1, Math.min(requestedWorkers * 2, headroomTaskCapacity));
+    this.maxOutstandingTasks =
+      options.serialSoftware || options.singleTarget
+        ? 1
+        : Math.max(1, Math.min(requestedWorkers * 2, headroomTaskCapacity));
     this.useSourceHeadroom = this.maxOutstandingTasks >= 2;
     this.allowsTargetLookahead = this.maxOutstandingTasks >= 2;
   }
@@ -214,6 +223,11 @@ export class WebpFrameMemoryBudget {
       targetBytes: this.targetBytes,
       totalBytes: this.currentBytes,
     };
+  }
+
+  /** Keep the presentation pressure policy charging each outstanding slot until mux admission. */
+  get presentationPressureBytes(): number {
+    return this.currentBytes + this.targetCount * this.targetTaskBytes - this.targetBytes;
   }
 
   /** Optional conversion-wide admission before any new owned frame bytes. */
@@ -250,10 +264,11 @@ export class WebpFrameMemoryBudget {
       this.currentBytes + bytes + Math.max(0, this.targetTaskBytes - this.targetBytes) >
       FRAME_PIPELINE_MEMORY_BUDGET_BYTES
     ) {
-      throw new Error('WebP frame memory limit exceeded by motion analysis');
+      throw new WebpFrameMemoryLimitError('WebP frame memory limit exceeded by motion analysis');
     }
     const reservation = this.reserveImmediate('analysis', bytes);
-    if (!reservation) throw new Error('WebP frame memory limit exceeded by motion analysis');
+    if (!reservation)
+      throw new WebpFrameMemoryLimitError('WebP frame memory limit exceeded by motion analysis');
     return reservation;
   }
 
@@ -301,7 +316,7 @@ export class WebpFrameMemoryBudget {
   }
 
   async waitForTargets(): Promise<void> {
-    if (this.targetBytes === 0) return;
+    if (this.targetCount === 0) return;
     if (this.targetGateError) throw this.targetGateError;
     await new Promise<void>((resolve, reject) => {
       this.targetDrainWaiters.push({ reject, resolve });
@@ -333,17 +348,22 @@ export class WebpFrameMemoryBudget {
     return true;
   }
 
+  retireTargetWorkingBytes(bytes: number): void {
+    this.targetBytes -= bytes;
+    this.drainTargetWaiters();
+  }
+
   release(reservation: FrameMemoryReservation, resultBytes: number): void {
     if (!this.reservations.delete(reservation)) return;
     if (reservation.kind === 'analysis') this.analysisBytes -= reservation.bytes;
     if (reservation.kind === 'canvas') this.canvasBytes -= reservation.bytes;
     if (reservation.kind === 'source') this.sourceBytes -= reservation.bytes;
     if (reservation.kind === 'target') {
-      this.targetBytes -= reservation.bytes;
+      this.targetBytes -= reservation.targetWorkingBytes;
       this.targetCount = Math.max(0, this.targetCount - 1);
     }
     this.resultBytes -= resultBytes;
-    if (this.targetBytes === 0) {
+    if (this.targetCount === 0) {
       for (const waiter of this.targetDrainWaiters.splice(0)) waiter.resolve();
     }
     this.drainTargetWaiters();
@@ -360,7 +380,7 @@ export class WebpFrameMemoryBudget {
     // held for it. Conservative nine-frame headroom applies only before adding
     // asynchronous lookahead beyond that serial progress guarantee.
     const retainedSources =
-      this.useSourceHeadroom && this.targetBytes > 0
+      this.useSourceHeadroom && this.targetCount > 0
         ? Math.max(this.sourceBytes, this.sourceHeadroomBytes)
         : this.sourceBytes;
     return (

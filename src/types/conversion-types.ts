@@ -61,6 +61,8 @@ export const isConversionQuality = (value: unknown): value is ConversionQuality 
 /**
  * Video scaling factor
  *
+ * - `0.25`: Quarter size (6.25% of original pixels)
+ * - `480p`, `720p`: Fit inside the selected box, preserving orientation and aspect.
  * - `0.5`: Half size (25% of original pixels)
  * - `0.75`: Three-quarters size (56% of original pixels)
  * - `1.0`: Original size (100% of original pixels)
@@ -70,13 +72,28 @@ export const isConversionQuality = (value: unknown): value is ConversionQuality 
  * @example
  * const scale: ConversionScale = 0.75;
  */
-export const CONVERSION_SCALES = [0.5, 0.75, 1.0] as const;
+export const CONVERSION_SCALES = [0.25, 0.5, 0.75, 1.0, '480p', '720p'] as const;
 export type ConversionScale = (typeof CONVERSION_SCALES)[number];
 
 export const isConversionScale = (value: unknown): value is ConversionScale =>
-  typeof value === 'number' &&
-  Number.isFinite(value) &&
   CONVERSION_SCALES.some((scale) => scale === value);
+
+export function scaleLabel(scale: ConversionScale): string {
+  return typeof scale === 'number' ? `${scale * 100}%` : scale;
+}
+
+/** Resolve the preset for this file only. Never enlarge a smaller source. */
+export function resolveScale(
+  scale: ConversionScale,
+  source: Pick<VideoMetadata, 'width' | 'height'> | null
+): number {
+  if (typeof scale === 'number') return scale;
+  if (!source) return 1;
+  const long = Math.max(source.width, source.height);
+  const short = Math.min(source.width, source.height);
+  const [maxLong, maxShort] = scale === '720p' ? [1280, 720] : [854, 480];
+  return Math.min(1, maxLong / long, maxShort / short);
+}
 
 /**
  * Smart frame skip mode — controls similarity-based frame deduplication.
@@ -116,7 +133,7 @@ export interface ConversionSettings {
   format: ConversionFormat;
   /** Quality level (low, medium, high) */
   quality: ConversionQuality;
-  /** Scaling factor (0.5, 0.75, 1.0) */
+  /** Relative scale or output size preset */
   scale: ConversionScale;
   /** Trim start in seconds (0 = beginning of video) */
   trimStart: number;
@@ -183,6 +200,10 @@ export interface ConversionResult {
  */
 export type ConversionErrorType =
   | 'memory'
+  | 'outputSize'
+  | 'gifOutputSize'
+  | 'outputFrames'
+  | 'inputPackets'
   | 'resolution'
   | 'format'
   | 'codec'
@@ -196,6 +217,9 @@ export type ConversionErrorType =
 export type ErrorCode =
   | 'CODEC_NOT_SUPPORTED'
   | 'OUT_OF_MEMORY'
+  | 'OUTPUT_BYTE_LIMIT'
+  | 'OUTPUT_FRAME_LIMIT'
+  | 'INPUT_PACKET_LIMIT'
   | 'FRAME_DIMENSION_LIMIT'
   | 'DECODER_ERROR'
   | 'ENCODER_ERROR'
@@ -221,7 +245,7 @@ export interface ErrorContext {
   /** Structured error code for programmatic handling */
   code: ErrorCode;
   /** An explicit recovery action for a failure with its own retry policy. */
-  recovery?: 'retry';
+  recovery?: 'retry' | 'singleWebpTask';
   /** Original error message */
   originalError: string;
   /** When error occurred (milliseconds since epoch) */
@@ -314,6 +338,7 @@ export interface ConversionRequest {
 export type ProgressPhase = 'demuxing' | 'decoding' | 'encoding' | 'assembling';
 
 export interface ConversionProgress {
+  outputSizeWarning?: boolean | undefined;
   phase: ProgressPhase;
   progress: number;
   fps: number;

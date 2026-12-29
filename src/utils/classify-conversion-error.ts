@@ -11,7 +11,10 @@
  * Rules are evaluated in order; the first matching rule wins.
  */
 
-// Types
+import {
+  classifyConversionLimitMessage,
+  type ConversionLimitCode,
+} from '@services/conversion-limit-errors';
 import type {
   ConversionErrorType,
   ConversionSettings,
@@ -75,14 +78,6 @@ const ERROR_RULES: readonly ErrorRule[] = [
   },
 
   // -- Memory -------------------------------------------------------------
-  {
-    name: 'output-limit',
-    type: 'memory',
-    code: 'OUT_OF_MEMORY',
-    pattern: /(?:output\s+(?:frame|byte)|input\s+packet)\s+limit\s+exceeded/i,
-    suggestion:
-      'The encoded output exceeded the browser safety limit. Try a shorter video, reducing quality, or scaling down the resolution.',
-  },
   {
     name: 'out-of-memory',
     type: 'memory',
@@ -212,6 +207,16 @@ const ERROR_RULES: readonly ErrorRule[] = [
   },
 ];
 
+const LIMIT_ERROR_TYPES = {
+  OUTPUT_BYTE_LIMIT: 'outputSize',
+  OUTPUT_FRAME_LIMIT: 'outputFrames',
+  INPUT_PACKET_LIMIT: 'inputPackets',
+} satisfies Record<ConversionLimitCode, ConversionErrorType>;
+
+function isConversionLimitCode(value: string): value is ConversionLimitCode {
+  return Object.hasOwn(LIMIT_ERROR_TYPES, value);
+}
+
 const KNOWN_CODE_RULE_NAMES: Partial<Record<ErrorCode, string>> = {
   CANCELLED: 'abort-error-cancelled',
   OUT_OF_MEMORY: 'out-of-memory',
@@ -226,6 +231,7 @@ export function isKnownConversionErrorCode(value: string): value is ErrorCode {
   return (
     value === 'CANCELLED' ||
     value === 'OUT_OF_MEMORY' ||
+    isConversionLimitCode(value) ||
     value === 'FRAME_DIMENSION_LIMIT' ||
     value === 'TIMEOUT' ||
     value === 'CODEC_NOT_SUPPORTED' ||
@@ -282,6 +288,11 @@ export function classifyConversionError(
     return { ...baseContext, type: 'storageQuota', code: knownCode };
   if (knownCode === 'GIF_STORAGE_LOAD_FAILED')
     return { ...baseContext, type: 'storageLoad', code: knownCode };
+
+  const limitCode =
+    knownCode && knownCode !== 'UNKNOWN' ? knownCode : classifyConversionLimitMessage(msg);
+  if (limitCode !== undefined && isConversionLimitCode(limitCode))
+    return { ...baseContext, type: LIMIT_ERROR_TYPES[limitCode], code: limitCode };
 
   // A known producer code survives harmless diagnostic wording changes.
   // Keep the more specific existing rule when its code agrees with the producer.

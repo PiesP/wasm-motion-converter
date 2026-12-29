@@ -59,7 +59,7 @@ import {
 } from './frame-utils';
 import { encodeGif } from './gif-encoder-service';
 import { encodeWebpOffscreen } from './offscreen-webp-encoder';
-import { resolveOutputLimits } from './output-limits';
+import { resolveOutputLimits, selectedDurationMs } from './output-limits';
 import {
   discardOwnedVp8Module,
   getOwnedVp8ModuleBytes,
@@ -68,6 +68,10 @@ import {
 import { createStreamingWebpEncoder, type StreamingWebpEncoder } from './parallel-webp-encoder';
 import { probeCanvasWebpCapability } from './webp-capability';
 import { encodeWebpOwned } from './webp-encoder-service';
+import {
+  WebpFrameMemoryLimitError,
+  WebpParallelMemoryLimitError,
+} from './webp-parallel-memory-limit-error';
 import { createWorkerPool, disposeWorkerPool, WebpWorkerPool } from './worker-pool';
 
 /** Device/environment check — isolated to this module-level constant */
@@ -84,11 +88,26 @@ function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
-export async function runConversionPipeline(
-  request: ConversionRequest,
+type PipelineRequest = ConversionRequest & {
+  parallelWebpOutput?: 'blob';
+  singleWebpTask?: boolean;
+};
+
+export function runConversionPipeline(
+  request: PipelineRequest & { parallelWebpOutput?: undefined },
   onProgress: ProgressCallback,
   signal?: AbortSignal
-): Promise<ArrayBuffer> {
+): Promise<ArrayBuffer>;
+export function runConversionPipeline(
+  request: PipelineRequest,
+  onProgress: ProgressCallback,
+  signal?: AbortSignal
+): Promise<ArrayBuffer | Blob>;
+export async function runConversionPipeline(
+  request: PipelineRequest,
+  onProgress: ProgressCallback,
+  signal?: AbortSignal
+): Promise<ArrayBuffer | Blob> {
   const pipelineStart = performance.now();
   const format = request.format;
   resolvePlayCount(request.playCount);
@@ -128,12 +147,12 @@ export async function runConversionPipeline(
 
 /** Inner pipeline logic — demux → decode → encode with throttled progress cleanup */
 async function _runPipelineInner(
-  request: ConversionRequest,
+  request: PipelineRequest,
   onProgress: ProgressCallback,
   signal: AbortSignal | undefined,
   pipelineStart: number,
   profiler: import('./conversion-profiler').ConversionProfiler | null
-): Promise<ArrayBuffer> {
+): Promise<ArrayBuffer | Blob> {
   const throttled = createThrottledProgress(onProgress, PROGRESS_THROTTLE_MS);
   const profileOperation = profiler?.recordOperation;
   const profileCopyPath = profiler?.recordCopyPath;
@@ -147,6 +166,7 @@ async function _runPipelineInner(
   let workerPool: WebpWorkerPool | null = null;
   let streamingWebpEncoder: StreamingWebpEncoder | null = null;
   let webpFrameMemoryBudget: WebpFrameMemoryBudget | null = null;
+  let parallelWorkerCount = 0;
   const terminateWorkerPool = (): void => {
     disposeWorkerPool(workerPool);
     workerPool = null;
@@ -270,7 +290,7 @@ async function _runPipelineInner(
     });
 
     // ── Decode + Encode Phase (10~90%) ──
-    let output: ArrayBuffer | undefined;
+    let output: ArrayBuffer | Blob | undefined;
     let encodeResult: { outputBytes: number } | null = null;
 
     // Track frame times for FPS calculation
@@ -319,6 +339,10 @@ async function _runPipelineInner(
     };
 
     const encodingFpsTracker = { current: 0, lastTime: performance.now(), lastFrame: 0 };
+    let outputSizeWarning: boolean | undefined;
+    const recordOutputSizeWarning = (warning: boolean): void => {
+      outputSizeWarning = warning;
+    };
     const reportEncodingProgress = (
       progressFrame: number,
       currentFrame: number,
@@ -340,6 +364,7 @@ async function _runPipelineInner(
       transcodeSpan?.update({ encodedFrames: currentFrame });
       throttled.callback(
         buildEncodingProgress({
+          outputSizeWarning,
           progressFrame,
           currentFrame,
           etaFrame,
@@ -418,6 +443,7 @@ async function _runPipelineInner(
                 ...outputLimits,
                 assertAdditionalMemoryBytes: assertMemoryBudget,
                 onFrameDecoded: decodeProgressCb,
+                onOutputSizeWarning: recordOutputSizeWarning,
                 onFrameEncoded: (encodedFrameCount: number, _totalFrames: number) => {
                   reportEncodingProgress(encodedFrameCount, encodedFrameCount, encodedFrameCount);
                 },
@@ -451,7 +477,9 @@ async function _runPipelineInner(
       // Worker is created. A zero capacity selects the serial fallback below.
       const w = Math.max(1, Math.floor(codedWidth * request.scale));
       const h = Math.max(1, Math.floor(codedHeight * request.scale));
-      const desiredWorkerCount = WebpWorkerPool.getOptimalWorkerCount(w, h);
+      const desiredWorkerCount = request.singleWebpTask
+        ? 1
+        : WebpWorkerPool.getOptimalWorkerCount(w, h);
       const memorySafeWorkerCount = calculateWebpWorkerCountForBudget({
         codedWidth: demuxResult.config.codedWidth ?? codedWidth,
         codedHeight: demuxResult.config.codedHeight ?? codedHeight,
@@ -501,10 +529,11 @@ async function _runPipelineInner(
         const decimationController = createDynamicDecimationController(() => ({
           usagePercentage: Math.min(
             100,
-            (frameMemoryBudget.usage.totalBytes / FRAME_PIPELINE_MEMORY_BUDGET_BYTES) * 100
+            (frameMemoryBudget.presentationPressureBytes / FRAME_PIPELINE_MEMORY_BUDGET_BYTES) * 100
           ),
         }));
 
+        parallelWorkerCount = pool.activeWorkers;
         const frameMemoryBudget = new WebpFrameMemoryBudget({
           codedWidth: demuxResult.config.codedWidth ?? codedWidth,
           codedHeight: demuxResult.config.codedHeight ?? codedHeight,
@@ -512,7 +541,8 @@ async function _runPipelineInner(
           displayHeight: demuxResult.config.displayAspectHeight ?? codedHeight,
           targetWidth: w,
           targetHeight: h,
-          workerCount: pool.activeWorkers,
+          workerCount: parallelWorkerCount,
+          singleTarget: request.singleWebpTask === true,
         });
         webpFrameMemoryBudget = frameMemoryBudget;
         const streamingEncoder = createStreamingWebpEncoder(
@@ -522,6 +552,7 @@ async function _runPipelineInner(
           request.quality,
           estimatedOutputFrames,
           (p) => {
+            outputSizeWarning = p.outputSizeWarning;
             const currentFrame = p.currentFrame ?? 0;
             reportEncodingProgress(currentFrame, currentFrame, p.currentFrame ?? null);
           },
@@ -529,7 +560,8 @@ async function _runPipelineInner(
           signal,
           frameMemoryBudget,
           profileOperation,
-          request.playCount
+          request.playCount,
+          selectedDurationMs(demuxResult)
         );
         streamingWebpEncoder = streamingEncoder;
 
@@ -551,7 +583,7 @@ async function _runPipelineInner(
                 pixelFormat: 'rgba',
                 profileOperation,
                 profileCopyPath,
-                stagedCopyLookahead: true,
+                stagedCopyLookahead: !request.singleWebpTask,
                 frameMemoryBudget,
                 processingFailureSignal: streamingEncoder.failureSignal,
                 onFrameDecoded: decodeProgressCb,
@@ -589,10 +621,14 @@ async function _runPipelineInner(
           { priority: 'user-blocking' }
         );
 
-        output = toOwnedArrayBuffer(
-          await scheduleTask(() => streamingEncoder.finish(presentationEndUs), {
-            priority: 'user-visible',
-          })
+        output = await scheduleTask(
+          async () => {
+            if (request.parallelWebpOutput === 'blob') {
+              return await streamingEncoder.finishBlob(presentationEndUs);
+            }
+            return toOwnedArrayBuffer(await streamingEncoder.finish(presentationEndUs));
+          },
+          { priority: 'user-visible' }
         );
         recordCompletedFrameCounts({
           ...observedCounts,
@@ -600,7 +636,7 @@ async function _runPipelineInner(
           emittedFrames: streamingEncoder.emittedFrames,
         });
         encodeResult = {
-          outputBytes: output.byteLength,
+          outputBytes: output instanceof Blob ? output.size : output.byteLength,
         };
       } else if (offscreenOk) {
         profiler?.setEncoderRoute('webp-serial-canvas');
@@ -637,6 +673,7 @@ async function _runPipelineInner(
                 profileOperation,
                 profileCopyPath,
                 ...outputLimits,
+                onOutputSizeWarning: recordOutputSizeWarning,
                 onFrameDecoded: decodeProgressCb,
               },
               onEncodeProgress,
@@ -680,6 +717,7 @@ async function _runPipelineInner(
                 profileOperation,
                 profileCopyPath,
                 ...outputLimits,
+                onOutputSizeWarning: recordOutputSizeWarning,
                 onFrameDecoded: decodeProgressCb,
               },
               onEncodeProgress,
@@ -752,7 +790,7 @@ async function _runPipelineInner(
             quality: request.quality,
             scale: request.scale,
             totalFrames: demuxResult.totalFrames,
-            outputBytes: output!.byteLength,
+            outputBytes: encodeResult?.outputBytes ?? 0,
             duration: `${(totalElapsedMs / 1000).toFixed(1)}s`,
             peakMemoryMB: report.heapPeakMB,
             dominantStage: report.dominantStage,
@@ -767,12 +805,17 @@ async function _runPipelineInner(
         quality: request.quality,
         scale: request.scale,
         totalFrames: demuxResult.totalFrames,
-        outputBytes: output!.byteLength,
+        outputBytes: encodeResult?.outputBytes ?? 0,
         duration: `${(totalElapsedMs / 1000).toFixed(1)}s`,
       });
     }
 
     return output!;
+  } catch (error) {
+    if (!signal?.aborted && parallelWorkerCount > 1 && error instanceof WebpFrameMemoryLimitError) {
+      throw new WebpParallelMemoryLimitError(error);
+    }
+    throw error;
   } finally {
     signal?.removeEventListener('abort', terminateWorkerPool);
     demuxSession?.dispose?.();
