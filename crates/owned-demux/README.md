@@ -148,11 +148,19 @@ tables. Cues, SeekHead and movie fragment random access tables are optional.
 The initial pass may span the full file, even for a short clip. The parser
 skips payload extents and reads 128-byte prefixes on large EBML misses and
 1 KiB for large fragmented MP4 after track selection, expanding only for
-required table or lace headers. A small host-side lookahead can overlap ordinary block
-prefixes across adjacent clusters. It holds up to 64 prefixes of 128 bytes
-with at most six speculative reads in flight. Every request uses realm read
-credit and counts against the scan budget. Only exact requested ranges reach
-the parser. Finite cluster sizes are required. Original
+required table or lace headers. The host schedules nearby block and cluster
+prefixes first and resumes queued offsets when slots reopen. It holds up to
+64 prefixes of 128 bytes with at most six speculative reads in flight.
+
+An initial SeekHead in a finite Segment can locate a trailing Cues table.
+Before starting lookahead the host may spend one request of at most 8 KiB
+to read it. A complete table with at most 384 entries can seed prediction
+from a verified top-level Cluster in the initial window. When ordinary
+lookahead stalls, one additional cluster prefix can be prepared from the
+next cue. That prefix cannot trigger further reads until the parser asks
+for it. Missing or unusable hints leave the structural scan in place.
+Every request uses realm read credit and counts against the scan budget,
+including discarded hints. Only exact requested ranges reach the parser. Finite cluster sizes are required. Original
 presentation times, verified-key preroll, bounded snapshots and output
 selection apply to the selected interval.
 
