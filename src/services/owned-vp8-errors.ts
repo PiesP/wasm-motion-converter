@@ -44,7 +44,7 @@ export const OWNED_VP8_FAILURE_CODES = {
   'unsupported-layout': 'ENCODER_ERROR',
   'unsupported-pixels': 'ENCODER_ERROR',
   resource: 'OUT_OF_MEMORY',
-  'output-limit': 'OUT_OF_MEMORY',
+  'output-limit': 'OUTPUT_BYTE_LIMIT',
   'partition-limit': 'ENCODER_ERROR',
   abi: 'ENCODER_ERROR',
   'abi-initialization': 'ENCODER_ERROR',

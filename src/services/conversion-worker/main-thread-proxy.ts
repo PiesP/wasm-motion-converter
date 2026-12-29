@@ -83,7 +83,7 @@ export class WorkerMemoryLimitError extends Error {
   constructor(
     message: string,
     readonly demuxFailureKind?: 'resource',
-    readonly ownedVp8FailureKind?: 'resource' | 'output-limit'
+    readonly ownedVp8FailureKind?: 'resource'
   ) {
     super(`Worker ran out of memory: ${message}`);
     this.name = 'WorkerMemoryLimitError';
@@ -340,9 +340,7 @@ export async function runPipelineViaWorker(
               new WorkerMemoryLimitError(
                 response.message,
                 response.demuxFailureKind === 'resource' ? 'resource' : undefined,
-                ownedVp8FailureKind === 'resource' || ownedVp8FailureKind === 'output-limit'
-                  ? ownedVp8FailureKind
-                  : undefined
+                ownedVp8FailureKind === 'resource' ? 'resource' : undefined
               )
             );
           } else {

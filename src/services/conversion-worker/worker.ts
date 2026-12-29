@@ -10,6 +10,7 @@
  */
 
 import { getErrorMessage, isCancellationError } from '@piesp/browser-core/error';
+import { findConversionLimitCode } from '@services/conversion-limit-errors';
 import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
 import { findGifStorageQuotaError } from '@services/gif-storage-quota-error';
 import {
@@ -170,6 +171,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         const demuxFailureKind = codecFailure ? ownedDemuxFailureKind(err) : undefined;
         const ownedVp8FailureKind =
           codecFailure && demuxFailureKind === undefined ? vp8Failure : undefined;
+        const limitCode = codecFailure ? findConversionLimitCode(err) : undefined;
         const code = cancelled
           ? 'CANCELLED'
           : timedOut
@@ -184,7 +186,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
                     ? OWNED_VP8_FAILURE_CODES[ownedVp8FailureKind]
                     : gifStorageImportFailed
                       ? 'GIF_STORAGE_LOAD_FAILED'
-                      : classifyWorkerError(message);
+                      : (limitCode ?? classifyWorkerError(message));
 
         respond({
           type: 'error',

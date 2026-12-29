@@ -8,6 +8,7 @@ import ScaleSelector from '@components/ScaleSelector';
 import SmartFrameSkipSelector from '@components/SmartFrameSkipSelector';
 import Button from '@components/ui/Button';
 import Panel from '@components/ui/Panel';
+import { conversionAdvice } from '@hooks/conversion-handlers/conversion-planning';
 import { useLocale } from '@hooks/use-locale';
 import type { ConversionSettings, VideoMetadata } from '@t/conversion-types';
 import { DEFAULT_PLAY_COUNT } from '@utils/playback-count';
@@ -101,6 +102,10 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
     return t(FRAME_SKIP_LABEL_KEYS[local.settings.smartFrameSkip]);
   });
 
+  const advice = createMemo<import('@t/i18n-types').TranslationKey | null>(() =>
+    conversionAdvice(local.metadata, local.settings, local.tabGifMode)
+  );
+
   const sharingSettingsApplied = createMemo(
     () => local.settings.quality === 'low' && local.settings.scale === 0.5
   );
@@ -133,6 +138,14 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
         tooltip={t('settings.tooltip.scale')}
         value={local.settings.scale}
       />
+
+      <Show when={advice()}>
+        {(key) => (
+          <p data-testid="conversion-advice" class="-mt-3 mb-4 text-sm text-text-secondary">
+            {t(key())}
+          </p>
+        )}
+      </Show>
 
       <PlaybackCountSelector
         value={local.settings.playCount ?? DEFAULT_PLAY_COUNT}

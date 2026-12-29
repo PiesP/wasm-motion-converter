@@ -48,8 +48,10 @@ export function resolveOutputLimits(
 }
 
 export class OutputLimitError extends Error {
+  readonly code: 'OUTPUT_FRAME_LIMIT' | 'OUTPUT_BYTE_LIMIT';
   constructor(format: ConversionFormat, kind: 'frame' | 'byte', limit: number) {
     super(`${format === 'gif' ? 'GIF' : 'WebP'} output ${kind} limit exceeded (${limit})`);
     this.name = 'OutputLimitError';
+    this.code = kind === 'frame' ? 'OUTPUT_FRAME_LIMIT' : 'OUTPUT_BYTE_LIMIT';
   }
 }

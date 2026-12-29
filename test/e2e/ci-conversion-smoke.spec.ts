@@ -31,7 +31,7 @@ test('a future settings record survives app startup and a visible edit', async (
     if (message.type() === 'error') browserErrors.push(message.text());
   });
   const futureRecord = JSON.stringify({
-    __schemaVersion: 3,
+    __schemaVersion: 4,
     format: 'gif',
     quality: 'high',
     scale: 1,

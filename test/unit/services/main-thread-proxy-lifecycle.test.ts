@@ -253,7 +253,7 @@ describe('runPipelineViaWorker lifecycle', () => {
 
   it.each([
     ['partition-limit', 'ENCODER_ERROR', 'WorkerPipelineError'],
-    ['output-limit', 'OUT_OF_MEMORY', 'WorkerMemoryLimitError'],
+    ['output-limit', 'OUTPUT_BYTE_LIMIT', 'WorkerPipelineError'],
     ['abi', 'ENCODER_ERROR', 'WorkerPipelineError'],
     ['load', 'ENCODER_ERROR', 'WorkerPipelineError'],
     ['trap', 'ENCODER_ERROR', 'WorkerPipelineError'],

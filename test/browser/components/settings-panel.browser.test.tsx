@@ -86,7 +86,7 @@ it('shows every supported conversion choice in the established order', () => {
   for (const [name, expected] of [
     ['format', ['gif', 'webp']],
     ['quality', ['low', 'medium', 'high']],
-    ['scale', ['0.5', '0.75', '1']],
+    ['scale', ['0.25', '0.5', '0.75', '1', '480p', '720p']],
     ['playback-count', ['forever', 'once', 'custom']],
     ['smart-frame-skip', ['off', 'low', 'medium', 'high', 'adaptive']],
   ] as const) {

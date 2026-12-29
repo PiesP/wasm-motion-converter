@@ -474,10 +474,10 @@ export class StreamingWebpMuxer {
   }
 
   /**
-   * Finalize the container and return the complete WebP file.
-   * Patches the RIFF size, then records concatenation and the final output copy.
+   * Finalize the container as an immutable WebP result.
+   * The caller can publish this Blob or materialize exact bytes with finish().
    */
-  async finish(signal?: AbortSignal): Promise<Uint8Array> {
+  finishBlob(signal?: AbortSignal): Blob {
     if (this.pending) throw new Error('WebP presentation has no endpoint');
     if (this.frameCount === 0) {
       throw new Error('No frames added to muxer');
@@ -495,10 +495,15 @@ export class StreamingWebpMuxer {
     // Concatenate the owned chunks without assuming a browser-specific copy strategy.
     const finalizeStart = this.profileOperation ? performance.now() : null;
     const blob = new Blob(this.chunks, { type: 'image/webp' });
-    // The Blob owns its bytes now. Drop the muxer's references before readback.
+    // The Blob owns its bytes now. Drop the muxer's references before publication.
     this.chunks.length = 0;
     if (finalizeStart !== null)
       this.profileOperation?.('muxFinalization', performance.now() - finalizeStart);
+    return blob;
+  }
+
+  async finish(signal?: AbortSignal): Promise<Uint8Array> {
+    const blob = this.finishBlob(signal);
     const copyStart = this.profileOperation ? performance.now() : null;
     const output = new Uint8Array(await blob.arrayBuffer());
     if (copyStart !== null) this.profileOperation?.('outputCopy', performance.now() - copyStart);

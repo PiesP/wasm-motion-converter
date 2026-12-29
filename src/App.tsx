@@ -45,6 +45,7 @@ import {
 } from '@stores/conversion-store';
 import type { AppState } from '@t/app-types';
 import type { ProgressPhase } from '@t/conversion-types';
+import { resolveScale } from '@t/conversion-types';
 import type { TFunction, TranslationKey } from '@t/i18n-types';
 import { focusElementUnlessUserIsEditing } from '@utils/dom-utils';
 import { assessEnvironmentCapabilities } from '@utils/environment-capabilities';
@@ -276,7 +277,10 @@ const App: Component = () => {
     setConversionSettings({
       ...conversionSettings(),
       quality: 'low',
-      scale: MEMORY_REDUCTION_SCALE,
+      scale:
+        resolveScale(conversionSettings().scale, videoMetadata()) > MEMORY_REDUCTION_SCALE
+          ? MEMORY_REDUCTION_SCALE
+          : conversionSettings().scale,
     });
 
     if (memoryWarning() && appState() !== 'converting') {

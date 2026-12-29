@@ -272,8 +272,10 @@ export async function encodeWebpOwned(
   } catch (error) {
     // The decoder preserves an output-limit failure during frame delivery as its cause.
     if (
-      error instanceof OutputLimitError ||
-      (error instanceof Error && error.cause instanceof OutputLimitError)
+      (error instanceof OutputLimitError && error.code === 'OUTPUT_BYTE_LIMIT') ||
+      (error instanceof Error &&
+        error.cause instanceof OutputLimitError &&
+        error.cause.code === 'OUTPUT_BYTE_LIMIT')
     )
       throw new OwnedVp8OutputLimitError(getErrorMessage(error), { cause: error });
     throw error;

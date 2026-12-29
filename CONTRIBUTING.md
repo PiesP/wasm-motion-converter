@@ -604,9 +604,11 @@ reused across Worker, main-thread and Worker-unavailable fallback paths.
 
 The proxy permits main-thread fallback for `WorkerUnavailableError`. Timeout,
 memory, pipeline and cancellation failures terminate the current job.
-`OutputLimitError` identifies the output ceiling. The owned VP8 host reports
-load and ABI failures with a retry phase that the UI preserves when offering
-another conversion attempt.
+`OutputLimitError` distinguishes the output byte and frame ceilings.
+`DecoderInputPacketLimitError` identifies the independent input packet ceiling.
+The UI recommends settings or clip changes for each ceiling. The owned VP8
+host reports load and ABI failures with a retry phase that the UI preserves
+when offering another conversion attempt.
 
 Main and Worker conversion-owned memory guards emit `ConversionMemoryLimitError`;
 the Worker entry sends its `OUT_OF_MEMORY` code with the diagnostic text. The UI

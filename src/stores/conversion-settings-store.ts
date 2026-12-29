@@ -63,6 +63,8 @@ const MIGRATIONS: ReadonlyArray<(settings: Record<string, unknown>) => Record<st
   (_settings) => _settings,
   // v1 → v2: Existing animations repeat forever.
   (settings) => ({ ...settings, playCount: DEFAULT_PLAY_COUNT }),
+  // v2 → v3: Existing scales retain their meaning. Older tabs must preserve new presets.
+  (settings) => settings,
 ];
 
 // ── Load ─────────────────────────────────────────────────────────────────

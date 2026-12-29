@@ -46,6 +46,16 @@ export function getMemoryUsageMB(): number | null {
   return Math.round(memInfo.usedJSHeapSize / BYTES_PER_MB);
 }
 
+// A coarse forecast for advice only, never an admission check.
+export function estimateOutputBytes(
+  width: number,
+  height: number,
+  frames: number,
+  format: ConversionFormat
+): number {
+  return frames * (width * height * 3) * (format === 'gif' ? 0.2 : 0.05);
+}
+
 /**
  * Estimate peak memory usage for a conversion (in MB).
  *
@@ -74,8 +84,7 @@ function estimatePeakMemoryMB(
   const inFlightFrames = format === 'gif' ? 2 : Math.min(10, totalFrames);
   const frameMemory = inFlightFrames * bytesPerFrame;
   // Encoder output buffer: ~20% for GIF, ~5% for WebP
-  const outputRatio = format === 'gif' ? 0.2 : 0.05;
-  const outputMemory = totalFrames * bytesPerFrame * outputRatio;
+  const outputMemory = estimateOutputBytes(width, height, totalFrames, format);
   // Decoder overhead: ~50MB
   const decoderOverhead = 50 * BYTES_PER_MB;
   const totalBytes = frameMemory + outputMemory + decoderOverhead;

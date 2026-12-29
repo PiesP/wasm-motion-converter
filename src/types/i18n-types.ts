@@ -118,6 +118,12 @@ export interface TranslationKeys {
   'metadata.bitrate': string;
   'metadata.unavailable': string;
 
+  'capacity.frames': string;
+  'capacity.memory': string;
+  'capacity.gif': string;
+  'capacity.output': string;
+  'error.singleWebpTask': string;
+
   // Settings Panel
   'settings.heading': string;
   'settings.persistenceFuture': string;
@@ -277,6 +283,10 @@ export interface TranslationKeys {
   'error.codecSuggestion': string;
   'error.timeout': string;
   'error.memory': string;
+  'error.outputSize': string;
+  'error.gifOutputSize': string;
+  'error.outputFrames': string;
+  'error.inputPackets': string;
   'error.resolution': string;
   'error.storage': string;
   'error.storageQuota': string;

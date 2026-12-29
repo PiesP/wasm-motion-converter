@@ -566,7 +566,7 @@ describe('isWorkerResponse', () => {
   it.each([
     ['resource', 'OUT_OF_MEMORY'],
     ['partition-limit', 'ENCODER_ERROR'],
-    ['output-limit', 'OUT_OF_MEMORY'],
+    ['output-limit', 'OUTPUT_BYTE_LIMIT'],
     ['trap', 'ENCODER_ERROR'],
   ])('accepts owned VP8 %s with compatible public code', (ownedVp8FailureKind, code) => {
     expect(isWorkerResponse({ ...validError, code, ownedVp8FailureKind })).toBe(true);
