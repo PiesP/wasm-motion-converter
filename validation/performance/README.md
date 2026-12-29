@@ -61,6 +61,12 @@ The delay adds 300 ms before engine return or inside the browser's WASM
 response. This checks the timing boundary for a large known perturbation.
 It does not establish sensitivity to arbitrary small changes.
 
+The raw evidence keeps the original millisecond samples. After validation,
+the analyzer rounds each elapsed time and measured delay to the nearest
+nanosecond before subtraction. It computes the median, MAD and decision bounds
+in that unit and converts the results to milliseconds for reporting. A tie at
+the required gain or loss threshold is inconclusive.
+
 For paired differences d = A − B, report median(d) and the median absolute
 deviation (MAD). The A/A noise screen is |median(d)| + 2 MAD. It must be
 at most max(15 ms, 15% of A). The delay must be detectable after subtracting
