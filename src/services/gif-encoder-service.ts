@@ -17,6 +17,7 @@ import {
   GIF_MAX_FRAME_DELAY_CS,
   GIF_MIN_FRAME_DELAY_MS,
 } from '@utils/constants';
+import { estimateManualFrames } from '@utils/frame-rate';
 import { logger } from '@utils/logger';
 
 import { globalBufferPool } from './buffer-pool';
@@ -210,7 +211,10 @@ export async function encodeGif(
 
   const clipMs = selectedDurationMs(demux);
   // Streaming encoder — writes frames one at a time
-  const estimatedFrames = Math.max(1, Math.floor(demux.totalFrames / (opts.frameDecimation ?? 1)));
+  const estimatedFrames =
+    opts.manualFps !== undefined && Number.isFinite(clipMs) && clipMs > 0
+      ? estimateManualFrames(clipMs / 1000, opts.manualFps)
+      : Math.max(1, Math.floor(demux.totalFrames / frameDecimation));
   const estimatedBytes = Math.min(w * h * estimatedFrames * GIF_LZW_RATIO, GIF_MAX_BUFFER_BYTES);
   let initialCapacity = 1;
   const requestedInitialCapacity = Math.max(4096, Math.round(estimatedBytes));
@@ -727,6 +731,8 @@ export async function encodeGif(
         height: h,
         frameDecimation,
         minimumSourceFrameGap: opts.minimumSourceFrameGap,
+        manualFps: opts.manualFps,
+        pressureTargetFps: opts.pressureTargetFps,
         pressureCadenceRatio: opts.pressureCadenceRatio,
         hwAccel: 'prefer-hardware',
         smartFrameSkip: opts.smartFrameSkip,

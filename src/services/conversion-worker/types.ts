@@ -127,8 +127,12 @@ export interface SerializedConversionOptions {
   maxOutputBytes: number;
   /** Explicit integer source-frame gap (overrides automatic cadence). */
   forceDecimation?: number | undefined;
+  /** Validated manual target for the active format. */
+  manualFps?: number | undefined;
   /** Additional fractional presentation-time restriction from critical memory pressure. */
   memoryPressureCadenceRatio?: number | undefined;
+  /** An absolute cadence ceiling for this job under critical memory pressure. */
+  memoryPressureTargetFps?: number | undefined;
   /** Smart frame skip mode — similarity-based frame deduplication */
   smartFrameSkip?: SmartFrameSkipMode | undefined;
   /** Total plays (zero or omitted means forever). */

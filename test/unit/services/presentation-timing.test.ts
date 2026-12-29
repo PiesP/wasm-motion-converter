@@ -21,6 +21,42 @@ describe('presentation timestamp sampling', () => {
     }
   );
 
+  it.each([24, 29.97, 59.94, 60, 120])(
+    'honors manual 60 fps against a nominal average of 30 with a %s fps section',
+    (instantaneousFps) => {
+      const select = createPresentationSampler(30, 1, 1, 60);
+      const pts = Array.from({ length: Math.round(instantaneousFps) }, (_, i) =>
+        Math.round((i * 1_000_000) / instantaneousFps)
+      );
+      expect(pts.filter(select)).toEqual(
+        instantaneousFps > 60 ? pts.filter((_, i) => i % 2 === 0) : pts
+      );
+    }
+  );
+
+  it.each([24, 30, 60, 120])(
+    'keeps manual cadence over truncated %i fps ticks and nonzero starts',
+    (fps) => {
+      for (const quantize of [Math.floor, Math.round])
+        for (const offset of [0, 1, 2]) {
+          const select = createPresentationSampler(fps, 1, 1, Math.min(fps, 60));
+          const markers = Array.from({ length: fps }, (_, i) => i);
+          expect(
+            markers.filter((i) => select(quantize(((i + offset) * 1_000_000) / fps), i))
+          ).toEqual(fps === 120 ? markers.filter((i) => i % 2 === 0) : markers);
+        }
+    }
+  );
+
+  it.each([24, 30, 59.94, 60, 120])('handles a millisecond clock at %i fps', (fps) => {
+    const target = fps === 59.94 ? 60 : Math.min(fps, 60);
+    const select = createPresentationSampler(fps, 1, 1, target);
+    const frames = Array.from({ length: Math.round(fps) }, (_, i) => i);
+    expect(frames.filter((i) => select(Math.round(((i + 1) * 1000) / fps) * 1000, i))).toEqual(
+      fps === 120 ? frames.filter((i) => i % 2 === 0) : frames
+    );
+  });
+
   it('samples 30 fps into 20 and 18 fps without rounding ratios to two', () => {
     const source = Array.from({ length: 30 }, (_, index) => Math.round((index * 1_000_000) / 30));
     const select20 = createPresentationSampler(30, 30 / 20);

@@ -24,13 +24,11 @@ import {
   DEFAULT_FPS,
   DEMUX_MEMORY_BUDGET_BYTES,
   FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
-  GIF_TARGET_FPS,
   MEMORY_CRITICAL_RATIO,
   PROGRESS_PHASE,
   PROGRESS_PHASE_RANGES,
   PROGRESS_THROTTLE_MS,
   WEBP_QUALITY_PERCENT,
-  WEBP_TARGET_FPS,
   WORKER_MAX_MEMORY_MB,
   WORKER_MIN_MEMORY_MB,
 } from '@utils/constants';
@@ -50,7 +48,11 @@ import { buildEncodingProgress } from './conversion-progress';
 import { decodeFrames } from './decoder-service';
 import { demuxVideo } from './demuxer-service';
 import { createDynamicDecimationController } from './dynamic-decimation-controller';
-import { type EncoderFrameCounts, resolveCadencePolicy } from './encoder-common';
+import {
+  type EncoderFrameCounts,
+  estimateCadenceFrames,
+  resolveRequestedCadence,
+} from './encoder-common';
 import { calculateWebpWorkerCountForBudget, WebpFrameMemoryBudget } from './frame-memory';
 import {
   clearCanvasCache,
@@ -398,18 +400,12 @@ async function _runPipelineInner(
 
     if (request.format === 'gif') {
       profiler?.setEncoderRoute('gif-main');
-      const gifCadence = resolveCadencePolicy(
-        sourceFps,
-        GIF_TARGET_FPS[request.quality],
-        request.forceDecimation,
-        request.memoryPressureCadenceRatio
-      );
+      const gifCadence = resolveRequestedCadence(sourceFps, request);
       const gifDecimation = gifCadence.frameDecimation;
-      estimatedOutputFrames = Math.max(
-        1,
-        Math.ceil(
-          demuxResult.totalFrames / Math.max(gifDecimation, gifCadence.pressureCadenceRatio ?? 1)
-        )
+      estimatedOutputFrames = estimateCadenceFrames(
+        demuxResult.totalFrames,
+        selectedDurationMs(demuxResult),
+        gifCadence
       );
 
       logger.info('conversion', '  ├─ Branch: GIF encoder (streaming decode→encode)', {
@@ -431,9 +427,7 @@ async function _runPipelineInner(
                 height: codedHeight,
                 quality: request.quality,
                 scale: request.scale,
-                frameDecimation: gifDecimation,
-                minimumSourceFrameGap: gifCadence.minimumSourceFrameGap,
-                pressureCadenceRatio: gifCadence.pressureCadenceRatio,
+                ...gifCadence,
                 smartFrameSkip: request.smartFrameSkip,
                 playCount: request.playCount,
                 decimationMemoryCheck,
@@ -457,18 +451,12 @@ async function _runPipelineInner(
         outputBytes: output.byteLength,
       };
     } else {
-      const webpCadence = resolveCadencePolicy(
-        sourceFps,
-        WEBP_TARGET_FPS[request.quality],
-        request.forceDecimation,
-        request.memoryPressureCadenceRatio
-      );
+      const webpCadence = resolveRequestedCadence(sourceFps, request);
       const webpDecimation = webpCadence.frameDecimation;
-      estimatedOutputFrames = Math.max(
-        1,
-        Math.ceil(
-          demuxResult.totalFrames / Math.max(webpDecimation, webpCadence.pressureCadenceRatio ?? 1)
-        )
+      estimatedOutputFrames = estimateCadenceFrames(
+        demuxResult.totalFrames,
+        selectedDurationMs(demuxResult),
+        webpCadence
       );
 
       // Use the parallel Worker-based encoder when its complete resource model fits.
@@ -575,9 +563,7 @@ async function _runPipelineInner(
               {
                 width: w,
                 height: h,
-                frameDecimation: webpDecimation,
-                minimumSourceFrameGap: webpCadence.minimumSourceFrameGap,
-                pressureCadenceRatio: webpCadence.pressureCadenceRatio,
+                ...webpCadence,
                 hwAccel: 'prefer-hardware',
                 smartFrameSkip: request.smartFrameSkip,
                 pixelFormat: 'rgba',
@@ -663,9 +649,7 @@ async function _runPipelineInner(
                 height: codedHeight,
                 quality: request.quality,
                 scale: request.scale,
-                frameDecimation: webpDecimation,
-                minimumSourceFrameGap: webpCadence.minimumSourceFrameGap,
-                pressureCadenceRatio: webpCadence.pressureCadenceRatio,
+                ...webpCadence,
                 smartFrameSkip: request.smartFrameSkip,
                 playCount: request.playCount,
                 decimationMemoryCheck,
@@ -706,9 +690,7 @@ async function _runPipelineInner(
                 height: codedHeight,
                 quality: request.quality,
                 scale: request.scale,
-                frameDecimation: webpDecimation,
-                minimumSourceFrameGap: webpCadence.minimumSourceFrameGap,
-                pressureCadenceRatio: webpCadence.pressureCadenceRatio,
+                ...webpCadence,
                 smartFrameSkip: request.smartFrameSkip,
                 playCount: request.playCount,
                 decimationMemoryCheck,

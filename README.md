@@ -17,6 +17,15 @@ application.
 3. Start the conversion, then preview and download the result. Progress and
    cancellation controls remain available while conversion is running.
 
+Use the frame buttons or enter a time such as `0:04.266667` to refine the cut.
+Repeat the selection or preview the join. **Find loop** looks for up to three
+returns to the starting pose. Select a candidate to preview it, then apply it
+to change only the end. In **Performance**, Auto follows quality. Choose a
+manual frame rate to keep it independent of quality. WebP can follow the
+source up to 60 fps. **Suggest FPS** samples motion on demand. Apply a
+suggestion to change only the target rate. Skipped or identical frames can
+reduce the saved count. Neither tool uploads the video.
+
 For a large video, select just the clip you need. Supported local MP4
 (including fragmented MP4), WebM and MKV files can be up to 16 GiB. The
 usual limit for other inputs is 500 MiB. Opening a file can take time while

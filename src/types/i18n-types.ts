@@ -66,6 +66,19 @@ export const ALL_LOCALE_OPTIONS: readonly ({ code: 'auto' } | LocaleInfo)[] = [
 
 /** Translation namespace keys */
 export interface TranslationKeys {
+  'clip.find': string;
+  'clip.suggest': string;
+  'clip.stop': string;
+  'clip.apply': string;
+  'clip.dismiss': string;
+  'clip.searched': string;
+  'clip.loop': string;
+  'clip.noLoop': string;
+  'clip.rate': string;
+  'clip.partial': string;
+  'clip.none': string;
+  'clip.failed': string;
+
   // App-level
   'app.title': string;
   'app.subtitle': string;
@@ -174,6 +187,17 @@ export interface TranslationKeys {
   // Scale Selector
   'scale.title': string;
 
+  // Frame rate
+  'fps.auto': string;
+  'fps.estimatedFrames': string;
+  'fps.help': string;
+  'fps.label': string;
+  'fps.matchSource': string;
+  'fps.source': string;
+  'fps.target': string;
+  'fps.unknown': string;
+  'fps.value': string;
+
   // Smart Frame Skip
   'frameSkip.title': string;
   'frameSkip.off': string;
@@ -189,6 +213,10 @@ export interface TranslationKeys {
   'frameSkip.tooltip': string;
 
   // Trim
+  'trim.endNextFrame': string;
+  'trim.endPreviousFrame': string;
+  'trim.findingFrame': string;
+  'trim.frameSteppingUnavailable': string;
   'trim.full': string;
   'trim.first5s': string;
   'trim.last5s': string;
@@ -197,6 +225,10 @@ export interface TranslationKeys {
   'trim.first30s': string;
   'trim.last30s': string;
   'trim.firstHalf': string;
+  'trim.noAdjacentFrame': string;
+  'trim.previewCandidate': string;
+  'trim.previewJoin': string;
+  'trim.repeatSelection': string;
   'trim.secondHalf': string;
   'trim.invalidEnd': string;
   'trim.invalidStart': string;
@@ -204,9 +236,12 @@ export interface TranslationKeys {
   'trim.previewSelection': string;
   'trim.quickSelect': string;
   'trim.range': string;
+  'trim.sourcePreviewHelp': string;
   'trim.start': string;
   'trim.end': string;
   'trim.reset': string;
+  'trim.startNextFrame': string;
+  'trim.startPreviousFrame': string;
   'trim.stopPreview': string;
   'trim.timeline': string;
   'trim.tooShort': string;
@@ -317,6 +352,7 @@ export interface TranslationKeys {
   'memory.descriptionActive': string;
   'memory.cancelRetry': string;
   'memory.reduceStart': string;
+  'memory.reduceSettingsHint': string;
   'memory.cancel': string;
   'memory.dismiss': string;
   'memory.recommendation': string;

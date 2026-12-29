@@ -8,6 +8,11 @@ import {
   clampToStep,
   formatTimePrecise,
   isFullDuration,
+  MICROSECONDS_PER_SECOND,
+  normalizeTrimSeconds,
+  secondsToMicroseconds,
+  type StepTrimFrame,
+  type TrimBoundary,
   parseTimeInput,
   TRIM_END_FULL_DURATION,
   TRIM_STEP,
@@ -15,7 +20,6 @@ import {
 import type { Component } from 'solid-js';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 
-const MIN_DURATION = 0.5;
 const STEP = TRIM_STEP;
 const LARGE_STEP = 1;
 const TIMELINE_DIVISIONS = Array.from({ length: 8 }, (_, index) => index);
@@ -28,6 +32,8 @@ interface TrimSelectorProps {
   disabled?: boolean | undefined;
   onChange: (start: number, end: number) => void;
   onSeek?: ((seconds: number) => void) | undefined;
+  onEdit?: (() => void) | undefined;
+  stepFrame?: StepTrimFrame | undefined;
   onRegisterSubmission?: ((prepare: () => boolean) => () => void) | undefined;
 }
 
@@ -47,7 +53,7 @@ export function formatTrimSummary(
 ): string {
   const duration = formatNumber(durationSeconds, locale, {
     minimumFractionDigits: 1,
-    maximumFractionDigits: 1,
+    maximumFractionDigits: durationSeconds < 0.1 ? 6 : 3,
   });
   const percent = formatPercent(
     totalDurationSeconds > 0 ? (durationSeconds / totalDurationSeconds) * 100 : 0,
@@ -61,9 +67,11 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
   const { t, locale } = useLocale();
   const fps = (): number => props.estimatedFps ?? 15;
 
+  const duration = createMemo(() => normalizeTrimSeconds(props.duration));
   const effectiveEnd = createMemo(() => {
-    if (isFullDuration(props.trimEnd) || props.trimEnd > props.duration) return props.duration;
-    return props.trimEnd;
+    return isFullDuration(props.trimEnd)
+      ? duration()
+      : Math.min(normalizeTrimSeconds(props.trimEnd), duration());
   });
   const trimDuration = createMemo(() => effectiveEnd() - props.trimStart);
   const startPct = createMemo(() =>
@@ -73,9 +81,24 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
     props.duration <= 0 ? 100 : (effectiveEnd() / props.duration) * 100
   );
   const isDefault = createMemo(() => props.trimStart === 0 && isFullDuration(props.trimEnd));
-  const frameCount = createMemo(() => Math.round(trimDuration() * fps()));
-  const maxStart = createMemo(() => Math.max(0, effectiveEnd() - STEP));
-  const minEnd = createMemo(() => Math.min(props.duration, props.trimStart + STEP));
+  const frameCount = createMemo(() =>
+    trimDuration() > 0 ? Math.max(1, Math.round(trimDuration() * fps())) : 0
+  );
+  const maxStart = createMemo(
+    () => Math.max(0, secondsToMicroseconds(effectiveEnd()) - 1) / MICROSECONDS_PER_SECOND
+  );
+  const minEnd = createMemo(
+    () =>
+      Math.min(secondsToMicroseconds(duration()), secondsToMicroseconds(props.trimStart) + 1) /
+      MICROSECONDS_PER_SECOND
+  );
+
+  const coarseMaxStart = createMemo(() =>
+    Math.max(props.trimStart, normalizeTrimSeconds(effectiveEnd() - STEP))
+  );
+  const coarseMinEnd = createMemo(() =>
+    Math.min(effectiveEnd(), normalizeTrimSeconds(props.trimStart + STEP))
+  );
 
   const [dragging, setDragging] = createSignal<'start' | 'end' | null>(null);
   const [startFocused, setStartFocused] = createSignal(false);
@@ -106,26 +129,43 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
   });
 
   const normalizeEnd = (seconds: number): number =>
-    seconds >= props.duration - STEP / 2 ? TRIM_END_FULL_DURATION : clampToStep(seconds);
+    seconds >= duration() ? TRIM_END_FULL_DURATION : seconds;
 
   const seekPreview = (seconds: number): void => {
-    const value = clampToStep(Math.max(0, Math.min(seconds, props.duration)));
+    const value = Math.max(0, Math.min(seconds, duration()));
     setSeekPosition(value);
     props.onSeek?.(value);
   };
 
-  const updateStart = (seconds: number): number => {
-    const value = clampToStep(Math.max(0, Math.min(seconds, maxStart())));
+  const seekBoundary = (boundary: TrimBoundary, seconds: number, start: number): void => {
+    // End is exclusive. Seek inside it, including when it is the file duration.
+    seekPreview(
+      boundary === 'start'
+        ? seconds
+        : Math.max(start, (secondsToMicroseconds(seconds) - 1) / MICROSECONDS_PER_SECOND)
+    );
+  };
+
+  const updateStart = (seconds: number, coarse = true): number => {
+    const value = Math.max(
+      0,
+      Math.min(coarse ? clampToStep(seconds) : seconds, coarse ? coarseMaxStart() : maxStart())
+    );
     if (value !== props.trimStart) props.onChange(value, props.trimEnd);
-    seekPreview(value);
+    seekBoundary('start', value, value);
     return value;
   };
 
-  const updateEnd = (seconds: number): number => {
-    const value = clampToStep(Math.max(minEnd(), Math.min(seconds, props.duration)));
+  const updateEnd = (seconds: number, coarse = true): number => {
+    const candidate = coarse
+      ? seconds >= duration() - STEP / 2
+        ? duration()
+        : clampToStep(seconds)
+      : seconds;
+    const value = Math.max(coarse ? coarseMinEnd() : minEnd(), Math.min(candidate, duration()));
     const normalized = normalizeEnd(value);
     if (value !== effectiveEnd()) props.onChange(props.trimStart, normalized);
-    seekPreview(value);
+    seekBoundary('end', value, props.trimStart);
     return value;
   };
 
@@ -133,7 +173,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
     if (!trackRef) return 0;
     const rect = trackRef.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return clampToStep(ratio * props.duration);
+    return normalizeTrimSeconds(ratio * duration());
   };
 
   const startDrag = (event: PointerEvent, handle: 'start' | 'end') => {
@@ -206,7 +246,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
         nextValue = 0;
         break;
       case 'End':
-        nextValue = maxStart();
+        nextValue = coarseMaxStart();
         break;
       default:
         return;
@@ -235,7 +275,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
         nextValue -= LARGE_STEP;
         break;
       case 'Home':
-        nextValue = minEnd();
+        nextValue = coarseMinEnd();
         break;
       case 'End':
         nextValue = props.duration;
@@ -309,10 +349,10 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
   });
 
   const isPresetActive = (preset: TrimPreset): boolean =>
-    Math.abs(props.trimStart - preset.start) < STEP / 2 &&
+    secondsToMicroseconds(props.trimStart) === secondsToMicroseconds(preset.start) &&
     (preset.end === TRIM_END_FULL_DURATION
       ? isFullDuration(props.trimEnd)
-      : Math.abs(effectiveEnd() - preset.end) < STEP / 2);
+      : secondsToMicroseconds(effectiveEnd()) === secondsToMicroseconds(preset.end));
 
   const activeAdditionalPreset = createMemo(
     () => additionalPresets().find((preset) => isPresetActive(preset))?.id ?? ''
@@ -328,19 +368,26 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
     setEndError(null);
   };
 
+  const parseDraft = (text: string): number | null => {
+    const seconds = parseTimeInput(text);
+    if (seconds === null || seconds < 0) return null;
+    const microseconds = secondsToMicroseconds(seconds);
+    return Number.isSafeInteger(microseconds) ? microseconds / MICROSECONDS_PER_SECOND : null;
+  };
+
   const commitStartText = () => {
     if (!startDraftEdited && startText() === formatTimePrecise(props.trimStart)) {
       setStartFocused(false);
       return;
     }
-    const parsed = parseTimeInput(startText());
+    const parsed = parseDraft(startText());
     if (parsed === null || parsed < 0 || parsed >= effectiveEnd()) {
       setStartError(t('trim.invalidStart', { end: formatTimePrecise(effectiveEnd()) }));
       setStartFocused(false);
       return;
     }
     setStartError(null);
-    const value = updateStart(parsed);
+    const value = updateStart(parsed, false);
     setStartText(formatTimePrecise(value));
     startDraftEdited = false;
     setStartFocused(false);
@@ -351,8 +398,8 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
       setEndFocused(false);
       return;
     }
-    const parsed = parseTimeInput(endText());
-    if (parsed === null || parsed <= props.trimStart || parsed > props.duration) {
+    const parsed = parseDraft(endText());
+    if (parsed === null || parsed <= props.trimStart || parsed > duration()) {
       setEndError(
         t('trim.invalidEnd', {
           start: formatTimePrecise(props.trimStart),
@@ -363,7 +410,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
       return;
     }
     setEndError(null);
-    const value = updateEnd(parsed);
+    const value = updateEnd(parsed, false);
     setEndText(formatTimePrecise(value));
     endDraftEdited = false;
     setEndFocused(false);
@@ -372,25 +419,10 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
   const prepareSubmission = (): boolean => {
     const unchangedStart = !startDraftEdited && startText() === formatTimePrecise(props.trimStart);
     const unchangedEnd = !endDraftEdited && endText() === formatTimePrecise(effectiveEnd());
-    const parsedStart = unchangedStart ? props.trimStart : parseTimeInput(startText());
-    const parsedEnd = unchangedEnd ? effectiveEnd() : parseTimeInput(endText());
-    const start =
-      parsedStart === null ? null : unchangedStart ? parsedStart : clampToStep(parsedStart);
-    const end = parsedEnd === null ? null : unchangedEnd ? parsedEnd : clampToStep(parsedEnd);
-    const startValid =
-      parsedStart !== null &&
-      parsedStart >= 0 &&
-      parsedStart < props.duration &&
-      start !== null &&
-      start >= 0 &&
-      start < props.duration;
-    const endValid =
-      parsedEnd !== null &&
-      parsedEnd > 0 &&
-      parsedEnd <= props.duration &&
-      end !== null &&
-      end > 0 &&
-      end <= props.duration;
+    const start = unchangedStart ? props.trimStart : parseDraft(startText());
+    const end = unchangedEnd ? effectiveEnd() : parseDraft(endText());
+    const startValid = start !== null && start >= 0 && start < duration();
+    const endValid = end !== null && end > 0 && end <= duration();
 
     if (!startValid || start === null) {
       setStartError(
@@ -427,6 +459,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
       return false;
     }
 
+    const edited = !unchangedStart && (unchangedEnd || lastEditedField !== 'end') ? 'start' : 'end';
     const normalizedEnd = unchangedEnd ? props.trimEnd : normalizeEnd(end);
     setStartError(null);
     setEndError(null);
@@ -436,8 +469,85 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
     endDraftEdited = false;
     if (start !== props.trimStart || normalizedEnd !== props.trimEnd) {
       props.onChange(start, normalizedEnd);
+      seekBoundary(edited, edited === 'start' ? start : end, start);
     }
     return true;
+  };
+
+  let activeStep:
+    | { controller: AbortController; start: number; end: number; duration: number }
+    | undefined;
+  const [stepping, setStepping] = createSignal(false);
+  const [stepUnavailable, setStepUnavailable] = createSignal(false);
+
+  const cancelStep = (): void => {
+    activeStep?.controller.abort();
+    activeStep = undefined;
+    setStepping(false);
+  };
+
+  createEffect(() => {
+    const start = props.trimStart;
+    const end = props.trimEnd;
+    const sourceDuration = props.duration;
+    if (
+      !props.stepFrame ||
+      props.disabled ||
+      (activeStep &&
+        (activeStep.start !== start ||
+          activeStep.end !== end ||
+          activeStep.duration !== sourceDuration))
+    ) {
+      cancelStep();
+    }
+    setStepUnavailable(false);
+  });
+  onCleanup(cancelStep);
+
+  const editDraft = (): void => {
+    cancelStep();
+    setStepUnavailable(false);
+    props.onEdit?.();
+  };
+
+  const stepBoundary = async (boundary: TrimBoundary, direction: -1 | 1): Promise<void> => {
+    const step = props.stepFrame;
+    if (!step || props.disabled || !prepareSubmission()) return;
+    cancelStep();
+    const controller = new AbortController();
+    activeStep = {
+      controller,
+      start: props.trimStart,
+      end: props.trimEnd,
+      duration: props.duration,
+    };
+    setStepping(true);
+    setStepUnavailable(false);
+    let seconds: number | null = null;
+    try {
+      seconds = await step(boundary, direction, controller.signal);
+    } catch {
+      // An unavailable source timestamp leaves the committed interval intact.
+    }
+    if (controller.signal.aborted) return;
+    activeStep = undefined;
+    setStepping(false);
+    const value = seconds === null ? null : normalizeTrimSeconds(seconds);
+    const current = boundary === 'start' ? props.trimStart : effectiveEnd();
+    if (
+      value === null ||
+      !Number.isFinite(value) ||
+      (value - current) * direction <= 0 ||
+      value < 0 ||
+      (boundary === 'start'
+        ? value >= effectiveEnd()
+        : value <= props.trimStart || value > duration())
+    ) {
+      setStepUnavailable(true);
+      return;
+    }
+    if (boundary === 'start') setStartText(formatTimePrecise(updateStart(value, false)));
+    else setEndText(formatTimePrecise(updateEnd(value, false)));
   };
 
   let unregisterSubmission: (() => void) | undefined;
@@ -484,9 +594,36 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
       .filter(Boolean)
       .join(' ');
 
-  if (props.duration < MIN_DURATION) {
-    return <p class="text-sm text-text-tertiary">{t('trim.tooShort')}</p>;
-  }
+  const frameButtons = (boundary: TrimBoundary) => (
+    <div class="mt-2 grid grid-cols-2 gap-1">
+      <For each={[-1, 1] as const}>
+        {(direction) => (
+          <button
+            type="button"
+            class={`${controlClass} px-1 text-base text-text-secondary`}
+            data-testid={`trim-${boundary}-frame-${direction === -1 ? 'previous' : 'next'}`}
+            title={frameStepLabel(boundary, direction)}
+            aria-label={frameStepLabel(boundary, direction)}
+            aria-describedby="trim-frame-step-status"
+            disabled={props.disabled || !props.stepFrame}
+            aria-busy={stepping()}
+            onClick={() => void stepBoundary(boundary, direction)}
+          >
+            <span aria-hidden="true" dir="ltr">
+              {direction === -1 ? '−1' : '+1'}
+            </span>
+          </button>
+        )}
+      </For>
+    </div>
+  );
+
+  const frameStepLabel = (boundary: TrimBoundary, direction: -1 | 1): string => {
+    if (boundary === 'start') {
+      return t(direction === -1 ? 'trim.startPreviousFrame' : 'trim.startNextFrame');
+    }
+    return t(direction === -1 ? 'trim.endPreviousFrame' : 'trim.endNextFrame');
+  };
 
   return (
     <section class="space-y-4" data-testid="trim-selector" aria-labelledby="trim-heading">
@@ -574,7 +711,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
             role="slider"
             aria-label={t('trim.start')}
             aria-valuemin={0}
-            aria-valuemax={maxStart()}
+            aria-valuemax={coarseMaxStart()}
             aria-valuenow={props.trimStart}
             aria-valuetext={formatTimePrecise(props.trimStart)}
             disabled={props.disabled}
@@ -600,7 +737,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
             onLostPointerCapture={stopDragging}
             role="slider"
             aria-label={t('trim.end')}
-            aria-valuemin={minEnd()}
+            aria-valuemin={coarseMinEnd()}
             aria-valuemax={props.duration}
             aria-valuenow={effectiveEnd()}
             aria-valuetext={formatTimePrecise(effectiveEnd())}
@@ -645,6 +782,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
               aria-invalid={startError() ? 'true' : undefined}
               aria-describedby="trim-start-error"
               onInput={(event) => {
+                editDraft();
                 lastEditedField = 'start';
                 startDraftEdited = true;
                 setStartText(event.currentTarget.value);
@@ -663,6 +801,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
           >
             {startError() ?? ''}
           </p>
+          {frameButtons('start')}
         </div>
         <div>
           <label for="trim-end-input" class="text-xs font-medium text-text-secondary">
@@ -680,6 +819,7 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
               aria-invalid={endError() ? 'true' : undefined}
               aria-describedby="trim-end-error"
               onInput={(event) => {
+                editDraft();
                 lastEditedField = 'end';
                 endDraftEdited = true;
                 setEndText(event.currentTarget.value);
@@ -698,8 +838,19 @@ const TrimSelector: Component<TrimSelectorProps> = (props) => {
           >
             {endError() ?? ''}
           </p>
+          {frameButtons('end')}
         </div>
       </div>
+
+      <p id="trim-frame-step-status" role="status" class="text-xs text-text-tertiary">
+        {stepping()
+          ? t('trim.findingFrame')
+          : stepUnavailable()
+            ? t('trim.noAdjacentFrame')
+            : !props.stepFrame
+              ? t('trim.frameSteppingUnavailable')
+              : ''}
+      </p>
 
       <p id="trim-summary" class="text-xs text-text-tertiary" data-testid="trim-summary">
         {formatTrimSummary(trimDuration(), props.duration, frameCount(), locale(), t)}

@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 PiesP
 
 import FormatSelector from '@components/FormatSelector';
+import FrameRateSelector from '@components/FrameRateSelector';
 import PlaybackCountSelector from '@components/PlaybackCountSelector';
 import QualitySelector from '@components/QualitySelector';
 import ScaleSelector from '@components/ScaleSelector';
@@ -11,6 +12,7 @@ import Panel from '@components/ui/Panel';
 import { conversionAdvice, reducedScale } from '@hooks/conversion-handlers/conversion-planning';
 import { useLocale } from '@hooks/use-locale';
 import type { ConversionSettings, VideoMetadata } from '@t/conversion-types';
+import { getManualFps } from '@utils/frame-rate';
 import { DEFAULT_PLAY_COUNT } from '@utils/playback-count';
 import type { Component } from 'solid-js';
 import { createMemo, createSignal, Show, splitProps } from 'solid-js';
@@ -29,6 +31,7 @@ interface SettingsPanelProps {
   onCancel: () => void;
   onFormatChange: (format: ConversionSettings['format']) => void;
   onQualityChange: (quality: ConversionSettings['quality']) => void;
+  onFpsChange?: ((fps: number | undefined) => void) | undefined;
   onScaleChange: (scale: ConversionSettings['scale']) => void;
   onPlayCountChange: (count: number) => void;
   onPlayCountValidityChange?: ((valid: boolean) => void) | undefined;
@@ -60,6 +63,7 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
     'onCancel',
     'onFormatChange',
     'onQualityChange',
+    'onFpsChange',
     'onScaleChange',
     'onPlayCountChange',
     'onPlayCountValidityChange',
@@ -126,6 +130,7 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
       />
 
       <QualitySelector
+        manualFps={getManualFps(local.settings)}
         disabled={local.isConversionActive}
         format={local.settings.format}
         onChange={local.onQualityChange}
@@ -164,6 +169,16 @@ const SettingsPanel: Component<SettingsPanelProps> = (props) => {
           <span>{t('settings.section.performance')}</span>
           <span class="ms-2 font-normal text-text-tertiary">· {frameSkipSelection()}</span>
         </summary>
+        <Show when={local.onFpsChange}>
+          {(onChange) => (
+            <FrameRateSelector
+              settings={local.settings}
+              metadata={local.metadata}
+              disabled={local.isBusy}
+              onChange={onChange()}
+            />
+          )}
+        </Show>
         <Show when={local.settings.format === 'gif' && local.onTabGifModeChange}>
           <button
             type="button"

@@ -8,6 +8,7 @@ import {
   isConversionScale,
   isSmartFrameSkipMode,
 } from '@t/conversion-types';
+import { isManualFps } from '@utils/frame-rate';
 import { logger } from '@utils/logger';
 import { DEFAULT_PLAY_COUNT, isPlayCount } from '@utils/playback-count';
 import { createSignal } from 'solid-js';
@@ -65,6 +66,8 @@ const MIGRATIONS: ReadonlyArray<(settings: Record<string, unknown>) => Record<st
   (settings) => ({ ...settings, playCount: DEFAULT_PLAY_COUNT }),
   // v2 → v3: Existing scales retain their meaning. Older tabs must preserve new presets.
   (settings) => settings,
+  // v3 → v4: Missing per-format fields represent Auto.
+  (settings) => ({ ...settings, gifFps: undefined, webpFps: undefined }),
 ];
 
 // ── Load ─────────────────────────────────────────────────────────────────
@@ -94,6 +97,8 @@ function parseStoredSettings(raw: Record<string, unknown>): ConversionSettings |
       ...DEFAULT_CONVERSION_SETTINGS,
       format: raw.format,
       quality: raw.quality,
+      ...(isManualFps('gif', raw.gifFps) ? { gifFps: raw.gifFps } : {}),
+      ...(isManualFps('webp', raw.webpFps) ? { webpFps: raw.webpFps } : {}),
       scale: raw.scale,
       trimStart: validTrim ? trimStart : 0,
       trimEnd: validTrim ? trimEnd : 0,
@@ -194,6 +199,8 @@ export const saveConversionSettings = (settings: ConversionSettings): void => {
         __schemaVersion: CONVERSION_SETTINGS_SCHEMA_VERSION,
         format: settings.format,
         quality: settings.quality,
+        gifFps: isManualFps('gif', settings.gifFps) ? settings.gifFps : undefined,
+        webpFps: isManualFps('webp', settings.webpFps) ? settings.webpFps : undefined,
         scale: settings.scale,
         trimStart: settings.trimStart,
         trimEnd: settings.trimEnd,

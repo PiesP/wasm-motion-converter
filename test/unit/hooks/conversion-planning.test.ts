@@ -109,6 +109,46 @@ describe('buildConversionMemoryPlan', () => {
     }
   );
 
+  it('plans a 60 fps low-quality trim at reduced scale and keeps the worker source rate distinct', () => {
+    const settings = {
+      ...defaultSettings,
+      format: 'webp',
+      quality: 'low',
+      scale: 0.5,
+      trimStart: 5,
+      trimEnd: 9.266667,
+      webpFps: 60,
+    } as const;
+    const metadata = { ...defaultMetadata, duration: 10, framerate: 30 };
+    expect(buildConversionMemoryPlan(metadata, settings)).toMatchObject({
+      estimatedFrames: 256,
+      targetFps: 60,
+      sourceFps: 30,
+      width: 960,
+      height: 540,
+    });
+    const { serializedOptions } = serializeConversionInputs(metadata, undefined, settings, 15);
+    expect(serializedOptions).toMatchObject({
+      fps: 30,
+      manualFps: 60,
+      memoryPressureTargetFps: 15,
+    });
+    expect(buildConversionRequest(undefined, serializedOptions)).toMatchObject({
+      manualFps: 60,
+      memoryPressureTargetFps: 15,
+      maxFrames: 9000,
+    });
+    expect(
+      buildConversionMemoryPlan(
+        { ...metadata, duration: 150 },
+        { ...settings, trimStart: 0, trimEnd: 0 }
+      )?.estimatedFrames
+    ).toBe(9000);
+    expect(
+      conversionAdvice({ ...metadata, duration: 151 }, { ...settings, trimStart: 0, trimEnd: 0 })
+    ).toBe('capacity.frames');
+  });
+
   it('uses full duration for the full-duration trim sentinel and clamps trim values', () => {
     const fullDuration = buildConversionMemoryPlan(
       { ...defaultMetadata, duration: 2 },

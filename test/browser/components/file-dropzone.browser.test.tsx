@@ -25,7 +25,7 @@ function selectFile(input: HTMLInputElement, name: string): void {
   input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
-function mountControllablePreview() {
+function mountControllablePreview(end = 3) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
@@ -39,7 +39,7 @@ function mountControllablePreview() {
         busy={busy()}
         duration={10}
         trimStart={2}
-        trimEnd={3}
+        trimEnd={end}
         onTrimChange={() => {}}
       />
     ),
@@ -539,6 +539,71 @@ describe('FileDropzone', () => {
     );
 
     dispose();
+  });
+
+  it('loops the tail into the head without modifying trim and stops on an invalid draft', async () => {
+    const { container, video, attempts, dispose } = mountControllablePreview(4);
+    try {
+      Object.defineProperties(video, {
+        currentTime: { configurable: true, writable: true, value: 0 },
+        paused: { configurable: true, value: false },
+        seeking: { configurable: true, value: false },
+      });
+      const join = container.querySelector<HTMLButtonElement>(
+        '[data-testid="trim-join-preview-button"]'
+      )!;
+      join.click();
+      expect(video.currentTime).toBe(3.5);
+      attempts[0]!.resolve();
+      await Promise.resolve();
+      for (let cycle = 0; cycle < 3; cycle++) {
+        video.currentTime = 4;
+        video.dispatchEvent(new Event('timeupdate'));
+        expect(video.currentTime).toBe(2);
+        video.currentTime = 2.5;
+        video.dispatchEvent(new Event('timeupdate'));
+        expect(video.currentTime).toBe(3.5);
+      }
+      expect(join.getAttribute('aria-pressed')).toBe('true');
+      const input = container.querySelector<HTMLInputElement>('#trim-start-input')!;
+      input.focus();
+      input.value = 'invalid';
+      input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      expect(join.getAttribute('aria-pressed')).toBe('false');
+      join.click();
+      expect(attempts).toHaveLength(1);
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      video.currentTime = 4;
+      video.dispatchEvent(new Event('timeupdate'));
+      expect(video.currentTime).toBe(4);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('repeats a one-frame selection when the head and tail windows overlap', async () => {
+    const end = 2.016667;
+    const { container, video, attempts, dispose } = mountControllablePreview(end);
+    try {
+      Object.defineProperties(video, {
+        currentTime: { configurable: true, writable: true, value: 0 },
+        paused: { configurable: true, value: false },
+        seeking: { configurable: true, value: false },
+      });
+      const join = container.querySelector<HTMLButtonElement>(
+        '[data-testid="trim-join-preview-button"]'
+      )!;
+      join.click();
+      expect(video.currentTime).toBe(2);
+      attempts[0]!.resolve();
+      await Promise.resolve();
+      video.currentTime = end;
+      video.dispatchEvent(new Event('timeupdate'));
+      expect(video.currentTime).toBe(2);
+      expect(join.getAttribute('aria-pressed')).toBe('true');
+    } finally {
+      dispose();
+    }
   });
 
   it('requests the first decodable frame when a selected preview is remounted', () => {

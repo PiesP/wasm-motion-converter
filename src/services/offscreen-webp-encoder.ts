@@ -106,6 +106,8 @@ export async function encodeWebpOffscreen(
       height: h,
       frameDecimation,
       minimumSourceFrameGap: opts.minimumSourceFrameGap,
+      manualFps: opts.manualFps,
+      pressureTargetFps: opts.pressureTargetFps,
       pressureCadenceRatio: opts.pressureCadenceRatio,
       hwAccel: 'prefer-hardware',
       smartFrameSkip: opts.smartFrameSkip,

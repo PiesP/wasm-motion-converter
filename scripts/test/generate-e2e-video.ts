@@ -122,6 +122,11 @@ export function generateE2eVideo(): void {
       input: 'testsrc=size=160x90:rate=10:duration=1',
     },
     {
+      fileName: 'test-video-ci-marked-60fps.mp4',
+      input: "nullsrc=size=96x64:rate=60:duration=1,geq=lum='16+mod(N*79,220)':cb=128:cr=128",
+      extraEncoderArgs: ['-preset', 'ultrafast', '-crf', '8', '-g', '1'],
+    },
+    {
       fileName: 'test-video-ci-high-motion-120fps.mp4',
       input:
         'color=c=black:size=320x180:rate=120:duration=0.25[still];' +
@@ -134,6 +139,24 @@ export function generateE2eVideo(): void {
       fileName: 'test-video-contract-cfr.mp4',
       input: CFR_MARKERS,
       extraEncoderArgs: ['-g', '1'],
+    },
+    {
+      // A 256-frame orbit with an eight-bit counter on the bottom row.
+      fileName: 'test-video-contract-loop.mp4',
+      input:
+        'nullsrc=size=128x96:rate=60:duration=5,' +
+        "geq=lum='if(gte(Y,80),48+120*mod(floor(mod(N,256)/pow(2,floor(X/16))),2),128+84*sin(2*PI*N/256+PI*floor(X/64)/2))':cb=128:cr=128",
+      encoderArgs: ['-c:v', 'libx264', '-profile:v', 'main'],
+      extraEncoderArgs: [
+        '-bf',
+        '2',
+        '-crf',
+        '12',
+        '-x264-params',
+        'b-adapt=0:scenecut=0:keyint=60:min-keyint=60',
+      ],
+      outputArgs: ['-video_track_timescale', '1000000', '-movflags', '+faststart'],
+      requiresReorderedFrames: true,
     },
     {
       fileName: 'test-video-contract-motion-120fps.mp4',

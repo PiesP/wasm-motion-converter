@@ -33,7 +33,8 @@ beforeAll(async () => {
   await build({
     configFile: resolve('vite.config.ts'),
     publicDir: false,
-    define: { __APP_SOURCE_SHA__: JSON.stringify(generation) },
+    // Exercise the production shell without Vitest's dev-only automation entry.
+    define: { __APP_SOURCE_SHA__: JSON.stringify(generation), 'import.meta.env.DEV': 'false' },
     build: { outDir: workerBuildRoot },
     logLevel: 'error',
   });
@@ -526,7 +527,7 @@ describe('service worker dynamic cache boundaries', () => {
     const eager = [...worker.staticCacheEntries.keys()].filter((url) =>
       new URL(url).pathname.startsWith('/assets/')
     );
-    expect(eager).toHaveLength(3);
+    expect(eager, eager.join(', ')).toHaveLength(3);
     await expect(
       worker.dispatchFetch(
         eager.find((url) => url.endsWith('.js'))!,

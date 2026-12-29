@@ -7,6 +7,7 @@ import Panel from '@components/ui/Panel';
 import { useLocale } from '@hooks/use-locale';
 import { scaleLabel, type ConversionSettings } from '@t/conversion-types';
 import { formatBytes, formatDurationSeconds } from '@utils/format-utils';
+import { getTargetFps } from '@utils/frame-rate';
 import { DEFAULT_PLAY_COUNT } from '@utils/playback-count';
 import { resultDownloadName } from '@utils/result-download';
 import {
@@ -517,6 +518,12 @@ const ResultPreview: Component<ResultPreviewProps> = (props) => {
           <div class="flex items-center gap-1">
             <dt>{t('result.scale')}</dt>
             <dd data-result-scale>{scaleLabel(local.settings.scale)}</dd>
+          </div>
+          <div class="flex items-center gap-1">
+            <dt>{t('fps.target')}</dt>
+            <dd data-result-requested-fps>
+              {t('fps.value', { fps: getTargetFps(local.settings) })}
+            </dd>
           </div>
           <div class="flex items-center gap-1">
             <dt>{t('playback.title')}</dt>

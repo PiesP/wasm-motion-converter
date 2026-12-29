@@ -114,6 +114,21 @@ export type SmartFrameSkipMode = (typeof SMART_FRAME_SKIP_MODES)[number];
 export const isSmartFrameSkipMode = (value: unknown): value is SmartFrameSkipMode =>
   typeof value === 'string' && SMART_FRAME_SKIP_MODES.some((mode) => mode === value);
 
+export const MANUAL_FRAME_RATES = {
+  gif: [8, 12, 15, 20],
+  webp: [12, 15, 18, 24, 30, 60],
+} as const;
+
+export type GifFps = (typeof MANUAL_FRAME_RATES.gif)[number];
+export type WebpFps = (typeof MANUAL_FRAME_RATES.webp)[number];
+
+export function isManualFps<F extends ConversionFormat>(
+  format: F,
+  value: unknown
+): value is (typeof MANUAL_FRAME_RATES)[F][number] {
+  return MANUAL_FRAME_RATES[format].some((fps) => value === fps);
+}
+
 /**
  * User-selected conversion settings
  *
@@ -133,6 +148,9 @@ export interface ConversionSettings {
   format: ConversionFormat;
   /** Quality level (low, medium, high) */
   quality: ConversionQuality;
+  /** Per-format frame rate choices. Omission preserves the quality preset cadence. */
+  gifFps?: GifFps | undefined;
+  webpFps?: WebpFps | undefined;
   /** Relative scale or output size preset */
   scale: ConversionScale;
   /** Trim start in seconds (0 = beginning of video) */
@@ -326,8 +344,12 @@ export interface ConversionRequest {
   maxOutputBytes?: number | undefined;
   /** Explicit integer source-frame gap (overrides automatic cadence). */
   forceDecimation?: number | undefined;
+  /** Explicit presentation target independent of source FPS and sample index. */
+  manualFps?: number | undefined;
   /** Additional fractional presentation-time restriction from critical memory pressure. */
   memoryPressureCadenceRatio?: number | undefined;
+  /** An absolute cadence ceiling for this job under critical memory pressure. */
+  memoryPressureTargetFps?: number | undefined;
   /** Smart frame skip mode — similarity-based frame deduplication */
   smartFrameSkip?: SmartFrameSkipMode | undefined;
   /** Total plays (zero or omitted means forever). */

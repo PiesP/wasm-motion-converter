@@ -126,7 +126,7 @@ describe('document-owned GIF result', () => {
     await doc.discard(await convert(doc));
   });
 
-  it('keeps the original filename when a later attempt recovers a ready job', async () => {
+  it('keeps the original filename and FPS when a later attempt recovers a ready job', async () => {
     const { tab, dispose } = createRoot((dispose) => ({
       tab: useTabGifResult((key) => key),
       dispose,
@@ -135,7 +135,7 @@ describe('document-owned GIF result', () => {
       tab.convert(
         new File(['input'], name),
         { codec: 'vp8', codedWidth: 12, codedHeight: 12 },
-        options,
+        { ...options, manualFps: name === 'original.webm' ? 8 : 20 },
         () => undefined
       );
     const reads = vi.spyOn(IDBObjectStore.prototype, 'get');
@@ -154,6 +154,7 @@ describe('document-owned GIF result', () => {
       expect(producer).toHaveBeenCalledTimes(1);
       expect(tab.job()?.phase).toBe('ready');
       expect(tab.name()).toBe('original.gif');
+      expect(tab.requestedFps()).toBe(8);
       await vi.waitFor(() => expect(tab.busy()).toBe(false));
       expect(tab.prepared()).toBe(true);
 
@@ -163,6 +164,7 @@ describe('document-owned GIF result', () => {
       producer.mockImplementationOnce(publish);
       await attempt('second.webm');
       expect(tab.name()).toBe('second.gif');
+      expect(tab.requestedFps()).toBe(20);
       await vi.waitFor(() => expect(tab.prepared()).toBe(true));
     } finally {
       reads.mockRestore();

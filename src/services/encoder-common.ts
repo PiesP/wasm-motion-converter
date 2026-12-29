@@ -10,8 +10,9 @@
  * - Progress callback types
  */
 
-import type { SmartFrameSkipMode } from '@t/conversion-types';
+import type { ConversionFormat, ConversionQuality, SmartFrameSkipMode } from '@t/conversion-types';
 import { FPS_CLAMP_MAX, MEMORY_PRESSURE_TARGET_FPS, MIN_OUTPUT_FPS } from '@utils/constants';
+import { estimateManualFrames, getAutoFps, isManualFps } from '@utils/frame-rate';
 
 import type { ProfileCopyPathRecorder, ProfileOperationRecorder } from './conversion-profiler';
 
@@ -46,6 +47,10 @@ export interface BaseEncoderOptions {
   maxOutputBytes?: number | undefined;
   /** Source FPS / target FPS, sampled against presentation timestamps. */
   frameDecimation?: number | undefined;
+  /** Explicit upper target independent of nominal source FPS. */
+  manualFps?: number | undefined;
+  /** Absolute memory-pressure target for a manual cadence. */
+  pressureTargetFps?: number | undefined;
   /** Explicit minimum source-frame gap; never inferred from the cadence ratio. */
   minimumSourceFrameGap?: number | undefined;
   /** Additional critical-memory time cadence applied after normal frame selection. */
@@ -161,4 +166,46 @@ export function resolveCadencePolicy(
     minimumSourceFrameGap: explicitGap,
     pressureCadenceRatio: pressureRatio > frameDecimation ? pressureRatio : undefined,
   };
+}
+
+/** Build the shared cadence options for both main and worker routes. */
+export function resolveRequestedCadence(
+  sourceFps: number,
+  request: {
+    format: ConversionFormat;
+    quality: ConversionQuality;
+    forceDecimation?: number | undefined;
+    manualFps?: number | undefined;
+    memoryPressureCadenceRatio?: number | undefined;
+    memoryPressureTargetFps?: number | undefined;
+  }
+) {
+  const force = request.forceDecimation;
+  const manualFps = isManualFps(request.format, request.manualFps) ? request.manualFps : undefined;
+  const cadence = resolveCadencePolicy(
+    sourceFps,
+    manualFps ?? getAutoFps(request.format, request.quality),
+    force,
+    manualFps === undefined ? request.memoryPressureCadenceRatio : undefined
+  );
+  return {
+    ...cadence,
+    manualFps,
+    pressureTargetFps:
+      manualFps !== undefined &&
+      manualFps > MEMORY_PRESSURE_TARGET_FPS &&
+      request.memoryPressureTargetFps === MEMORY_PRESSURE_TARGET_FPS
+        ? MEMORY_PRESSURE_TARGET_FPS
+        : undefined,
+  };
+}
+
+export function estimateCadenceFrames(
+  totalFrames: number,
+  clipDurationMs: number,
+  { manualFps, frameDecimation, pressureCadenceRatio }: ReturnType<typeof resolveRequestedCadence>
+): number {
+  return manualFps !== undefined && Number.isFinite(clipDurationMs) && clipDurationMs > 0
+    ? estimateManualFrames(clipDurationMs / 1_000, manualFps)
+    : Math.max(1, Math.ceil(totalFrames / Math.max(frameDecimation, pressureCadenceRatio ?? 1)));
 }

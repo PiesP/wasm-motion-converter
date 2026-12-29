@@ -14,10 +14,15 @@ import { globalBufferPool } from '@services/buffer-pool';
 import { ConversionMemoryLimitError } from '@services/conversion-memory-limit-error';
 import type { ConversionProfileReport } from '@services/conversion-profiler';
 import { demuxVideo } from '@services/demuxer-service';
-import { type EncoderFrameCounts, resolveCadencePolicy } from '@services/encoder-common';
+import {
+  type EncoderFrameCounts,
+  estimateCadenceFrames,
+  resolveRequestedCadence,
+} from '@services/encoder-common';
 import { clearCanvasCache, resolveConversionDimensions } from '@services/frame-utils';
 import { encodeGif, type GifChunkSink } from '@services/gif-encoder-service';
 import { compileGifScalarModule } from '@services/gif-scalar-wasm';
+import { selectedDurationMs } from '@services/output-limits';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import {
   discardOwnedVp8Module,
@@ -29,11 +34,9 @@ import {
   BYTES_PER_MB,
   DEFAULT_FPS,
   DEMUX_MEMORY_BUDGET_BYTES,
-  GIF_TARGET_FPS,
   MEMORY_CRITICAL_RATIO,
   PROGRESS_PHASE,
   PROGRESS_PHASE_RANGES,
-  WEBP_TARGET_FPS,
   WORKER_MAX_MEMORY_MB,
   WORKER_MIN_MEMORY_MB,
 } from '@utils/constants';
@@ -402,18 +405,12 @@ export async function runWorkerPipeline(
     };
 
     if (options.format === 'gif') {
-      const gifCadence = resolveCadencePolicy(
-        sourceFps,
-        GIF_TARGET_FPS[options.quality],
-        options.forceDecimation,
-        options.memoryPressureCadenceRatio
-      );
+      const gifCadence = resolveRequestedCadence(sourceFps, options);
       const gifDecimation = gifCadence.frameDecimation;
-      estimatedOutputFrames = Math.max(
-        1,
-        Math.ceil(
-          demuxResult.totalFrames / Math.max(gifDecimation, gifCadence.pressureCadenceRatio ?? 1)
-        )
+      estimatedOutputFrames = estimateCadenceFrames(
+        demuxResult.totalFrames,
+        selectedDurationMs(demuxResult),
+        gifCadence
       );
       profiler?.setEncoderRoute('gif-worker');
 
@@ -433,9 +430,7 @@ export async function runWorkerPipeline(
           height: codedHeight,
           quality: options.quality,
           scale: options.scale,
-          frameDecimation: gifDecimation,
-          minimumSourceFrameGap: gifCadence.minimumSourceFrameGap,
-          pressureCadenceRatio: gifCadence.pressureCadenceRatio,
+          ...gifCadence,
           smartFrameSkip: options.smartFrameSkip,
           playCount: request.playCount,
           decimationMemoryCheck,
@@ -455,18 +450,12 @@ export async function runWorkerPipeline(
       );
       output = gifResult;
     } else {
-      const webpCadence = resolveCadencePolicy(
-        sourceFps,
-        WEBP_TARGET_FPS[options.quality],
-        options.forceDecimation,
-        options.memoryPressureCadenceRatio
-      );
+      const webpCadence = resolveRequestedCadence(sourceFps, options);
       const webpDecimation = webpCadence.frameDecimation;
-      estimatedOutputFrames = Math.max(
-        1,
-        Math.ceil(
-          demuxResult.totalFrames / Math.max(webpDecimation, webpCadence.pressureCadenceRatio ?? 1)
-        )
+      estimatedOutputFrames = estimateCadenceFrames(
+        demuxResult.totalFrames,
+        selectedDurationMs(demuxResult),
+        webpCadence
       );
       profiler?.setEncoderRoute('webp-owned-vp8');
 
@@ -489,9 +478,7 @@ export async function runWorkerPipeline(
             height: codedHeight,
             quality: options.quality,
             scale: options.scale,
-            frameDecimation: webpDecimation,
-            minimumSourceFrameGap: webpCadence.minimumSourceFrameGap,
-            pressureCadenceRatio: webpCadence.pressureCadenceRatio,
+            ...webpCadence,
             smartFrameSkip: options.smartFrameSkip,
             playCount: request.playCount,
             decimationMemoryCheck,

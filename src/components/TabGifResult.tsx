@@ -20,6 +20,14 @@ const TabGifResult: Component<{ result: ReturnType<typeof useTabGifResult> }> = 
         >
           <h2 class="break-all text-lg font-semibold">{result.name()}</h2>
           <p>{formatBytes(job().bytes, locale())}</p>
+          <Show when={complete() && result.requestedFps()}>
+            {(fps) => (
+              <dl class="flex flex-wrap items-center gap-2 text-sm text-text-secondary">
+                <dt>{t('fps.target')}</dt>
+                <dd data-result-requested-fps>{t('fps.value', { fps: fps() })}</dd>
+              </dl>
+            )}
+          </Show>
           <p role="status" data-testid="tab-gif-state">
             {t(
               job().phase === 'writing'

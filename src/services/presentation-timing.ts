@@ -16,11 +16,12 @@ export interface PresentationInterval {
 export function createPresentationSampler(
   sourceFps: number,
   decimation: number,
-  minimumSourceFrameGap = 1
+  minimumSourceFrameGap = 1,
+  targetFps?: number
 ) {
   const ratio = Number.isFinite(decimation) && decimation > 1 ? decimation : 1;
   const fps = Number.isFinite(sourceFps) && sourceFps > 0 ? sourceFps : 1;
-  const periodUs = (ratio * 1_000_000) / fps;
+  const periodUs = targetFps === undefined ? (ratio * 1_000_000) / fps : 1_000_000 / targetFps;
   const minimumFrameGap =
     Number.isSafeInteger(minimumSourceFrameGap) && minimumSourceFrameGap > 0
       ? minimumSourceFrameGap
@@ -31,7 +32,7 @@ export function createPresentationSampler(
   let lastSelectedFrame = Number.NEGATIVE_INFINITY;
 
   return (startUs: number, frameNumber: number): boolean => {
-    if (ratio === 1 && minimumFrameGap === 1) return true;
+    if (targetFps === undefined && ratio === 1 && minimumFrameGap === 1) return true;
     if (anchorUs === null) {
       anchorUs = startUs;
       nextBoundaryIndex = 1;
@@ -39,18 +40,24 @@ export function createPresentationSampler(
       lastSelectedFrame = frameNumber;
       return true;
     }
-    if (frameNumber - lastSelectedFrame < minimumFrameGap || startUs < nextBoundaryUs) {
+    // Container ticks may truncate to microseconds while the manual grid
+    // rounds. Anchor-relative subtraction can differ by one microsecond.
+    // On millisecond clocks (common in WebM), both the initial PTS
+    // and the current PTS may have been rounded to that coarser tick.
+    const tick = anchorUs % 1000 === 0 && startUs % 1000 === 0 ? 1000 : 1;
+    const gridTime = targetFps === undefined ? startUs : startUs + tick;
+    if (frameNumber - lastSelectedFrame < minimumFrameGap || gridTime < nextBoundaryUs) {
       return false;
     }
     lastSelectedFrame = frameNumber;
     nextBoundaryIndex = Math.max(
       nextBoundaryIndex + 1,
-      Math.floor((startUs - anchorUs) / periodUs) + 1
+      Math.floor((gridTime - anchorUs) / periodUs) + 1
     );
     nextBoundaryUs = anchorUs + Math.round(nextBoundaryIndex * periodUs);
     // A rounded microsecond PTS can equal the rounded boundary even when its
     // floating ratio is a fraction below the exact boundary.
-    while (nextBoundaryUs <= startUs) {
+    while (nextBoundaryUs <= gridTime) {
       nextBoundaryIndex++;
       nextBoundaryUs = anchorUs + Math.round(nextBoundaryIndex * periodUs);
     }

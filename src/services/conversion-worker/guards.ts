@@ -21,7 +21,8 @@ import {
 import { isOwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import { isOwnedVp8FailureKind, OWNED_VP8_FAILURE_CODES } from '@services/owned-vp8-errors';
 import { isConversionFormat, isConversionQuality, isSmartFrameSkipMode } from '@t/conversion-types';
-import { CONVERSION_MEMORY_BUDGET_BYTES } from '@utils/constants';
+import { CONVERSION_MEMORY_BUDGET_BYTES, MEMORY_PRESSURE_TARGET_FPS } from '@utils/constants';
+import { isManualFps } from '@utils/frame-rate';
 import { isPlayCount } from '@utils/playback-count';
 
 import type { WorkerRequest, WorkerResponse } from './types';
@@ -228,6 +229,11 @@ function isValidConversionOptions(options: unknown): options is Record<string, u
     typeof options.maxOutputBytes === 'number' &&
     Number.isFinite(options.maxOutputBytes) &&
     options.maxOutputBytes > 0 &&
+    (options.manualFps === undefined || isManualFps(options.format, options.manualFps)) &&
+    (options.memoryPressureTargetFps === undefined ||
+      (typeof options.manualFps === 'number' &&
+        options.manualFps > MEMORY_PRESSURE_TARGET_FPS &&
+        options.memoryPressureTargetFps === MEMORY_PRESSURE_TARGET_FPS)) &&
     (options.forceDecimation === undefined ||
       (isFinitePositive(options.forceDecimation) &&
         Number.isSafeInteger(options.forceDecimation))) &&

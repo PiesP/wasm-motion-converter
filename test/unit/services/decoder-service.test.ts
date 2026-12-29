@@ -460,6 +460,23 @@ describe('decoder-service', () => {
       globalBufferPool.release(pixels);
     };
 
+    it('rejects a sample limit and releases native frames when the observer stops decode', async () => {
+      vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+      const demux = deliveryDemux(5);
+      await expect(
+        decodeFrames(demux, {
+          width: 8,
+          height: 8,
+          onFrameAvailable: releasePixels,
+          onSourceTimestamp(timestamp) {
+            if (timestamp >= 100_000) throw new RangeError('sample limit');
+          },
+        })
+      ).rejects.toThrow('sample limit');
+      expect(FakeVideoFrame.instances.length).toBeGreaterThan(0);
+      for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+    });
+
     it('checks the current codec description on every conversion and recovers after rejection', async () => {
       vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
       const probe = vi
@@ -1113,6 +1130,47 @@ describe('decoder-service', () => {
         } finally {
           vi.useRealTimers();
         }
+      }
+    );
+
+    it.each(['off', 'low', 'medium', 'high', 'adaptive'] as const)(
+      'filters normal %s selections independently under manual rate memory pressure',
+      async (smartFrameSkip) => {
+        vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+        const timestamps = Array.from({ length: 120 }, (_, i) => Math.round((i * 1_000_000) / 120));
+        const chunks = timestamps.map((pts, i) =>
+          fixtureChunk(pts, i < 30 || i > 90 ? 40 : (i * 79) % 255, {
+            frameDuration: (timestamps[i + 1] ?? 1_000_000) - pts,
+          })
+        );
+        const demux = {
+          chunks,
+          config: { codec: 'vp09.00.10.08', codedWidth: 8, codedHeight: 8 },
+          duration: 1,
+          framerate: 30,
+          sourceTotalMs: 1_000,
+          totalFrames: 120,
+        };
+        const normal = collectDeliveredFrames();
+        const restricted = collectDeliveredFrames();
+        const options = { width: 8, height: 8, manualFps: 60, smartFrameSkip };
+        const baseline = await decodeFrames(demux, {
+          ...options,
+          onFrameAvailable: normal.onFrameAvailable,
+        });
+        const result = await decodeFrames(demux, {
+          ...options,
+          pressureTargetFps: 15,
+          onFrameAvailable: restricted.onFrameAvailable,
+        });
+        expect(baseline.presentationEndUs).toBe(1_000_000);
+        expect(result.presentationEndUs).toBe(1_000_000);
+        if (smartFrameSkip === 'off') expect(normal.frames).toHaveLength(60);
+        expect(restricted.frames.length).toBeGreaterThan(0);
+        expect(restricted.frames.length).toBeLessThan(normal.frames.length);
+        expect(normal.frames.map((frame) => frame.startUs)).toEqual(
+          expect.arrayContaining(restricted.frames.map((frame) => frame.startUs))
+        );
       }
     );
 

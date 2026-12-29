@@ -3,6 +3,7 @@
 
 import AppErrorFallback from '@components/AppErrorFallback';
 import AppUpdateNotice from '@components/AppUpdateNotice';
+import ClipAnalysis from '@components/ClipAnalysis';
 import ConfirmationModal from '@components/ConfirmationModal';
 import ExportLogsButton from '@components/ExportLogsButton';
 import FileDropzone from '@components/FileDropzone';
@@ -15,6 +16,7 @@ import StatusAlerts from '@components/StatusAlerts';
 import TabGifResult from '@components/TabGifResult';
 import VideoMetadataDisplay from '@components/VideoMetadataDisplay';
 import { reducedScale } from '@hooks/conversion-handlers/conversion-planning';
+import { useClipAnalysis } from '@hooks/use-clip-analysis';
 import { useConversionHandlers } from '@hooks/use-conversion-handlers';
 import { useLocale } from '@hooks/use-locale';
 import { useNetworkState } from '@hooks/use-network-state';
@@ -51,6 +53,7 @@ import type { TFunction, TranslationKey } from '@t/i18n-types';
 import { focusElementUnlessUserIsEditing } from '@utils/dom-utils';
 import { assessEnvironmentCapabilities } from '@utils/environment-capabilities';
 import { formatBytes } from '@utils/format-utils';
+import { withManualFps } from '@utils/frame-rate';
 import { logger } from '@utils/logger';
 import { isMemoryCritical } from '@utils/memory-monitor';
 import {
@@ -255,6 +258,17 @@ const App: Component = () => {
     () => appState() === 'analyzing' || appState() === 'converting' || appState() === 'cancelling'
   );
 
+  const clipAnalysis = useClipAnalysis(
+    isBusy,
+    () => prepareTrimSubmission?.() ?? true,
+    tabGifSelected
+  );
+  const startConversion = () =>
+    clipAnalysis.beforeConversion(() => {
+      void handleConvert().catch((error) =>
+        logger.error('general', 'Conversion failed', { error: getErrorMessage(error) })
+      );
+    });
   // Metadata summary for dropzone card: "1920×1080 · 0:12 · 30fps · 18.4 MB"
   const metadataSummary = createMemo(() => {
     const meta = videoMetadata();
@@ -287,11 +301,7 @@ const App: Component = () => {
 
     if (memoryWarning() && appState() !== 'converting') {
       setMemoryWarning(false);
-      handleConvert().catch((error) => {
-        logger.error('general', 'Conversion failed after memory reduction', {
-          error: getErrorMessage(error),
-        });
-      });
+      startConversion();
     }
   };
 
@@ -306,11 +316,7 @@ const App: Component = () => {
       return;
     }
 
-    handleConvert().catch((error) => {
-      logger.error('general', 'Conversion failed', {
-        error: getErrorMessage(error),
-      });
-    });
+    startConversion();
   };
 
   const clearResultsForReload = (): void => {
@@ -320,7 +326,7 @@ const App: Component = () => {
   };
 
   const retryWithCurrentTrim = (): void => {
-    if (!tabGifOccupied() && prepareOutputSettings()) handleRetry();
+    if (!tabGifOccupied() && prepareOutputSettings()) clipAnalysis.beforeConversion(handleRetry);
   };
 
   const selectNewFile = (): void => {
@@ -428,7 +434,14 @@ const App: Component = () => {
                           : 'dropzone.cancelConversion'
                       )
                 }
-                onFileSelected={handleFileSelected}
+                onFileSelected={(file) =>
+                  clipAnalysis.beforeConversion(() => {
+                    void handleFileSelected(file);
+                  })
+                }
+                onTrimEdit={clipAnalysis.cancel}
+                stepFrame={clipAnalysis.stepFrame}
+                candidateEnd={clipAnalysis.candidateEnd()}
                 previewUrl={videoPreviewUrl()}
                 progress={dropzoneStatus()?.progress}
                 busy={dropzoneStatus()?.busy}
@@ -462,6 +475,7 @@ const App: Component = () => {
 
               {/* Video metadata: shown below dropzone when file selected but not converting */}
               <Show when={inputFile() && videoMetadata() && !isBusy()}>
+                <ClipAnalysis analysis={clipAnalysis} />
                 <VideoMetadataDisplay
                   fileName={inputFile()!.name}
                   fileSize={inputFile()!.size}
@@ -485,6 +499,9 @@ const App: Component = () => {
                 onConvert={handleConvertWithMemoryCheck}
                 onFormatChange={(format) =>
                   setConversionSettings({ ...conversionSettings(), format })
+                }
+                onFpsChange={(fps) =>
+                  setConversionSettings((settings) => withManualFps(settings, fps))
                 }
                 onQualityChange={(quality) =>
                   setConversionSettings({ ...conversionSettings(), quality })

@@ -63,6 +63,9 @@ const MemoryWarning: Component<MemoryWarningProps> = (props) => {
             <p>{warningMessage()}</p>
             <Show when={!local.isDuringConversion}>
               <p>{t('memory.recommendation')}</p>
+              <Show when={local.onReduceSettings}>
+                <p>{t('memory.reduceSettingsHint')}</p>
+              </Show>
             </Show>
           </div>
 

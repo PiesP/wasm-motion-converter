@@ -183,7 +183,7 @@ describe('TrimSelector localized summary', () => {
       container
     );
     const end = container.querySelector<HTMLInputElement>('#trim-end-input')!;
-    expect(end.value).toBe('0:10.0');
+    expect(end.value).toBe('0:09.96');
     end.focus();
     end.blur();
     expect(end.getAttribute('aria-invalid')).toBeNull();
@@ -222,8 +222,8 @@ describe('TrimSelector localized summary', () => {
     );
     const start = container.querySelector<HTMLInputElement>('#trim-start-input')!;
     const end = container.querySelector<HTMLInputElement>('#trim-end-input')!;
-    expect(start.value).toBe('0:02.0');
-    expect(end.value).toBe('0:09.0');
+    expect(start.value).toBe('0:02.04');
+    expect(end.value).toBe('0:08.96');
     start.focus();
     start.blur();
     end.focus();
@@ -231,6 +231,93 @@ describe('TrimSelector localized summary', () => {
     expect(prepare?.()).toBe(true);
     expect(onChange).not.toHaveBeenCalled();
     dispose();
+  });
+
+  it('steps between source timestamps, allows a single frame, and seeks inside its end', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const [range, setRange] = createSignal<[number, number]>([8.258266, 8.2916]);
+    const onSeek = vi.fn();
+    const stepFrame = vi.fn().mockResolvedValue(8.274933);
+    const dispose = render(
+      () => (
+        <TrimSelector
+          duration={10}
+          trimStart={range()[0]}
+          trimEnd={range()[1]}
+          onChange={(start, end) => setRange([start, end])}
+          onSeek={onSeek}
+          stepFrame={stepFrame}
+        />
+      ),
+      container
+    );
+    try {
+      const end = container.querySelector<HTMLInputElement>('#trim-end-input')!;
+      const step = container.querySelector<HTMLButtonElement>(
+        '[data-testid="trim-end-frame-previous"]'
+      )!;
+      end.focus();
+      end.value = 'invalid';
+      end.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      step.click();
+      expect(stepFrame).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(end);
+      end.value = '8.2916';
+      end.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      step.click();
+      await vi.waitFor(() => expect(end.value).toBe('0:08.274933'));
+      expect(range()).toEqual([8.258266, 8.274933]);
+      expect(onSeek).toHaveBeenLastCalledWith(8.274932);
+      expect(stepFrame).toHaveBeenCalledWith('end', -1, expect.any(AbortSignal));
+    } finally {
+      dispose();
+      container.remove();
+    }
+  });
+
+  it('aborts a step on a new draft and ignores its late result', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    let resolveStep!: (value: number) => void;
+    let stepSignal: AbortSignal | undefined;
+    const onChange = vi.fn();
+    const dispose = render(
+      () => (
+        <TrimSelector
+          duration={10}
+          trimStart={2}
+          trimEnd={8}
+          onChange={onChange}
+          stepFrame={(_boundary, _direction, signal) => {
+            stepSignal = signal;
+            return new Promise<number>((resolve) => {
+              resolveStep = resolve;
+            });
+          }}
+        />
+      ),
+      container
+    );
+    try {
+      const step = container.querySelector<HTMLButtonElement>(
+        '[data-testid="trim-start-frame-next"]'
+      )!;
+      step.click();
+      expect(stepSignal?.aborted).toBe(false);
+      const start = container.querySelector<HTMLInputElement>('#trim-start-input')!;
+      start.focus();
+      start.value = '2.031';
+      start.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      expect(stepSignal?.aborted).toBe(true);
+      resolveStep(2.016667);
+      await Promise.resolve();
+      expect(start.value).toBe('2.031');
+      expect(onChange).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+      container.remove();
+    }
   });
 
   it('supports standard slider keys and seeks to the adjusted boundary', () => {
