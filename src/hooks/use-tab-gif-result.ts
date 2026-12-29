@@ -9,6 +9,7 @@ import {
   showConfirmation,
 } from '@stores/confirmation-store';
 import type { TFunction } from '@t/i18n-types';
+import { getAutoFps } from '@utils/frame-rate';
 import { resultDownloadName } from '@utils/result-download';
 import { batch, createSignal, onCleanup, onMount } from 'solid-js';
 
@@ -19,6 +20,7 @@ export function useTabGifResult(t: TFunction) {
   const [enabled, setEnabled] = createSignal(false);
   const [job, setJob] = createSignal<GifJob>();
   const [name, setName] = createSignal('');
+  const [requestedFps, setRequestedFps] = createSignal<number>();
   const [busy, setBusy] = createSignal(false);
   const [prepared, setPrepared] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
@@ -39,6 +41,7 @@ export function useTabGifResult(t: TFunction) {
       setFailed(false);
       setDispatched(false);
       setName('');
+      setRequestedFps(undefined);
     });
   };
 
@@ -53,7 +56,10 @@ export function useTabGifResult(t: TFunction) {
   };
   onMount(() => {
     const openSession = () =>
-      createGifDocumentResult((sourceName) => setName(resultDownloadName(sourceName, 'image/gif')));
+      createGifDocumentResult((sourceName, { manualFps, quality }) => {
+        setName(resultDownloadName(sourceName, 'image/gif'));
+        setRequestedFps(manualFps ?? getAutoFps('gif', quality));
+      });
     session = openSession();
     const restore = (event: PageTransitionEvent) => {
       if (event.persisted && !session) session = openSession();
@@ -202,6 +208,7 @@ export function useTabGifResult(t: TFunction) {
     setEnabled,
     job,
     name,
+    requestedFps,
     busy,
     prepared,
     failed,

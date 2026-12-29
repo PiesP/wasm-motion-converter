@@ -39,6 +39,18 @@ describe('isWorkerRequest', () => {
     expect(isWorkerResponse({ type: 'persisted', requestId: 'r', bytes: 0 })).toBe(false);
   });
 
+  it('accepts a validated manual frame rate and rejects impossible format and pressure choices', () => {
+    const accepts = (options: Record<string, unknown>) =>
+      isWorkerRequest({ ...validStart, options: { ...validStart.options, ...options } });
+    expect(accepts({ manualFps: 60, memoryPressureTargetFps: 15 })).toBe(true);
+    expect(accepts({ format: 'gif', manualFps: 15 })).toBe(true);
+    expect(accepts({ format: 'gif', manualFps: 60 })).toBe(false);
+    expect(accepts({ manualFps: '60' })).toBe(false);
+    expect(accepts({ manualFps: 59.94 })).toBe(false);
+    expect(accepts({ memoryPressureTargetFps: 15 })).toBe(false);
+    expect(accepts({ manualFps: 60, memoryPressureTargetFps: 30 })).toBe(false);
+  });
+
   const validAbort = {
     type: 'abort',
     requestId: 'req-456',

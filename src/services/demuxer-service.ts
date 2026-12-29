@@ -25,7 +25,7 @@ import {
   ENCODED_PACKET_BUDGET_BYTES,
 } from '@utils/constants';
 import { logger } from '@utils/logger';
-import { getTrimmedDurationSeconds } from '@utils/trim-time';
+import { getTrimmedDurationSeconds, secondsToMicroseconds } from '@utils/trim-time';
 
 import { fingerprintOwnedDemuxSource } from './owned-demux-index-snapshot';
 
@@ -165,14 +165,19 @@ export async function demuxVideo(
       throw new Error('Half-scale GIF source geometry differs from the owned demux track');
     }
     const safeFramerate = Number.isFinite(framerate) && framerate > 0 ? framerate : DEFAULT_FPS;
-    const trimmedDuration = getTrimmedDurationSeconds(duration, request.trimStart, request.trimEnd);
+    const trimStartUs = secondsToMicroseconds(request.trimStart);
+    const trimEndUs = secondsToMicroseconds(request.trimEnd);
+    if (request.trimEnd > 0 && trimEndUs <= trimStartUs)
+      throw new RangeError('Trim range has no presentation time');
+    const trimStart = trimStartUs / 1_000_000;
+    const trimmedDuration = getTrimmedDurationSeconds(duration, trimStart, trimEndUs / 1_000_000);
     const estimatedTotalFrames = Math.max(1, Math.round(trimmedDuration * safeFramerate));
 
     // The caller-owned original ArrayBuffer is reported separately. Only incremental
     // parser, range-read, packet, and WebCodecs queue allocations spend this reserve.
     const inputBufferBytes = inputSource instanceof Blob ? 0 : inputSource.byteLength;
     const { wasmCapacityBytes } = session.transferStats;
-    const seekWorkspaceBytes = request.trimStart > 0 ? session.seekWorkspaceBytes : 0;
+    const seekWorkspaceBytes = trimStartUs > 0 ? session.seekWorkspaceBytes : 0;
     const descriptionReserveBytes = Math.max(
       2 * track.description.byteLength,
       track.description.byteLength + configDescriptionBytes
@@ -205,8 +210,7 @@ export async function demuxVideo(
 
     // A nonzero trim begins at the latest verified presentation-time key at or
     // before the requested boundary; earlier packets remain decoder preroll.
-    const startIndex =
-      request.trimStart > 0 ? await session.findVerifiedKey(request.trimStart, signal) : 0;
+    const startIndex = trimStartUs > 0 ? await session.findVerifiedKey(trimStart, signal) : 0;
     if (startIndex === null) throw new Error('No decodable packets found in input buffer');
     signal?.throwIfAborted();
     onPrepared?.(estimatedTotalFrames);
@@ -322,8 +326,8 @@ export async function demuxVideo(
       indexSnapshotBytes,
       inputBufferBytes,
       framerate,
-      trimStartUs: request.trimStart * 1_000_000,
-      ...(request.trimEnd > 0 ? { trimEndUs: request.trimEnd * 1_000_000 } : {}),
+      trimStartUs,
+      ...(trimEndUs > 0 ? { trimEndUs } : {}),
       rotation,
       dispose,
     };

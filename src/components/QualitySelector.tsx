@@ -7,7 +7,7 @@ import {
   type ConversionFormat,
   type ConversionQuality,
 } from '@t/conversion-types';
-import { GIF_TARGET_FPS, WEBP_TARGET_FPS } from '@utils/constants';
+import { getAutoFps } from '@utils/frame-rate';
 import type { Component } from 'solid-js';
 import { createMemo, splitProps } from 'solid-js';
 
@@ -26,20 +26,30 @@ interface QualitySelectorProps {
   onChange: (quality: ConversionQuality) => void;
   disabled?: boolean | undefined;
   tooltip?: string | undefined;
+  manualFps?: number | undefined;
 }
 
 const QualitySelector: Component<QualitySelectorProps> = (props) => {
   const { t } = useLocale();
-  const [local] = splitProps(props, ['format', 'value', 'onChange', 'disabled', 'tooltip']);
+  const [local] = splitProps(props, [
+    'format',
+    'value',
+    'onChange',
+    'disabled',
+    'tooltip',
+    'manualFps',
+  ]);
 
-  const targetFps = (quality: ConversionQuality): number =>
-    local.format === 'gif' ? GIF_TARGET_FPS[quality] : WEBP_TARGET_FPS[quality];
+  const targetFps = (quality: ConversionQuality): number => getAutoFps(local.format, quality);
 
   const QUALITY_OPTIONS = createMemo<OptionSelectorOption<ConversionQuality>[]>(() =>
     CONVERSION_QUALITIES.map((value) => ({
       value,
       label: t(QUALITY_LABEL_KEYS[value][0]),
-      description: t(QUALITY_LABEL_KEYS[value][1], { fps: targetFps(value) }),
+      description:
+        local.manualFps === undefined
+          ? t(QUALITY_LABEL_KEYS[value][1], { fps: targetFps(value) })
+          : undefined,
     }))
   );
 

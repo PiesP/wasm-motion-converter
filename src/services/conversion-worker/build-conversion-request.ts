@@ -43,7 +43,7 @@ function toPrecomputedVideoMetadata(
 /**
  * Build the request consumed by both the Worker and its main-thread fallback.
  *
- * An omitted forceDecimation means "use the format's automatic target FPS".
+ * An omitted forceDecimation leaves the manual or preset cadence in effect.
  * It must not be normalized to 1 here: 1 is an explicit keep-every-frame
  * override and can be unsafe for high-resolution conversions.
  */
@@ -83,7 +83,11 @@ export function buildConversionRequest(
     maxMemoryMB,
     ...outputLimits,
     forceDecimation: options.forceDecimation,
+    ...(options.manualFps === undefined ? {} : { manualFps: options.manualFps }),
     memoryPressureCadenceRatio: options.memoryPressureCadenceRatio,
+    ...(options.memoryPressureTargetFps === undefined
+      ? {}
+      : { memoryPressureTargetFps: options.memoryPressureTargetFps }),
     smartFrameSkip: options.smartFrameSkip ?? 'off',
     ...(options.playCount === undefined ? {} : { playCount: resolvePlayCount(options.playCount) }),
   };

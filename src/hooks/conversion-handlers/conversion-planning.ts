@@ -19,11 +19,10 @@ import {
   DEFAULT_FPS,
   FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
   GIF_CHUNK_STORE_MAX_BYTES,
-  GIF_TARGET_FPS,
-  WEBP_TARGET_FPS,
 } from '@utils/constants';
+import { estimateManualFrames, getManualFps, getTargetFps } from '@utils/frame-rate';
 import { estimateOutputBytes } from '@utils/memory-monitor';
-import { getTrimmedDurationSeconds } from '@utils/trim-time';
+import { getTrimmedDurationSeconds, normalizeTrimSeconds } from '@utils/trim-time';
 
 export interface ConversionMemoryPlan {
   estimatedFrames: number;
@@ -47,20 +46,17 @@ export function buildConversionMemoryPlan(
     Number.isFinite(metadata.framerate) && metadata.framerate > 0
       ? metadata.framerate
       : DEFAULT_FPS;
-  const targetFps =
-    settings.format === 'gif'
-      ? GIF_TARGET_FPS[settings.quality]
-      : WEBP_TARGET_FPS[settings.quality];
+  const targetFps = getTargetFps(settings);
+  const duration = getTrimmedDurationSeconds(
+    metadata.duration,
+    settings.trimStart,
+    settings.trimEnd
+  );
   const estimatedFrames =
-    Number.isFinite(metadata.duration) && metadata.duration > 0
-      ? Math.max(
-          1,
-          Math.ceil(
-            (getTrimmedDurationSeconds(metadata.duration, settings.trimStart, settings.trimEnd) *
-              sourceFps) /
-              calcAutoDecimation(sourceFps, targetFps)
-          )
-        )
+    duration > 0
+      ? getManualFps(settings) !== undefined
+        ? estimateManualFrames(duration, targetFps)
+        : Math.max(1, Math.ceil((duration * sourceFps) / calcAutoDecimation(sourceFps, targetFps)))
       : 300;
 
   return {
@@ -76,6 +72,18 @@ export function buildConversionMemoryPlan(
 export function reducedScale(scale: ConversionSettings['scale'], metadata: VideoMetadata | null) {
   if (!metadata && typeof scale === 'string') return scale;
   return resolveScale(scale, metadata) > 0.5 ? 0.5 : scale;
+}
+
+/** Display the source-limited estimate while reserving the full manual grid for VFR bursts. */
+export function estimatedOutputFrames(metadata: VideoMetadata, settings: ConversionSettings) {
+  const duration = getTrimmedDurationSeconds(
+    metadata.duration,
+    settings.trimStart,
+    settings.trimEnd
+  );
+  if (!(duration > 0 && Number.isFinite(metadata.framerate) && metadata.framerate > 0))
+    return undefined;
+  return estimateManualFrames(duration, Math.min(metadata.framerate, getTargetFps(settings)));
 }
 
 // An estimate can suggest a smaller job, but cannot establish a limit violation.
@@ -145,7 +153,8 @@ export function resolveMemoryPressureDecimation(
 export function serializeConversionInputs(
   metadata: VideoMetadata | null,
   memoryPressureCadenceRatio: number | undefined,
-  settings: ConversionSettings
+  settings: ConversionSettings,
+  memoryPressureTargetFps?: number
 ): {
   serializedConfig: SerializedDecoderConfig | null;
   serializedOptions: SerializedConversionOptions;
@@ -162,9 +171,11 @@ export function serializeConversionInputs(
       format: settings.format,
       quality: settings.quality,
       fps,
+      manualFps: getManualFps(settings),
+      ...(memoryPressureTargetFps === undefined ? {} : { memoryPressureTargetFps }),
       scale: resolveScale(settings.scale, metadata),
-      trimStart: settings.trimStart > 0 ? settings.trimStart : 0,
-      trimEnd: settings.trimEnd > 0 ? settings.trimEnd : 0,
+      trimStart: settings.trimStart > 0 ? normalizeTrimSeconds(settings.trimStart) : 0,
+      trimEnd: settings.trimEnd > 0 ? normalizeTrimSeconds(settings.trimEnd) : 0,
       maxFrames: outputLimits.maxFrames,
       maxOutputBytes: outputLimits.maxOutputBytes,
       memoryPressureCadenceRatio:

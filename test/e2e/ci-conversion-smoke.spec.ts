@@ -31,7 +31,7 @@ test('a future settings record survives app startup and a visible edit', async (
     if (message.type() === 'error') browserErrors.push(message.text());
   });
   const futureRecord = JSON.stringify({
-    __schemaVersion: 4,
+    __schemaVersion: 5,
     format: 'gif',
     quality: 'high',
     scale: 1,
@@ -316,6 +316,97 @@ test('sharing settings preserve the selected format and clip and allow manual ch
   await expect(page.locator('input[name="scale"][value="0.5"]')).toBeChecked();
   await expect(page.locator('input[name="format"][value="webp"]')).toBeChecked();
   expect(browserErrors).toEqual([]);
+});
+
+test('keeps manual FPS independent across format, quality, sharing and reload', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await setFormat(page, 'webp');
+  await page.getByTestId('advanced-settings').locator('summary').click();
+  const rate = page.getByTestId('frame-rate-select');
+  await rate.selectOption('60');
+  await setQuality(page, 'high');
+  await expect(rate).toHaveValue('60');
+  await setFormat(page, 'gif');
+  await expect(rate).toHaveValue('');
+  await expect(rate.locator('option[value="60"]')).toHaveCount(0);
+  await rate.selectOption('15');
+  await setFormat(page, 'webp');
+  await expect(rate).toHaveValue('60');
+  await page.getByTestId('sharing-settings').locator('summary').click();
+  await page.getByTestId('sharing-settings-button').click();
+  await expect(rate).toHaveValue('60');
+  await expect
+    .poll(() =>
+      page.evaluate(() => JSON.parse(localStorage.getItem('conversion-settings') ?? '{}'))
+    )
+    .toMatchObject({ quality: 'low', gifFps: 15, webpFps: 60 });
+  await page.reload();
+  await page.getByTestId('advanced-settings').locator('summary').click();
+  await expect(rate).toHaveValue('60');
+  await rate.focus();
+  await rate.press('Home');
+  await expect(rate).toHaveValue('');
+  await setFormat(page, 'gif');
+  await expect(rate).toHaveValue('15');
+});
+
+test('downloads one second of distinct WebP frames at manual 30 and 60 fps', async ({ page }) => {
+  await page.goto('/');
+  await injectTestFile(page, 'test-video-ci-marked-60fps.mp4');
+  await setFormat(page, 'webp');
+  await setQuality(page, 'low');
+  await setScale(page, '100%');
+  await setSmartFrameSkip(page, 'off');
+  const rate = page.getByTestId('frame-rate-select');
+  for (const [target, step, allowedHolds] of [
+    [30, 2, [33, 34]],
+    [60, 1, [16, 17]],
+  ] as const) {
+    await rate.selectOption(String(target));
+    await clickConvert(page);
+    expect(await waitForConversionComplete(page)).toBe('done');
+    const output = await downloadResult(page);
+    const frames = await page.evaluate(async (encoded) => {
+      const decoder = new ImageDecoder({ data: Uint8Array.from(encoded), type: 'image/webp' });
+      const canvas = new OffscreenCanvas(96, 64);
+      const context = canvas.getContext('2d', { willReadFrequently: true })!;
+      const frames: { duration: number | null; red: number }[] = [];
+      try {
+        await decoder.tracks.ready;
+        const track = decoder.tracks.selectedTrack!;
+        for (let frameIndex = 0; frameIndex < track.frameCount; frameIndex++) {
+          const { image } = await decoder.decode({ frameIndex });
+          try {
+            context.drawImage(image, 0, 0);
+            frames.push({
+              duration: image.duration,
+              red: context.getImageData(48, 32, 1, 1).data[0]!,
+            });
+          } finally {
+            image.close();
+          }
+        }
+      } finally {
+        decoder.close();
+      }
+      return frames;
+    }, Array.from(output));
+    expect(frames).toHaveLength(target);
+    expect(frames.reduce((sum, frame) => sum + (frame.duration ?? 0), 0)).toBe(1_000_000);
+    frames.forEach(({ duration, red }, index) => {
+      expect(allowedHolds as readonly number[]).toContain((duration ?? 0) / 1000);
+      const sourceMarker = (((index * step * 79) % 220) * 255) / 219;
+      expect(Math.abs(red - sourceMarker)).toBeLessThan(10);
+    });
+    await expect(page.locator('[data-result-requested-fps]')).toContainText(String(target));
+  }
+  await setQuality(page, 'high');
+  await expect(rate).toHaveValue('60');
+  await rate.selectOption('30');
+  await expect(page.locator('[data-result-requested-fps]')).toContainText('60');
 });
 
 test.describe('CI codec smoke', () => {

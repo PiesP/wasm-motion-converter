@@ -125,7 +125,7 @@ describe('conversion-settings-store', () => {
 
     expect(window.localStorage.setItem).toHaveBeenCalledWith(
       STORAGE_KEY,
-      JSON.stringify({ __schemaVersion: 3, ...settings })
+      JSON.stringify({ __schemaVersion: 4, ...settings })
     );
   });
 
@@ -402,7 +402,7 @@ describe('conversion-settings-store', () => {
     const savedJson = localStorageStore[STORAGE_KEY]!;
     const parsed = JSON.parse(savedJson);
     expect(parsed).toEqual({
-      __schemaVersion: 3,
+      __schemaVersion: 4,
       format: 'webp',
       quality: 'high',
       scale: 1.0,
@@ -422,6 +422,27 @@ describe('conversion-settings-store', () => {
       'trimEnd',
       'trimStart',
     ]);
+  });
+
+  it('migrates v3 settings to Auto and persists separate manual choices in v4', async () => {
+    const legacy = makeTestSettings({ quality: 'low', playCount: 4 });
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...legacy, __schemaVersion: 3 }));
+    const { conversionSettings, saveConversionSettings } = await importFreshSettingsStore();
+    expect(conversionSettings()).toEqual(legacy);
+    saveConversionSettings({ ...legacy, gifFps: 15, webpFps: 60 });
+    const reloaded = await importFreshSettingsStore();
+    expect(reloaded.conversionSettings()).toEqual({ ...legacy, gifFps: 15, webpFps: 60 });
+    expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? '{}').__schemaVersion).toBe(4);
+  });
+
+  it('discards unsupported frame rates without discarding unrelated settings', async () => {
+    const settings = makeTestSettings({ format: 'gif', quality: 'low', playCount: 4 });
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...settings, __schemaVersion: 4, gifFps: 60, webpFps: '60' })
+    );
+    const { conversionSettings } = await importFreshSettingsStore();
+    expect(conversionSettings()).toEqual(settings);
   });
 
   // ── Malformed input (runtime validation hardening) ────────────────
@@ -522,7 +543,7 @@ describe('conversion-settings-store', () => {
     it('does not overwrite a future version written after an older tab loaded', async () => {
       const olderTab = await importFreshSettingsStore();
       const futureRecord = JSON.stringify({
-        __schemaVersion: 4,
+        __schemaVersion: 5,
         ...makeTestSettings(),
         futureEncoderOption: { mode: 'new' },
       });
@@ -547,7 +568,7 @@ describe('conversion-settings-store', () => {
       queueSpy.mockRestore();
       expect(queued).toHaveLength(1);
       const futureRecord = JSON.stringify({
-        __schemaVersion: 4,
+        __schemaVersion: 5,
         ...makeTestSettings(),
         futureEncoderOption: { mode: 'new' },
       });
@@ -578,7 +599,7 @@ describe('conversion-settings-store', () => {
       store.saveConversionSettings(makeTestSettings());
       expect(store.conversionSettingsPersistenceStatus()).toBe('writable');
       expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? '{}')).toMatchObject({
-        __schemaVersion: 3,
+        __schemaVersion: 4,
         quality: 'high',
       });
     });
@@ -588,9 +609,9 @@ describe('conversion-settings-store', () => {
       const store = await importFreshSettingsStore();
       expect(store.conversionSettingsPersistenceStatus()).toBe('writable');
       store.saveConversionSettings(makeTestSettings());
-      expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? '{}').__schemaVersion).toBe(3);
+      expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? '{}').__schemaVersion).toBe(4);
 
-      const futureRecord = JSON.stringify({ __schemaVersion: 4, format: 'unknown-new-format' });
+      const futureRecord = JSON.stringify({ __schemaVersion: 5, format: 'unknown-new-format' });
       window.localStorage.setItem(STORAGE_KEY, futureRecord);
       store.saveConversionSettings(makeTestSettings());
       expect(window.localStorage.getItem(STORAGE_KEY)).toBe(futureRecord);

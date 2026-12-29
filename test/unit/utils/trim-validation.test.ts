@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-import { clampToStep, formatTimePrecise, isFullDuration, parseTimeInput } from '@utils/trim-time';
+import {
+  clampToStep,
+  formatTimePrecise,
+  isFullDuration,
+  normalizeTrimSeconds,
+  parseTimeInput,
+  secondsToMicroseconds,
+} from '@utils/trim-time';
 import { describe, expect, it } from 'vite-plus/test';
 
 describe('trim time helpers', () => {
@@ -28,6 +35,9 @@ describe('trim time helpers', () => {
     [5.5, '0:05.5'],
     [65.3, '1:05.3'],
     [3661.2, '1:01:01.2'],
+    [8.274933, '0:08.274933'],
+    [59.999999, '0:59.999999'],
+    [59.9999999, '1:00.0'],
     [-1, '0:00.0'],
   ])('formats %s seconds precisely', (seconds, expected) => {
     expect(formatTimePrecise(seconds)).toBe(expected);
@@ -44,6 +54,15 @@ describe('trim time helpers', () => {
     ['  1:30  ', 90],
   ])('parses %j as %s seconds', (input, expected) => {
     expect(parseTimeInput(input)).toBe(expected);
+  });
+
+  it('round-trips marked source intervals in integer microseconds', () => {
+    for (const microseconds of [1, 16833, 4266667, 8274933, 16200000001]) {
+      const seconds = microseconds / 1_000_000;
+      expect(secondsToMicroseconds(seconds)).toBe(microseconds);
+      expect(normalizeTrimSeconds(seconds)).toBe(seconds);
+      expect(parseTimeInput(formatTimePrecise(seconds))).toBe(seconds);
+    }
   });
 
   it.each([

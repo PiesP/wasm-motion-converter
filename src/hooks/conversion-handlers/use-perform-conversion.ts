@@ -62,10 +62,11 @@ import {
   classifyConversionError,
   isKnownConversionErrorCode,
 } from '@utils/classify-conversion-error';
-import { WORKER_MAX_MEMORY_MB } from '@utils/constants';
+import { MEMORY_PRESSURE_TARGET_FPS, WORKER_MAX_MEMORY_MB } from '@utils/constants';
 import { focusElementUnlessUserIsEditing, focusPrimaryErrorAction } from '@utils/dom-utils';
 import { validateVideoDuration } from '@utils/file-validation';
 import { createId, formatBytes } from '@utils/format-utils';
+import { getManualFps } from '@utils/frame-rate';
 import { logger } from '@utils/logger';
 import { checkMemoryForConversion, getMemoryUsageMB } from '@utils/memory-monitor';
 import { batch } from 'solid-js';
@@ -312,7 +313,7 @@ async function performConversion(
 
     runtime.startMemoryMonitoring();
 
-    const memoryPressureCadenceRatio = runMemoryCheck(metadata, settings);
+    const memoryPressure = runMemoryCheck(metadata, settings);
 
     if (signal.aborted) {
       throw new DOMException('Cancelled', 'AbortError');
@@ -321,8 +322,9 @@ async function performConversion(
     const progressCallback = createProgressCallback(isActive, runtime, t);
     const { serializedConfig, serializedOptions } = serializeConversionInputs(
       metadata,
-      memoryPressureCadenceRatio,
-      settings
+      memoryPressure?.ratio,
+      settings,
+      memoryPressure?.targetFps
     );
     const sourceDimensions = serializedConfig
       ? resolveConversionDimensions(serializedConfig, serializedOptions)
@@ -381,7 +383,7 @@ async function performConversion(
 function runMemoryCheck(
   metadata: VideoMetadata | null,
   settings: ConversionSettings
-): number | undefined {
+): { ratio?: number | undefined; targetFps?: number | undefined } | undefined {
   const plan = buildConversionMemoryPlan(metadata, settings);
   if (!plan) return undefined;
 
@@ -400,7 +402,19 @@ function runMemoryCheck(
     estFrames: plan.estimatedFrames,
   });
 
-  // Broader forecasts are advisory. Preserve the existing high/full cadence policy.
+  const manualFps = getManualFps(settings);
+  if (manualFps !== undefined) {
+    if (memCheck.level === 'critical' && manualFps > MEMORY_PRESSURE_TARGET_FPS) {
+      logger.warn('conversion', 'Restricting manual cadence due to memory pressure', {
+        manualFps,
+        targetFps: MEMORY_PRESSURE_TARGET_FPS,
+      });
+      return { targetFps: MEMORY_PRESSURE_TARGET_FPS };
+    }
+    return undefined;
+  }
+
+  // Preserve the existing high/full cadence policy for Auto.
   if (settings.quality !== 'high' || settings.scale !== 1) return undefined;
   const memoryPressureCadenceRatio = resolveMemoryPressureDecimation(plan, memCheck.level);
   if (memoryPressureCadenceRatio !== undefined) {
@@ -411,7 +425,7 @@ function runMemoryCheck(
     });
   }
 
-  return memoryPressureCadenceRatio;
+  return { ratio: memoryPressureCadenceRatio };
 }
 
 function createProgressCallback(
@@ -702,8 +716,7 @@ export function handleReset(runtime: ConversionRuntimeController): void {
 
   batch(() => {
     setVideoMetadata(null);
-    // NOTE: conversion settings are intentionally preserved so the user's
-    // format/quality/scale/trim/smartFrameSkip choices survive a file change.
+    // Output choices survive a file change. The new file starts untrimmed.
     // Only file-related state is cleared here.
     setAppState('idle');
   });

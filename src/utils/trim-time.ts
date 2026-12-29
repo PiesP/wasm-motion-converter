@@ -3,6 +3,21 @@
 
 export const TRIM_END_FULL_DURATION = 0;
 export const TRIM_STEP = 0.1;
+export const MICROSECONDS_PER_SECOND = 1_000_000;
+export type TrimBoundary = 'start' | 'end';
+export type StepTrimFrame = (
+  boundary: TrimBoundary,
+  direction: -1 | 1,
+  signal: AbortSignal
+) => Promise<number | null>;
+
+export function secondsToMicroseconds(seconds: number): number {
+  return Math.round(seconds * MICROSECONDS_PER_SECOND);
+}
+
+export function normalizeTrimSeconds(seconds: number): number {
+  return secondsToMicroseconds(seconds) / MICROSECONDS_PER_SECOND;
+}
 
 export function isFullDuration(trimEnd: number): boolean {
   return trimEnd === TRIM_END_FULL_DURATION;
@@ -28,11 +43,13 @@ export function getTrimmedDurationSeconds(
 }
 
 export function formatTimePrecise(seconds: number): string {
-  const safeSeconds = Math.max(0, seconds);
-  const hours = Math.floor(safeSeconds / 3600);
-  const minutes = Math.floor((safeSeconds % 3600) / 60);
-  const remainingSeconds = safeSeconds % 60;
-  const secondsText = remainingSeconds.toFixed(1).padStart(4, '0');
+  const totalUs = Number.isFinite(seconds) ? Math.max(0, secondsToMicroseconds(seconds)) : 0;
+  const totalSeconds = Math.floor(totalUs / MICROSECONDS_PER_SECOND);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const fractionalUs = totalUs % MICROSECONDS_PER_SECOND;
+  const fraction = String(fractionalUs).padStart(6, '0').replace(/0+$/, '') || '0';
+  const secondsText = String(totalSeconds % 60).padStart(2, '0') + '.' + fraction;
   if (hours > 0) {
     return `${hours}:${String(minutes).padStart(2, '0')}:${secondsText}`;
   }

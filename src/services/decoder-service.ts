@@ -112,6 +112,8 @@ export interface BorrowedGifFrame {
 }
 
 export interface DecodeOptions {
+  /** Observe distinct visible source timestamps before rebasing and sampling. */
+  onSourceTimestamp?: (timestampUs: number, visibleStartUs: number) => void;
   /** An awaited retained GIF reader can consume an unscaled selected native frame. */
   onSelectedGifFrame?: (
     source: BorrowedGifFrame,
@@ -124,6 +126,8 @@ export interface DecodeOptions {
   height: number;
   /** Source/target FPS ratio for presentation-time selection. */
   frameDecimation?: number | undefined;
+  manualFps?: number | undefined;
+  pressureTargetFps?: number | undefined;
   /** Explicit source-frame restriction, independent of presentation-time cadence. */
   minimumSourceFrameGap?: number | undefined;
   /** Additional time cadence applied only to frames admitted by normal selection. */
@@ -230,6 +234,8 @@ export async function decodeFrames(
     width,
     height,
     frameDecimation = 1,
+    manualFps,
+    pressureTargetFps,
     minimumSourceFrameGap = 1,
     pressureCadenceRatio,
     pixelFormat = 'rgb',
@@ -475,14 +481,17 @@ export async function decodeFrames(
   const selectFixedFrame = createPresentationSampler(
     sourceFps,
     requestedDecimation,
-    requestedFrameFloor
+    requestedFrameFloor,
+    manualFps
   );
   const selectPressureFrame =
-    pressureCadenceRatio !== undefined &&
-    Number.isFinite(pressureCadenceRatio) &&
-    pressureCadenceRatio > 1
-      ? createPresentationSampler(sourceFps, pressureCadenceRatio)
-      : null;
+    pressureTargetFps !== undefined
+      ? createPresentationSampler(sourceFps, 1, 1, pressureTargetFps)
+      : pressureCadenceRatio !== undefined &&
+          Number.isFinite(pressureCadenceRatio) &&
+          pressureCadenceRatio > 1
+        ? createPresentationSampler(sourceFps, pressureCadenceRatio)
+        : null;
   const canRunAdaptiveAnalysis = isAdaptive;
   const maxAdaptiveDecimation = Math.max(1, Math.floor(sourceFps / MIN_OUTPUT_FPS));
   let adaptLastMotionClass: AdaptiveMotionClass = 'normal';
@@ -948,6 +957,13 @@ export async function decodeFrames(
           frame.close();
           return;
         }
+        try {
+          if (!duplicate) opts.onSourceTimestamp?.(sourceStartUs, overlapStartUs);
+        } catch (error) {
+          recordDecoderError(error);
+          frame.close();
+          return;
+        }
         presentationOriginUs ??= overlapStartUs;
         const presentation: PresentationInterval = {
           startUs: overlapStartUs - presentationOriginUs,
@@ -1322,6 +1338,20 @@ export async function decodeFrames(
               lastAdaptiveKeptFrame = frameNum;
               consecutiveSkipMs = 0;
               lastRetainedStartUs = presentation.startUs;
+            }
+
+            // An unmeasurable frame can still obey the manual timestamp grid.
+            if (
+              canRunAdaptiveAnalysis &&
+              manualFps !== undefined &&
+              signature === null &&
+              !selectFixedFrame(presentation.startUs, frameNum)
+            ) {
+              skippedByDecimation++;
+              globalBufferPool.release(pixelData);
+              pixelData = null;
+              recordMotionDecision();
+              return;
             }
 
             if (

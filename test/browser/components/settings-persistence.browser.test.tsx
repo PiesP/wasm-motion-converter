@@ -41,7 +41,7 @@ afterEach(() => {
 it('keeps a future settings record byte-for-byte through initial debounce, edits, and unmount flush', async () => {
   vi.useFakeTimers();
   const futureRecord = JSON.stringify({
-    __schemaVersion: 4,
+    __schemaVersion: 5,
     format: 'gif',
     quality: 'high',
     scale: 1,

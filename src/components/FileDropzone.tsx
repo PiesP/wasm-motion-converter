@@ -3,6 +3,7 @@
 // Video camera icon: Heroicons v1, Copyright (c) 2020 Refactoring UI Inc. (MIT).
 
 import { useLocale } from '@hooks/use-locale';
+import type { StepTrimFrame } from '@utils/trim-time';
 import type { Component } from 'solid-js';
 import {
   createEffect,
@@ -19,6 +20,19 @@ import TrimSelector from './TrimSelector';
 
 const SELECTION_FEEDBACK_DURATION_MS = 500;
 const FIRST_PREVIEW_FRAME_SEEK_SECONDS = 0.001;
+const JOIN_WINDOW_SECONDS = 0.5;
+type PreviewMode = 'once' | 'repeat' | 'join' | 'candidate';
+
+interface PreviewRun {
+  video: HTMLVideoElement;
+  url: string;
+  segments: ReadonlyArray<readonly [number, number]>;
+  repeat: boolean;
+  segment: number;
+  start: number;
+  end: number;
+  candidateEnd: number | undefined;
+}
 
 interface FileDropzoneProps {
   onFileSelected: (file: File) => void;
@@ -47,6 +61,9 @@ interface FileDropzoneProps {
   trimStart?: number | undefined;
   trimEnd?: number | undefined;
   onTrimChange?: ((start: number, end: number) => void) | undefined;
+  onTrimEdit?: (() => void) | undefined;
+  stepFrame?: StepTrimFrame | undefined;
+  candidateEnd?: number | undefined;
   onRegisterTrimSubmission?: ((prepare: () => boolean) => () => void) | undefined;
 }
 
@@ -79,11 +96,28 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
     'trimStart',
     'trimEnd',
     'onTrimChange',
+    'onTrimEdit',
+    'stepFrame',
+    'candidateEnd',
     'onRegisterTrimSubmission',
   ]);
   const [isDragging, setIsDragging] = createSignal(false);
   const [justSelected, setJustSelected] = createSignal(false);
-  const [isSelectionPreviewing, setIsSelectionPreviewing] = createSignal(false);
+  const [previewMode, setPreviewMode] = createSignal<PreviewMode>();
+  const isSelectionPreviewing = () => previewMode() !== undefined;
+  let previewRun: PreviewRun | undefined;
+  let surface: HTMLCanvasElement | undefined;
+
+  let previewTick: number | undefined;
+  let prepareTrimSubmission: (() => boolean) | undefined;
+  const registerTrimSubmission = (prepare: () => boolean): (() => void) => {
+    prepareTrimSubmission = prepare;
+    const unregister = local.onRegisterTrimSubmission?.(prepare);
+    return () => {
+      if (prepareTrimSubmission === prepare) prepareTrimSubmission = undefined;
+      unregister?.();
+    };
+  };
   const [focusAfterSelection, setFocusAfterSelection] = createSignal(false);
   const [previewUnavailable, setPreviewUnavailable] = createSignal(false);
   let fileInputElement: HTMLInputElement | undefined;
@@ -92,7 +126,6 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
   let selectionFeedbackTimeout: ReturnType<typeof setTimeout> | undefined;
   let previewUrlBeforeSelection: string | null | undefined;
   let disposed = false;
-  let previewAttempt = 0;
 
   const isBusy = createMemo(() => local.busy ?? !!local.status);
   const isInteractive = createMemo(() => !local.disabled && !isBusy());
@@ -110,8 +143,14 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
   });
 
   const endSelectionPreview = (): void => {
-    previewAttempt++;
-    setIsSelectionPreviewing(false);
+    if (surface) {
+      surface.width = 0;
+      surface.height = 0;
+    }
+    previewRun = undefined;
+    setPreviewMode(undefined);
+    if (previewTick !== undefined) cancelAnimationFrame(previewTick);
+    previewTick = undefined;
   };
 
   const stopSelectionPreview = (): void => {
@@ -122,6 +161,8 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
   const bindPreviewSource = (video: HTMLVideoElement): void => {
     createRenderEffect(() => {
       const url = local.previewUrl;
+      stopSelectionPreview();
+      setPreviewUnavailable(false);
       if (!url) return;
       video.src = url;
       onCleanup(() => {
@@ -159,46 +200,137 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
   };
 
   const handleTrimChange = (start: number, end: number): void => {
-    const previousStart = local.trimStart ?? 0;
-    const previewTime =
-      Math.abs(start - previousStart) >= 0.05 ? start : end === 0 ? effectiveTrimEnd() : end;
+    stopSelectionPreview();
     local.onTrimChange?.(start, end);
-    seekPreview(previewTime);
   };
 
-  const toggleSelectionPreview = (): void => {
+  const handleTrimEdit = (): void => {
+    stopSelectionPreview();
+    local.onTrimEdit?.();
+  };
+
+  const ownsPreview = (run: PreviewRun): boolean =>
+    !disposed &&
+    previewRun === run &&
+    run.video === previewVideoElement &&
+    run.url === local.previewUrl;
+
+  const playPreview = (run: PreviewRun): void => {
+    void run.video.play().then(
+      () => {
+        if (ownsPreview(run)) setPreviewUnavailable(false);
+      },
+      () => {
+        if (!ownsPreview(run)) return;
+        stopSelectionPreview();
+        setPreviewUnavailable(true);
+      }
+    );
+  };
+
+  const advancePreview = (ended = false): void => {
+    const run = previewRun;
+    if (!run || !ownsPreview(run)) return;
+    const video = run.video;
+    const segment = run.segments[run.segment]!;
+    if (!ended && (video.seeking || video.currentTime < segment[1])) return;
+    if (!run.repeat) {
+      stopSelectionPreview();
+      video.currentTime = segment[0];
+      return;
+    }
+    run.segment = (run.segment + 1) % run.segments.length;
+    video.currentTime = run.segments[run.segment]![0];
+    if (ended || video.paused) playPreview(run);
+  };
+
+  // Keep the last admitted image visible while an asynchronous seek is
+  // pending. The compositor can advance the underlying video past the cut
+  // before the next animation tick runs.
+  const paintPreview = (run: PreviewRun): void => {
+    const video = run.video;
+    if (
+      !surface ||
+      video.seeking ||
+      video.readyState < 2 ||
+      !video.videoWidth ||
+      !video.videoHeight
+    )
+      return;
+    const [start, end] = run.segments[run.segment]!;
+    // A compositor callback can refer to an older image. Check and draw
+    // the same immutable snapshot, including when the UI thread was late.
+    const frame = new VideoFrame(video);
+    try {
+      if (
+        frame.timestamp >= Math.round(end * 1e6) ||
+        (frame.timestamp < Math.round(start * 1e6) && video.currentTime > start + 0.001)
+      )
+        return;
+      if (!surface.width) {
+        const ratio = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+        surface.width = Math.max(1, Math.round(video.videoWidth * ratio));
+        surface.height = Math.max(1, Math.round(video.videoHeight * ratio));
+      }
+      surface.getContext('2d')?.drawImage(frame, 0, 0, surface.width, surface.height);
+    } finally {
+      frame.close();
+    }
+  };
+  const monitorPreview = (run: PreviewRun): void => {
+    previewTick = requestAnimationFrame(() => {
+      previewTick = undefined;
+      if (!ownsPreview(run)) return;
+      paintPreview(run);
+      advancePreview();
+      if (ownsPreview(run)) monitorPreview(run);
+    });
+  };
+
+  const toggleSelectionPreview = (mode: PreviewMode): void => {
+    if (previewMode() === mode || (mode === 'once' && isSelectionPreviewing())) {
+      stopSelectionPreview();
+      return;
+    }
+    if (prepareTrimSubmission?.() === false) return;
     const video = previewVideoElement;
-    if (!video) return;
+    const url = local.previewUrl;
+    if (!video || !url) return;
     if (previewUnavailable() && video.readyState < HTMLMediaElement.HAVE_METADATA) {
       setPreviewUnavailable(false);
       video.load();
       return;
     }
     if (video.readyState < HTMLMediaElement.HAVE_METADATA) return;
-    if (isSelectionPreviewing()) {
-      stopSelectionPreview();
-      return;
-    }
-    video.currentTime = local.trimStart ?? 0;
-    setIsSelectionPreviewing(true);
-    const selectedUrl = local.previewUrl;
-    const attempt = ++previewAttempt;
-    const ownsPreview = () =>
-      !disposed &&
-      attempt === previewAttempt &&
-      video === previewVideoElement &&
-      selectedUrl === local.previewUrl;
-    void video.play().then(
-      () => {
-        if (!ownsPreview()) return;
-        setPreviewUnavailable(false);
-      },
-      () => {
-        if (!ownsPreview()) return;
-        endSelectionPreview();
-        setPreviewUnavailable(true);
-      }
-    );
+    const start = local.trimStart ?? 0;
+    const end = mode === 'candidate' ? local.candidateEnd : effectiveTrimEnd();
+    if (end === undefined || end <= start) return;
+    const join = mode === 'join' || mode === 'candidate';
+    const segments: PreviewRun['segments'] =
+      join && end - start > 2 * JOIN_WINDOW_SECONDS
+        ? [
+            [end - JOIN_WINDOW_SECONDS, end],
+            [start, start + JOIN_WINDOW_SECONDS],
+          ]
+        : [[start, end]];
+    // Invalidate the old run before seeking. A late play result may belong
+    // to the same element and source, including after a restart.
+    endSelectionPreview();
+    const run: PreviewRun = {
+      video,
+      url,
+      segments,
+      repeat: mode !== 'once',
+      segment: 0,
+      start,
+      end: effectiveTrimEnd(),
+      candidateEnd: local.candidateEnd,
+    };
+    previewRun = run;
+    setPreviewMode(mode);
+    video.currentTime = segments[0]![0];
+    playPreview(run);
+    monitorPreview(run);
   };
 
   const handlePreviewError = (event: Event): void => {
@@ -210,32 +342,35 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
     setPreviewUnavailable(true);
   };
 
-  const handlePreviewTimeUpdate = (): void => {
-    const video = previewVideoElement;
-    if (!video || !isSelectionPreviewing()) return;
-    if (video.currentTime < effectiveTrimEnd() - 0.02) return;
-    stopSelectionPreview();
-    video.currentTime = local.trimStart ?? 0;
-  };
+  const handlePreviewTimeUpdate = (): void => advancePreview();
 
   const handlePreviewPause = (event: Event): void => {
-    const video = previewVideoElement;
-    if (disposed || !video || event.currentTarget !== video || !video.paused) return;
-    if (video.currentSrc && video.currentSrc !== local.previewUrl) return;
-    endSelectionPreview();
+    const run = previewRun;
+    if (!run || event.currentTarget !== run.video || !run.video.paused || !ownsPreview(run)) return;
+    // A native pause queued at EOF precedes ended; repeats resume in ended.
+    if (!run.video.ended) endSelectionPreview();
   };
 
   const handlePreviewEnded = (event: Event): void => {
-    const video = previewVideoElement;
-    if (disposed || !video || event.currentTarget !== video || !video.ended) return;
-    if (video.currentSrc && video.currentSrc !== local.previewUrl) return;
-    endSelectionPreview();
+    const run = previewRun;
+    if (!run || event.currentTarget !== run.video || !run.video.ended || !ownsPreview(run)) return;
+    advancePreview(true);
   };
 
   createEffect(() => {
-    local.previewUrl;
-    stopSelectionPreview();
-    setPreviewUnavailable(false);
+    const start = local.trimStart ?? 0;
+    const end = effectiveTrimEnd();
+    const candidateEnd = local.candidateEnd;
+    const interactive = isInteractive();
+    if (
+      previewRun &&
+      (!interactive ||
+        previewRun.start !== start ||
+        previewRun.end !== end ||
+        previewRun.candidateEnd !== candidateEnd)
+    ) {
+      stopSelectionPreview();
+    }
   });
 
   createEffect(() => {
@@ -317,6 +452,9 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
     selectFile(target.files);
     target.value = '';
   };
+
+  const previewModeControlClass =
+    'min-h-target-minimum rounded-md border border-border-control bg-bg-elevated px-3 text-xs font-medium text-text-secondary hover:border-brand hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus aria-pressed:border-brand aria-pressed:bg-brand/15 disabled:cursor-not-allowed disabled:opacity-50';
 
   return (
     <div class="relative">
@@ -508,16 +646,25 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
                     aria-label={t('dropzone.preview')}
                     onLoadedMetadata={handlePreviewLoadedMetadata}
                     onError={handlePreviewError}
+                    onSeeked={() => {
+                      if (previewRun && ownsPreview(previewRun)) paintPreview(previewRun);
+                    }}
                     onTimeUpdate={handlePreviewTimeUpdate}
                     onEnded={handlePreviewEnded}
                     onPause={handlePreviewPause}
+                  />
+                  <canvas
+                    ref={surface}
+                    aria-hidden="true"
+                    class="absolute inset-0 h-full w-full bg-black object-contain pointer-events-none"
+                    hidden={!isSelectionPreviewing()}
                   />
                   <Show when={hasSelectionPreview()}>
                     <button
                       type="button"
                       onClick={(event) => {
                         event.stopPropagation();
-                        toggleSelectionPreview();
+                        toggleSelectionPreview('once');
                       }}
                       disabled={local.disabled}
                       aria-controls="selection-preview-video"
@@ -560,6 +707,47 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
                 </div>
               </Show>
 
+              <Show when={hasSelectionPreview()}>
+                <div class="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    class={previewModeControlClass}
+                    disabled={local.disabled}
+                    aria-controls="selection-preview-video"
+                    aria-pressed={previewMode() === 'repeat'}
+                    data-testid="trim-repeat-preview-button"
+                    onClick={() => toggleSelectionPreview('repeat')}
+                  >
+                    {t('trim.repeatSelection')}
+                  </button>
+                  <button
+                    type="button"
+                    class={previewModeControlClass}
+                    disabled={local.disabled}
+                    aria-controls="selection-preview-video"
+                    aria-pressed={previewMode() === 'join'}
+                    data-testid="trim-join-preview-button"
+                    onClick={() => toggleSelectionPreview('join')}
+                  >
+                    {t('trim.previewJoin')}
+                  </button>
+                  <Show when={local.candidateEnd !== undefined}>
+                    <button
+                      type="button"
+                      class={previewModeControlClass}
+                      disabled={local.disabled}
+                      aria-controls="selection-preview-video"
+                      aria-pressed={previewMode() === 'candidate'}
+                      data-testid="trim-candidate-preview-button"
+                      onClick={() => toggleSelectionPreview('candidate')}
+                    >
+                      {t('trim.previewCandidate')}
+                    </button>
+                  </Show>
+                </div>
+                <p class="text-xs text-text-tertiary">{t('trim.sourcePreviewHelp')}</p>
+              </Show>
+
               <Show when={previewUnavailable()}>
                 <p
                   role="status"
@@ -572,16 +760,22 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
 
               <Show when={hasSelectionPreview()}>
                 <div class="border-t border-border-standard pt-4" data-testid="input-range-editor">
-                  <TrimSelector
-                    duration={local.duration!}
-                    trimStart={local.trimStart ?? 0}
-                    trimEnd={local.trimEnd ?? 0}
-                    estimatedFps={local.estimatedFps}
-                    disabled={local.disabled}
-                    onChange={handleTrimChange}
-                    onSeek={seekPreview}
-                    onRegisterSubmission={local.onRegisterTrimSubmission}
-                  />
+                  <Show when={local.previewUrl} keyed>
+                    {(_source) => (
+                      <TrimSelector
+                        duration={local.duration!}
+                        trimStart={local.trimStart ?? 0}
+                        trimEnd={local.trimEnd ?? 0}
+                        estimatedFps={local.estimatedFps}
+                        disabled={local.disabled}
+                        onChange={handleTrimChange}
+                        onEdit={handleTrimEdit}
+                        onSeek={seekPreview}
+                        onRegisterSubmission={registerTrimSubmission}
+                        stepFrame={local.stepFrame}
+                      />
+                    )}
+                  </Show>
                 </div>
               </Show>
             </div>

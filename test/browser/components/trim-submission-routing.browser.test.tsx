@@ -139,7 +139,7 @@ describe('trim submission routes', () => {
     dispose();
   });
 
-  it('allows untouched full-range conversion when metadata rounds up in the display', async () => {
+  it('allows untouched full-range conversion with exact fractional metadata in the display', async () => {
     setConversionSettings({ ...conversionSettings(), trimStart: 0, trimEnd: 0 });
     setVideoMetadata({
       width: 160,
@@ -150,7 +150,7 @@ describe('trim submission routes', () => {
       bitrate: 1_000_000,
     });
     const { container, dispose } = await renderReadyApp();
-    expect(container.querySelector<HTMLInputElement>('#trim-end-input')?.value).toBe('0:10.0');
+    expect(container.querySelector<HTMLInputElement>('#trim-end-input')?.value).toBe('0:09.96');
     container.querySelector<HTMLButtonElement>('[data-testid="convert-button"]')!.click();
     expect(mocks.convert).toHaveBeenCalledOnce();
     expect(conversionSettings().trimEnd).toBe(0);
