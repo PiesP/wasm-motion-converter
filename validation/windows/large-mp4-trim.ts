@@ -3,8 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, open, readFile, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, rm, statfs, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import type { Page } from '@playwright/test';
@@ -25,34 +24,54 @@ function digest(bytes: Uint8Array) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-async function loadRecipe(path: string) {
+// Validate and read through one handle. Neither a path replacement nor a
+// growing file may turn the size check into an unbounded read.
+async function readBoundedFile(path: string, minBytes: number, maxBytes: number) {
   const input = await open(path, 'r');
   try {
     const info = await input.stat();
-    assert(info.isFile() && info.size === RECIPE_BYTES, 'MP4 recipe size mismatch');
-    const recipe = await input.readFile();
-    assert.equal(digest(recipe), RECIPE_DIGEST, 'MP4 recipe hash mismatch');
-    return recipe;
+    assert(info.isFile(), 'Expected a regular file');
+    const { size } = info;
+    assert(size >= minBytes && size <= maxBytes, 'Unexpected MP4 validation file size');
+    const bytes = Buffer.alloc(size);
+    for (let offset = 0; offset < size;) {
+      const { bytesRead } = await input.read(bytes, offset, size - offset, offset);
+      assert(bytesRead > 0, 'Truncated MP4 validation file');
+      offset += bytesRead;
+    }
+    assert.equal((await input.stat()).size, size);
+    return bytes;
   } finally {
     await input.close();
   }
 }
 
+async function loadRecipe(path: string) {
+  const recipe = await readBoundedFile(path, RECIPE_BYTES, RECIPE_BYTES);
+  assert.equal(digest(recipe), RECIPE_DIGEST, 'MP4 recipe hash mismatch');
+  return recipe;
+}
+
 async function reconstruct(path: string, recipe: Buffer) {
-  const file = await open(path, 'wx');
+  const file = await open(path, 'wx+');
   try {
     const periodEnd = HEADER_BYTES + PERIOD_BYTES;
     const period = recipe.subarray(HEADER_BYTES, periodEnd);
     await file.writeFile(recipe.subarray(0, HEADER_BYTES));
     for (let index = 0; index < PERIODS; index++) await file.writeFile(period);
     await file.writeFile(recipe.subarray(periodEnd));
+    assert.equal((await file.stat()).size, VIDEO_BYTES);
+    const hash = createHash('sha256');
+    for await (const chunk of file.createReadStream({
+      start: 0,
+      end: VIDEO_BYTES - 1,
+      autoClose: false,
+    }))
+      hash.update(chunk);
+    assert.equal(hash.digest('hex'), VIDEO_DIGEST, 'Reconstructed MP4 hash mismatch');
   } finally {
     await file.close();
   }
-  assert.equal((await stat(path)).size, VIDEO_BYTES);
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  assert.equal(hash.digest('hex'), VIDEO_DIGEST, 'Reconstructed MP4 hash mismatch');
 }
 
 export async function withLargeMp4<T>(
@@ -97,10 +116,7 @@ export async function selectLargeMp4Range(page: Page, range: (typeof LARGE_MP4_R
 }
 
 export async function inspectLargeMp4Download(page: Page, path: string, format: 'gif' | 'webp') {
-  const { size } = await stat(path);
-  assert(size > 100 && size <= 16 * 1024 ** 2, 'Unexpected clip size');
-  const bytes = await readFile(path);
-  assert.equal(bytes.byteLength, size);
+  const bytes = await readBoundedFile(path, 101, 16 * 1024 ** 2);
   if (format === 'gif') {
     assert(['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6)));
     assert.equal(bytes.at(-1), 0x3b);
