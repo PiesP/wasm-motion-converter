@@ -434,6 +434,25 @@ export class OwnedDemuxSession {
     eventView(this.wasm, pointer);
   }
 
+  // Count the source requests at admission, including unused lookahead and
+  // VP9 key probes. Copying a prefetched prefix into WASM spends no new credit.
+  private chargeMetadataRead(length: number): boolean {
+    if (
+      this.source.size > MAX_FILE_SIZE &&
+      (this.rangeReads >= 262_144 || this.sourceReadBytes + length > 128 * 1024 * 1024)
+    )
+      return false;
+    this.rangeReads++;
+    this.sourceReadBytes += length;
+    return true;
+  }
+
+  private readMetadata(start: number, length: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    if (!this.chargeMetadataRead(length))
+      throw new Error('Owned demux metadata read limit exceeded');
+    return readOwnedRange(this.source, start, start + length, signal);
+  }
+
   async analyze(signal?: AbortSignal): Promise<OwnedDemuxTrack> {
     if (!this.active || this.ready || this.analyzing || this.snapshotOperation)
       throw new Error('Owned demux session state invalid');
@@ -458,16 +477,18 @@ export class OwnedDemuxSession {
           const window = new Uint8Array(
             await (this.headers
               ? this.headers.read(start, length)
-              : readOwnedRange(this.source, start, start + length, signal))
+              : this.readMetadata(start, length, signal))
           );
           if (
             steps === 0 &&
             this.source.size > MAX_FILE_SIZE &&
             rangeContainerTag(window, this.source.size) === 2
           )
-            this.headers = new EbmlHeaderReads(this.source, signal);
-          this.rangeReads++;
-          this.sourceReadBytes += window.byteLength;
+            this.headers = new EbmlHeaderReads(
+              this.source,
+              (length) => this.chargeMetadataRead(length),
+              signal
+            );
           yieldDeadline = 0;
           signal?.throwIfAborted();
           if (!this.active) throw new Error('Owned demux session released during read');
@@ -1136,11 +1157,7 @@ export class OwnedDemuxSession {
       if (!packet.key || packet.sourceEnd !== null) continue;
       const start = safeOffset(packet.offset);
       const length = Math.min(packet.byteLength, 4096);
-      const prefix = new Uint8Array(
-        await readOwnedRange(this.source, start, start + length, signal)
-      );
-      this.rangeReads++;
-      this.sourceReadBytes += prefix.byteLength;
+      const prefix = new Uint8Array(await this.readMetadata(start, length, signal));
       signal?.throwIfAborted();
       if (!this.active || prefix.byteLength !== length)
         throw new Error('Owned demux VP9 prefix read invalidated');

@@ -712,3 +712,31 @@ describe('large EBML ranges', () => {
     }
   );
 });
+
+it('charges the actual VP9 key probe after filling the extended metadata byte budget', async () => {
+  const { session, source, bytes } = await fixtureSession('vp9.webm');
+  const size = 2 ** 32;
+  const first = Buffer.alloc(64 * 1024);
+  first.set(bytes);
+  first[bytes.length] = 0xec;
+  first.writeBigUInt64BE((1n << 56n) | BigInt(size - bytes.length - 9), bytes.length + 1);
+  // The fixture length is changed only for the range source. Recreate
+  // the parser to bind the same extended file length on both sides.
+  session.release();
+  Object.defineProperty(source, 'size', { value: size });
+  const mod = await WebAssembly.compile(
+    Uint8Array.from(
+      readFileSync(new URL('../../../src/services/owned-demux.wasm', import.meta.url))
+    )
+  );
+  const large = new OwnedDemuxSession(source, mod);
+  const reads = vi.spyOn(source, 'slice').mockReturnValue(new Blob([Uint8Array.from(first)]));
+  try {
+    Object.assign(large, { sourceReadBytes: 128 * 1024 * 1024 - first.length });
+    await expect(large.analyze()).rejects.toThrow('metadata read limit exceeded');
+    expect(reads).toHaveBeenCalledExactlyOnceWith(0, first.length);
+    expect(large.transferStats.sourceReadBytes).toBe(128 * 1024 * 1024);
+  } finally {
+    large.release();
+  }
+});

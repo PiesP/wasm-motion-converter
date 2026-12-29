@@ -38,19 +38,11 @@ export class EbmlHeaderReads {
   private readonly entries = new Map<number, Entry>();
   private active = 0;
   private stopped = false;
-  // Count physical requests including unused predictions, starting with the
-  // initial parser window. The WASM guard independently counts parser demand.
-  private reads = 1;
-  private bytes = 64 * 1024;
-
   constructor(
     private readonly source: Source,
+    private readonly charge: (length: number) => boolean,
     private readonly signal?: AbortSignal
   ) {}
-
-  private fits(length: number) {
-    return this.reads < 262_144 && this.bytes + length <= 128 * 1024 * 1024;
-  }
 
   private suggest(at: number, clusterEnd?: number) {
     if (
@@ -60,14 +52,15 @@ export class EbmlHeaderReads {
       this.entries.size >= MAX_PREFIXES ||
       this.entries.has(at) ||
       at < 0 ||
-      at + PREFIX > this.source.size ||
-      !this.fits(PREFIX)
+      at + PREFIX > this.source.size
     )
       return;
     const lease = tryAcquireOwnedReadLease(PREFIX);
     if (!lease) return;
-    this.reads++;
-    this.bytes += PREFIX;
+    if (!this.charge(PREFIX)) {
+      lease.release();
+      return;
+    }
     this.active++;
     const result = readOwnedRangeWithLease(this.source, at, at + PREFIX, lease, this.signal).then(
       (bytes) => {
@@ -124,9 +117,7 @@ export class EbmlHeaderReads {
         entry.lease.release();
       }
     }
-    if (!this.fits(length)) throw new Error('Owned demux metadata read limit exceeded');
-    this.reads++;
-    this.bytes += length;
+    if (!this.charge(length)) throw new Error('Owned demux metadata read limit exceeded');
     const bytes = await readOwnedRange(this.source, start, start + length, this.signal);
     if (bytes.byteLength === PREFIX) this.predict(start, new Uint8Array(bytes));
     return bytes;

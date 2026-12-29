@@ -17,7 +17,7 @@ it('uses exact offsets and lengths only, and releases all speculative credit', a
     arrayBuffer: async () =>
       start === 0 ? header() : new Uint8Array(end - start).fill(start / 256).buffer,
   }));
-  const reader = new EbmlHeaderReads({ size: 1024, slice });
+  const reader = new EbmlHeaderReads({ size: 1024, slice }, () => true);
   try {
     await reader.read(0, 128);
     expect(slice.mock.calls).toEqual([
@@ -41,7 +41,7 @@ it('retains pending range credit until cancelled underlying reads settle', async
   const slice = vi.fn((start: number) => ({
     arrayBuffer: () => (start === 0 ? Promise.resolve(header()) : late.promise),
   }));
-  const reader = new EbmlHeaderReads({ size: 1024, slice }, abort.signal);
+  const reader = new EbmlHeaderReads({ size: 1024, slice }, () => true, abort.signal);
   try {
     await reader.read(0, 128);
     const next = reader.read(256, 128);
@@ -66,12 +66,34 @@ it('stops prediction on unknown size and rejects a failed demanded prefix', asyn
       throw new Error('fixture read failed');
     },
   }));
-  const reader = new EbmlHeaderReads({ size: 1024, slice });
+  const reader = new EbmlHeaderReads({ size: 1024, slice }, () => true);
   try {
     await reader.read(0, 128);
     expect(slice).toHaveBeenCalledOnce();
     await reader.read(128, 128);
     await expect(reader.read(384, 128)).rejects.toThrow('fixture read failed');
+  } finally {
+    reader.release();
+  }
+  expect(ownedReadCreditStats().liveBytes).toBe(0);
+});
+
+it('counts each physical prefix once and does not issue reads over the remaining budget', async () => {
+  let remaining = 256;
+  const charge = vi.fn((size: number) => {
+    if (size > remaining) return false;
+    remaining -= size;
+    return true;
+  });
+  const slice = vi.fn(() => ({ arrayBuffer: async () => header() }));
+  const reader = new EbmlHeaderReads({ size: 1024, slice }, charge);
+  try {
+    await reader.read(0, 128);
+    expect(remaining).toBe(0);
+    expect(slice).toHaveBeenCalledTimes(2);
+    await reader.read(512, 128);
+    await expect(reader.read(256, 128)).rejects.toThrow('metadata read limit');
+    expect(slice).toHaveBeenCalledTimes(2);
   } finally {
     reader.release();
   }
