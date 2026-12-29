@@ -36,6 +36,19 @@ export function schedule(replica: number) {
   return pairs;
 }
 
+const NS_PER_MS = 1_000_000;
+
+// Subtracting browser timestamps can leave a sub-nanosecond residue at a tie.
+// Keep enough integer headroom for differences, medians and twice the MAD.
+function nanoseconds(ms: number) {
+  const ns = Math.round(ms * NS_PER_MS);
+  assert(
+    Number.isFinite(ms) && ns > 0 && ns <= Number.MAX_SAFE_INTEGER / 8,
+    'Invalid elapsed time'
+  );
+  return ns;
+}
+
 export function analyze(pairs: Pair[], replica: number, expected: Sample) {
   assert.deepEqual(
     pairs.map(({ block, control, order }) => ({ block, control, order })),
@@ -58,36 +71,54 @@ export function analyze(pairs: Pair[], replica: number, expected: Sample) {
       'Missing or misplaced delay'
     );
   }
-  function p95(values: number[]) {
-    return values.sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1]!;
-  }
   function stats(control: Control) {
-    const rows = pairs.filter((p) => p.control === control);
-    const a = median(rows.map((p) => p.a.ms)),
-      b = median(rows.map((p) => p.b.ms));
-    const diff = rows.map((p) => p.a.ms - p.b.ms);
+    const rows = pairs
+      .filter((p) => p.control === control)
+      .map(({ a, b }) => ({ a: nanoseconds(a.ms), b: nanoseconds(b.ms) }));
+    const a = rows.map((p) => p.a);
+    const b = rows.map((p) => p.b);
+    const diff = rows.map((p) => p.a - p.b);
     const gain = median(diff),
       mad = median(diff.map((d) => Math.abs(d - gain)));
     return {
-      a,
-      b,
-      p95A: p95(rows.map((p) => p.a.ms)),
-      p95B: p95(rows.map((p) => p.b.ms)),
+      a: median(a),
+      b: median(b),
+      p95A: p95(a),
+      p95B: p95(b),
       gain,
       mad,
       lower: gain - 2 * mad,
       upper: gain + 2 * mad,
-      percent: (100 * gain) / a,
+    };
+  }
+  function p95(values: number[]) {
+    const value = values.sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1];
+    assert(value !== undefined);
+    return value;
+  }
+  function report(s: ReturnType<typeof stats>) {
+    return {
+      a: s.a / NS_PER_MS,
+      b: s.b / NS_PER_MS,
+      p95A: s.p95A / NS_PER_MS,
+      p95B: s.p95B / NS_PER_MS,
+      gain: s.gain / NS_PER_MS,
+      mad: s.mad / NS_PER_MS,
+      lower: s.lower / NS_PER_MS,
+      upper: s.upper / NS_PER_MS,
+      percent: (100 * s.gain) / s.a,
     };
   }
   const aa = stats('aa'),
     ab = stats('ab'),
     probe = stats('delay');
-  const injected = median(pairs.filter((p) => p.control === 'delay').map((p) => p.b.delayMs));
+  const injected = median(
+    pairs.filter((p) => p.control === 'delay').map((p) => nanoseconds(p.b.delayMs))
+  );
   const noise = Math.abs(aa.gain) + 2 * aa.mad;
-  const quiet = noise <= Math.max(15, 0.15 * aa.a);
-  const sensitive = -probe.upper > 0 && Math.abs(-probe.gain - injected) <= delay * 0.25;
-  const threshold = Math.max(noise, 0.05 * ab.a);
+  const quiet = noise <= Math.max(15 * NS_PER_MS, (3 * aa.a) / 20);
+  const sensitive = -probe.upper > 0 && Math.abs(-probe.gain - injected) <= (delay * NS_PER_MS) / 4;
+  const threshold = Math.max(noise, ab.a / 20);
   const verdict =
     !quiet || !sensitive
       ? 'uncalibrated'
@@ -96,7 +127,16 @@ export function analyze(pairs: Pair[], replica: number, expected: Sample) {
         : ab.upper < -threshold
           ? 'slower'
           : 'inconclusive';
-  return { aa, ab, probe, injected, noise, quiet, sensitive, verdict };
+  return {
+    aa: report(aa),
+    ab: report(ab),
+    probe: report(probe),
+    injected: injected / NS_PER_MS,
+    noise: noise / NS_PER_MS,
+    quiet,
+    sensitive,
+    verdict,
+  };
 }
 
 type Observation = {
