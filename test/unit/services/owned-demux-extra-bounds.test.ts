@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 
 import { OwnedDemuxSession } from '@services/owned-demux-session';
-import { beforeAll, describe, expect, it } from 'vite-plus/test';
+import { beforeAll, describe, expect, it, vi } from 'vite-plus/test';
 
 const MAX_READ = 64 * 1024;
 const MAX_WASM = 64 * 1024 * 1024;
@@ -250,6 +250,29 @@ it('yields and honors Stop while building a dense variable index', async () => {
     expect(session.transferStats.stepCalls).toBeLessThan(264_192 / 64);
   } finally {
     clearTimeout(timer);
+    session.release();
+  }
+});
+
+it('continues yielding during dense index construction even with a coarse clock', async () => {
+  const session = new OwnedDemuxSession(indexedAvc(true, 264_192), module);
+  const controller = new AbortController();
+  const calls: number[] = [];
+  const timer = vi.spyOn(performance, 'now').mockReturnValue(1);
+  try {
+    vi.stubGlobal('scheduler', {
+      yield: async () => {
+        calls.push(session.transferStats.stepCalls);
+        if (calls.length === 3) controller.abort();
+      },
+    });
+    await expect(session.analyze(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(calls).toHaveLength(3);
+    expect(calls[2]! - calls[1]!).toBe(32);
+    expect(session.transferStats.stepCalls).toBe(calls[2]);
+  } finally {
+    timer.mockRestore();
+    vi.unstubAllGlobals();
     session.release();
   }
 });

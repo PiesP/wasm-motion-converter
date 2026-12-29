@@ -504,7 +504,7 @@ impl Mp4Session {
 
     /// Each call performs at most `work_credit` outer steps. An index step
     /// expands at most 64 samples; a source-copy or TS-feed step reads at most
-    /// 64 KiB. The host returns to a browser task between yielded calls.
+    /// 64 KiB. The host reschedules after 32 Yield events or a 4 ms slice.
     pub fn step(&mut self, work_credit: u32) -> Status {
         if self.status == Status::Error || self.status == Status::Complete || self.need.is_some() {
             return self.status;

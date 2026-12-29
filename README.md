@@ -17,6 +17,12 @@ application.
 3. Start the conversion, then preview and download the result. Progress and
    cancellation controls remain available while conversion is running.
 
+For a large MP4, choose a short clip before starting. The usual input limit
+is 500 MiB. Supported MP4 files can reach 512 MiB, or 16 GiB with a classic
+video index. The app reads the index first and can start decoding at a
+keyframe before the clip. A short selection reduces the work, but the index,
+individual frames and output must still fit their safety limits.
+
 ## Browser requirements
 
 The supported browsers are the latest stable Chrome, Edge, Firefox, and Safari

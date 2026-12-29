@@ -1308,7 +1308,7 @@ impl PresentationOrder {
     }
 }
 
-// Independent of memory admission: at most 16,384 batches of 64 visits.
+// Bound total visits independently of memory and per-step work credits.
 // Charge one descriptor and one duration visit per sample. CTTS also needs
 // heap construction and one extraction per sample (heap depth at most 18).
 fn expanded_work_admitted(samples: usize, has_ctts: bool) -> bool {
