@@ -6,6 +6,7 @@
 import { schedulerYield as yieldToMain } from '@piesp/browser-core/util';
 import { MAX_FILE_SIZE } from '@utils/constants';
 
+import { EbmlHeaderReads } from './ebml-header-reads';
 import { RANGE_HEADER_BYTES, rangeContainerTag, ownedInputLimit } from './owned-demux-intake';
 import {
   ownedReadCreditStats,
@@ -304,6 +305,7 @@ export class OwnedDemuxSession {
   private readonly wasm: DemuxExports;
   private readonly source: RangeSource;
   private readonly sourceIsBlob: boolean;
+  private headers: EbmlHeaderReads | undefined;
   private active = true;
   private ready = false;
   private analyzing = false;
@@ -454,8 +456,16 @@ export class OwnedDemuxSession {
           if (length < 1 || length > 64 * 1024 || start + length > this.source.size)
             throw new Error('Owned demux invalid input request');
           const window = new Uint8Array(
-            await readOwnedRange(this.source, start, start + length, signal)
+            await (this.headers
+              ? this.headers.read(start, length)
+              : readOwnedRange(this.source, start, start + length, signal))
           );
+          if (
+            steps === 0 &&
+            this.source.size > MAX_FILE_SIZE &&
+            rangeContainerTag(window, this.source.size) === 2
+          )
+            this.headers = new EbmlHeaderReads(this.source, signal);
           this.rangeReads++;
           this.sourceReadBytes += window.byteLength;
           yieldDeadline = 0;
@@ -503,6 +513,8 @@ export class OwnedDemuxSession {
       this.release();
       throw error;
     } finally {
+      this.headers?.release();
+      this.headers = undefined;
       this.analyzing = false;
     }
   }
@@ -1302,6 +1314,8 @@ export class OwnedDemuxSession {
 
   release(): void {
     if (!this.active) return;
+    this.headers?.release();
+    this.headers = undefined;
     this.evictPacketWindow();
     this.packetWindowEnabled = false;
     this.active = false;
