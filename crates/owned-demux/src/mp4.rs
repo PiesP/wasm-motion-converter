@@ -1308,9 +1308,9 @@ impl PresentationOrder {
     }
 }
 
-// Bound total visits independently of memory and per-step work credits.
-// Charge one descriptor and one duration visit per sample. CTTS also needs
-// heap construction and one extraction per sample (heap depth at most 18).
+pub(crate) const LARGE_TRACK_SAMPLES: usize = 200_000;
+
+// Bound descriptor and duration visits plus CTTS heap work (depth at most 18).
 fn expanded_work_admitted(samples: usize, has_ctts: bool) -> bool {
     const MAX_VISITS: usize = 1 << 20;
     let visits = samples.saturating_mul(2);
@@ -1375,10 +1375,10 @@ impl IndexBuilder {
         if fixed_size == 0 && !expanded_work_admitted(sizes.count, ctts.is_some()) {
             return Err(Error::ResourceLimit);
         }
-        // Keep the existing small non-CTTS admission. Charge actual capacity
-        // for every newly admitted large table, including allocation rounding.
-        let check_capacity =
-            ctts.is_some() || sizes.count >= crate::mp4_compact::LARGE_TRACK_SAMPLES;
+        // Keep the existing small non-CTTS admission. On larger tracks,
+        // charge actual allocation capacity even without presentation scratch.
+        // Use the same sample threshold as the compact index selector.
+        let check_capacity = ctts.is_some() || sizes.count >= LARGE_TRACK_SAMPLES;
         let retained_raw = if check_capacity {
             raw.capacity()
         } else {
