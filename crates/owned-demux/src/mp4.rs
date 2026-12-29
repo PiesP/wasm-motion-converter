@@ -812,6 +812,53 @@ mod tests {
     }
 
     #[test]
+    fn variable_sample_work_is_admitted_before_expansion() {
+        assert!(expanded_work_admitted(264_192, true));
+        assert!(expanded_work_admitted(299_593, true));
+        assert!(!expanded_work_admitted(299_594, true));
+        assert!(expanded_work_admitted(524_288, false));
+        assert!(!expanded_work_admitted(524_289, false));
+        assert!(!expanded_work_admitted(usize::MAX, true));
+    }
+
+    #[test]
+    fn expanded_index_rejects_dangling_tables_even_on_the_last_credit() {
+        let table = |kind, words: &[u32]| {
+            atom(
+                kind,
+                &words
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for bad in [b"stsc", b"stss", b"stts", b"ctts", b"none"] {
+            let raw = [
+                table(b"stsz", &[0, 0, 2, 1, 2]),
+                table(b"stco", &[0, 1, 100]),
+                if bad == b"stsc" {
+                    table(b"stsc", &[0, 2, 1, 2, 1, 2, 1, 1])
+                } else {
+                    table(b"stsc", &[0, 1, 1, 2, 1])
+                },
+                table(b"stss", &[0, 1, if bad == b"stss" { 3 } else { 1 }]),
+                table(b"stts", &[0, 1, if bad == b"stts" { 3 } else { 2 }, 1]),
+                table(b"ctts", &[0, 1, if bad == b"ctts" { 3 } else { 2 }, 0]),
+            ]
+            .concat();
+            let mut track = index_track();
+            let len = raw.len();
+            let mut builder = IndexBuilder::new(raw, (0, len), 103, &mut track).unwrap();
+            if bad == b"none" {
+                assert_eq!(builder.advance(&mut track, 2), Ok(false));
+                assert_eq!(builder.advance(&mut track, 64), Ok(true));
+            } else {
+                assert_eq!(builder.advance(&mut track, 2), Err(Error::Invalid));
+            }
+        }
+    }
+
+    #[test]
     fn classic_ctts_scratch_is_admitted_before_packet_allocation() {
         const COUNT: u32 = 800_000;
         let mut stsz = vec![0; 12];
@@ -1261,6 +1308,20 @@ impl PresentationOrder {
     }
 }
 
+// Independent of memory admission: at most 16,384 batches of 64 visits.
+// Charge one descriptor and one duration visit per sample. CTTS also needs
+// heap construction and one extraction per sample (heap depth at most 18).
+fn expanded_work_admitted(samples: usize, has_ctts: bool) -> bool {
+    const MAX_VISITS: usize = 1 << 20;
+    let visits = samples.saturating_mul(2);
+    let heap = if has_ctts {
+        samples.saturating_add(samples / 2)
+    } else {
+        0
+    };
+    visits.saturating_add(heap) <= MAX_VISITS
+}
+
 fn index_memory_admitted(
     raw_capacity: usize,
     description_capacity: usize,
@@ -1311,14 +1372,19 @@ impl IndexBuilder {
             .map(|body| table(&raw, body, 8, 4))
             .transpose()?;
         let presentation_count = if ctts.is_some() { sizes.count } else { 0 };
-        // Preserve the existing non-CTTS admission; count actual retained capacities
-        // when adding presentation scratch to the CTTS route.
-        let retained_raw = if ctts.is_some() {
+        if fixed_size == 0 && !expanded_work_admitted(sizes.count, ctts.is_some()) {
+            return Err(Error::ResourceLimit);
+        }
+        // Keep the existing small non-CTTS admission. Charge actual capacity
+        // for every newly admitted large table, including allocation rounding.
+        let check_capacity =
+            ctts.is_some() || sizes.count >= crate::mp4_compact::LARGE_TRACK_SAMPLES;
+        let retained_raw = if check_capacity {
             raw.capacity()
         } else {
             raw.len()
         };
-        let retained_description = if ctts.is_some() {
+        let retained_description = if check_capacity {
             track.description.capacity()
         } else {
             track.description.len()
@@ -1335,7 +1401,7 @@ impl IndexBuilder {
             .packets
             .try_reserve_exact(sizes.count)
             .map_err(|_| Error::ResourceLimit)?;
-        if ctts.is_some()
+        if check_capacity
             && !index_memory_admitted(
                 retained_raw,
                 retained_description,
@@ -1428,10 +1494,6 @@ impl IndexBuilder {
     pub fn advance(&mut self, track: &mut Track, credit: u32) -> Result<bool, Error> {
         for _ in 0..credit.clamp(1, 64) {
             if self.sample_at == self.sizes.count {
-                if self.chunk_at + 1 != self.offsets.count || self.sample_in_chunk != self.per_chunk
-                {
-                    return Err(Error::Invalid);
-                }
                 if let Some(order) = &mut self.presentation {
                     if !order.advance(&mut track.packets)? {
                         continue;
@@ -1549,14 +1611,26 @@ impl IndexBuilder {
             self.offset = end;
             self.sample_at += 1;
             self.sample_in_chunk += 1;
-        }
-        if self.sample_at == self.sizes.count {
-            if self.chunk_at + 1 != self.offsets.count || self.sample_in_chunk != self.per_chunk {
-                return Err(Error::Invalid);
+            if self.sample_at == self.sizes.count {
+                // Check every table before presentation sorting, including
+                // when the final sample consumes the last unit of credit.
+                if self.chunk_at + 1 != self.offsets.count
+                    || self.sample_in_chunk != self.per_chunk
+                    || self.chunk_run_at + 1 != self.stsc.count
+                    || self.stts_remaining != 0
+                    || self.stts_at != self.stts.count
+                    || self
+                        .ctts
+                        .is_some_and(|ctts| self.ctts_remaining != 0 || self.ctts_at != ctts.count)
+                    || self.stss.is_some_and(|stss| self.stss_at != stss.count)
+                {
+                    return Err(Error::Invalid);
+                }
+                if self.presentation.is_none() {
+                    return Ok(true);
+                }
             }
-            Ok(self.presentation.is_none())
-        } else {
-            Ok(false)
         }
+        Ok(false)
     }
 }

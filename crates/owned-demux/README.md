@@ -54,7 +54,14 @@ Packet presentation times need not increase in decode order. Metadata duration
 uses the final indexed presentation end, not an untrusted MP4 mdhd duration.
 Native decoding/configuration capabilities remain browser-dependent.
 
-Large classic MP4 tracks retain checked STSZ, STCO/CO64, STSC, STTS, CTTS and
+Classic MP4 tracks with variable sample sizes use expanded descriptors.
+Admission checks the existing 32 MiB metadata budget and separately bounds
+construction to 1,048,576 visits, including the duration scan and CTTS heap
+operations. The compact builder keeps its independent 108,000 work limit.
+The parser chooses once from STSZ before allocation. It never retries a
+rejected build with another index.
+
+Large fixed-size classic MP4 tracks retain checked STSZ, STCO/CO64, STSC, STTS, CTTS and
 STSS tables with sparse byte prefixes and run starts. Packet descriptors are
 computed from those records in decode order. CTTS tracks retain a presentation
 index proportional to the number of CTTS runs: sorted run starts and prefix

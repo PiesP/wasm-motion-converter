@@ -168,9 +168,8 @@ describe('compiled demux malformed input bounds', () => {
 
 // Reuse the AVC description and sync table with a synthetic IDR marker.
 // A single compact chunk swaps the first two timestamps with signed CTTS.
-function compactAvc(): Blob {
+function indexedAvc(variable = false, count = 200_000): Blob {
   const bytes = fixture('avc-baseline.mp4');
-  const count = 200_000;
   const data = bytes.indexOf('mdat') + 4;
   const moov = bytes.subarray(bytes.indexOf('moov') - 4);
   const sizes = moov.indexOf('stsz') - 4;
@@ -181,9 +180,14 @@ function compactAvc(): Blob {
     words.forEach((word, i) => result.writeInt32BE(word, 8 + 4 * i));
     return result;
   };
+  const sizeBox = box('stsz', 0, variable ? 0 : 5, count);
+  const entries = Buffer.alloc(variable ? count * 4 : 0);
+  for (let offset = 0; offset < entries.length; offset += 4) entries.writeUInt32BE(5, offset);
+  sizeBox.writeUInt32BE(sizeBox.length + entries.length, 0);
   const tables = Buffer.concat([
     box('ctts', 1 << 24, 3, 1, 1, 1, -1, count - 2, 0),
-    box('stsz', 0, 5, count),
+    sizeBox,
+    entries,
   ]);
   const end = sizes + moov.readUInt32BE(sizes);
   for (const type of ['moov', 'trak', 'mdia', 'minf', 'stbl']) {
@@ -204,7 +208,7 @@ function compactAvc(): Blob {
 }
 
 it('allows a signed CTTS lookup inside a compact seek and releases both leases', async () => {
-  const session = new OwnedDemuxSession(compactAvc(), module);
+  const session = new OwnedDemuxSession(indexedAvc(), module);
   try {
     const track = await session.analyze();
     expect(track.packetCount).toBe(200_000);
@@ -214,6 +218,38 @@ it('allows a signed CTTS lookup inside a compact seek and releases both leases',
     await expect(session.exportIndex()).resolves.toBeNull();
     expect((await session.packetAsync(0)).ptsTicks).toBe(1n);
   } finally {
+    session.release();
+  }
+});
+
+it('admits dense variable samples through expansion and bounds work before the first packet', async () => {
+  const large = new OwnedDemuxSession(indexedAvc(true, 264_192), module);
+  const excess = new OwnedDemuxSession(indexedAvc(true, 300_000), module);
+  try {
+    const track = await large.analyze();
+    expect(track.packetCount).toBe(264_192);
+    expect(large.transferStats.indexMode).toBe('expanded');
+    expect(large.transferStats.wasmCapacityBytes).toBeLessThanOrEqual(MAX_WASM);
+    expect(large.packet(1).ptsTicks).toBe(0n);
+    expect(large.packet(264_191).offset).toBe(48n + 264_191n * 5n);
+    await expect(large.findVerifiedKey(2 / track.timescale)).resolves.toBe(0);
+    await expect(large.exportIndex()).resolves.toBeNull();
+    await expect(excess.analyze()).rejects.toThrow('parser error 3');
+  } finally {
+    large.release();
+    excess.release();
+  }
+});
+
+it('yields and honors Stop while building a dense variable index', async () => {
+  const session = new OwnedDemuxSession(indexedAvc(true, 264_192), module);
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 0);
+  try {
+    await expect(session.analyze(abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(session.transferStats.stepCalls).toBeLessThan(264_192 / 64);
+  } finally {
+    clearTimeout(timer);
     session.release();
   }
 });

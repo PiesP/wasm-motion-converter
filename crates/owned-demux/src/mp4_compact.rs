@@ -10,6 +10,7 @@ use crate::{Error, Packet, Track, INPUT_CAPACITY, MAX_SAMPLES, METADATA_BUDGET, 
 // Bound metadata work independently of bytes and the logical packet count. A
 // fixed-size run can represent many packets without visiting each packet.
 const MAX_BUILD_WORK: usize = 108_000;
+pub(crate) const LARGE_TRACK_SAMPLES: usize = 200_000;
 
 fn check_build_work(
     variable_samples: usize,
@@ -618,7 +619,9 @@ impl CompactBuilder {
         if count == 0 || count > MAX_SAMPLES {
             return Err(Error::ResourceLimit);
         }
-        Ok(count >= 200_000)
+        // Only fixed-size runs can skip the per-sample build work. A variable
+        // STSZ track this large exceeds the compact work cap on sizes alone.
+        Ok(count >= LARGE_TRACK_SAMPLES && u32be(sizes, 4)? != 0)
     }
 
     pub fn new(
