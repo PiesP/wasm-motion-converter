@@ -22,8 +22,8 @@ it('uses exact offsets and lengths only, and releases all speculative credit', a
     await reader.read(0, 128);
     expect(slice.mock.calls).toEqual([
       [0, 128],
-      [512, 640],
       [256, 384],
+      [512, 640],
     ]);
     expect(ownedReadCreditStats().liveBytes).toBe(256);
     expect((await reader.read(256, 8)).byteLength).toBe(8);
@@ -91,9 +91,34 @@ it('counts each physical prefix once and does not issue reads over the remaining
     await reader.read(0, 128);
     expect(remaining).toBe(0);
     expect(slice).toHaveBeenCalledTimes(2);
-    await reader.read(512, 128);
-    await expect(reader.read(256, 128)).rejects.toThrow('metadata read limit');
+    await reader.read(256, 128);
+    await expect(reader.read(512, 128)).rejects.toThrow('metadata read limit');
     expect(slice).toHaveBeenCalledTimes(2);
+  } finally {
+    reader.release();
+  }
+  expect(ownedReadCreditStats().liveBytes).toBe(0);
+});
+
+it('resumes nearby block predictions as full prefix slots are consumed', async () => {
+  const starts = new Set<number>();
+  const slice = vi.fn((start: number) => ({
+    arrayBuffer: async () => {
+      starts.add(start);
+      return start % 512 === 0 ? header() : new ArrayBuffer(128);
+    },
+  }));
+  const reader = new EbmlHeaderReads({ size: 51200, slice }, () => true);
+  try {
+    await reader.read(0, 128);
+    await vi.waitFor(() => expect(starts.size).toBe(65));
+    expect(ownedReadCreditStats().liveBytes).toBe(64 * 128);
+    for (let i = 1; i <= 8; i++) await reader.read(i * 256, 128);
+    await vi.waitFor(() => expect(starts.size).toBe(73));
+    expect([...starts].sort((a, b) => a - b)).toEqual(
+      Array.from({ length: 73 }, (_, i) => i * 256)
+    );
+    expect(slice).toHaveBeenCalledTimes(73);
   } finally {
     reader.release();
   }

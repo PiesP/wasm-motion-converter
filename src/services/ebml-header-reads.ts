@@ -36,6 +36,10 @@ function extent(bytes: Uint8Array, at: number, limit: number) {
  * until the parser consumes them or the session releases the entire scan. */
 export class EbmlHeaderReads {
   private readonly entries = new Map<number, Entry>();
+  // Unissued hints own only offsets. Keep the nearest streams when a
+  // cluster finishes before the parser has consumed its predecessors.
+  private readonly pending = new Map<number, number | undefined>();
+  private cursor = -1;
   private active = 0;
   private stopped = false;
   constructor(
@@ -45,36 +49,45 @@ export class EbmlHeaderReads {
   ) {}
 
   private suggest(at: number, clusterEnd?: number) {
-    if (
-      this.stopped ||
-      this.signal?.aborted ||
-      this.active >= PARALLEL ||
-      this.entries.size >= MAX_PREFIXES ||
-      this.entries.has(at) ||
-      at < 0 ||
-      at + PREFIX > this.source.size
-    )
-      return;
-    const lease = tryAcquireOwnedReadLease(PREFIX);
-    if (!lease) return;
-    if (!this.charge(PREFIX)) {
-      lease.release();
-      return;
-    }
-    this.active++;
-    const result = readOwnedRangeWithLease(this.source, at, at + PREFIX, lease, this.signal).then(
-      (bytes) => {
-        this.active--;
-        if (!this.stopped && bytes.byteLength === PREFIX)
-          this.predict(at, new Uint8Array(bytes), clusterEnd);
-        return { bytes };
-      },
-      (error: unknown) => {
-        this.active--;
-        return { error };
+    if (at <= this.cursor || at + PREFIX > this.source.size || this.entries.has(at)) return;
+    this.pending.set(at, clusterEnd);
+    if (this.pending.size > PARALLEL + 1) this.pending.delete(Math.max(...this.pending.keys()));
+  }
+
+  private drain() {
+    while (
+      !this.stopped &&
+      !this.signal?.aborted &&
+      this.active < PARALLEL &&
+      this.entries.size < MAX_PREFIXES &&
+      this.pending.size
+    ) {
+      const at = Math.min(...this.pending.keys());
+      const clusterEnd = this.pending.get(at);
+      const lease = tryAcquireOwnedReadLease(PREFIX);
+      if (!lease) return;
+      if (!this.charge(PREFIX)) {
+        lease.release();
+        return;
       }
-    );
-    this.entries.set(at, { lease, result });
+      this.pending.delete(at);
+      this.active++;
+      const result = readOwnedRangeWithLease(this.source, at, at + PREFIX, lease, this.signal).then(
+        (bytes) => {
+          this.active--;
+          if (!this.stopped && bytes.byteLength === PREFIX)
+            this.predict(at, new Uint8Array(bytes), clusterEnd);
+          this.drain();
+          return { bytes };
+        },
+        (error: unknown) => {
+          this.active--;
+          this.drain();
+          return { error };
+        }
+      );
+      this.entries.set(at, { lease, result });
+    }
   }
 
   private predict(at: number, bytes: Uint8Array, boundary?: number) {
@@ -106,6 +119,10 @@ export class EbmlHeaderReads {
   }
 
   async read(start: number, length: number): Promise<ArrayBuffer> {
+    // Rust walks the EBML elements in source order. An exact read always
+    // takes precedence over work still waiting for a slot.
+    this.cursor = Math.max(this.cursor, start);
+    for (const at of this.pending.keys()) if (at <= this.cursor) this.pending.delete(at);
     const entry = length === PREFIX ? this.entries.get(start) : undefined;
     if (entry) {
       try {
@@ -115,11 +132,13 @@ export class EbmlHeaderReads {
       } finally {
         this.entries.delete(start);
         entry.lease.release();
+        this.drain();
       }
     }
     if (!this.charge(length)) throw new Error('Owned demux metadata read limit exceeded');
     const bytes = await readOwnedRange(this.source, start, start + length, this.signal);
     if (bytes.byteLength === PREFIX) this.predict(start, new Uint8Array(bytes));
+    this.drain();
     return bytes;
   }
 
@@ -127,5 +146,6 @@ export class EbmlHeaderReads {
     this.stopped = true;
     for (const { lease } of this.entries.values()) lease.release();
     this.entries.clear();
+    this.pending.clear();
   }
 }
