@@ -318,7 +318,7 @@ impl Import {
             return Err(Error::Invalid);
         }
         let format = parse_format(b[12])?;
-        if self.file_len > STANDARD_INPUT_LIMIT && format != Format::Mp4 {
+        if self.file_len > STANDARD_INPUT_LIMIT && !matches!(format, Format::Mp4 | Format::Ebml) {
             return Err(Error::ResourceLimit);
         }
         let count = u32::from_le_bytes(b[24..28].try_into().unwrap()) as usize;
@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn extended_source_snapshot_import_only_accepts_mp4() {
+    fn extended_source_snapshot_import_admits_only_range_containers() {
         let track = fixture();
         let file_len = STANDARD_INPUT_LIMIT + 1;
         for (format, tag) in [(Format::Mp4, 1), (Format::Ebml, 2), (Format::Ts, 3)] {
@@ -646,7 +646,7 @@ mod tests {
             let crc = !crc32(!0, &bytes[..crc_at]);
             bytes[crc_at..].copy_from_slice(&crc.to_le_bytes());
             let mut import = Import::new(bytes.len(), file_len).unwrap();
-            if format == Format::Mp4 {
+            if matches!(format, Format::Mp4 | Format::Ebml) {
                 import.feed(&bytes).unwrap();
                 assert!(import.step().unwrap());
                 assert_eq!(import.take().unwrap().1, format);

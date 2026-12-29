@@ -129,16 +129,33 @@ The idle selected state retains no parser instance or codec scratch peak.
 
 ## Bounds and qualification limits
 
-The standard input limit is 500 MiB. The host admits file-backed range reads
-up to 16 GiB when the source has a leading ordinary MP4 file-type box.
-Above 512 MiB the selected video track must have a populated classic sample
-table. Fragment-only tracks retain the previous limit. File length and packet
-positions are 64-bit integers. Only the current requested ranges enter memory.
-The input cap admits analysis, not a guarantee of successful conversion.
-The selected interval controls duration advice and output planning. Decode
-starts at a verified keyframe, so preroll still consumes packet credits.
-At the extended limit, fresh analysis checks that prefix and snapshot import
-requires the MP4 format. The host verifies the source prefix before importing.
+The standard input and full ArrayBuffer limit is 500 MiB. The host admits
+file-backed MP4 (including fragmented MP4), WebM and Matroska through 16 GiB.
+A large file needs a leading ordinary MP4 file-type box or an EBML header.
+The Rust parser checks the complete EBML header and its WebM or Matroska
+document type. When importing a retained index the host checks the fresh
+source prefix against the snapshot format tag. MPEG-TS remains on the standard
+path because its payloads require sequential reconstruction.
+
+For extended inputs a fresh index scan is limited to 262,144 range requests
+and 128 MiB of cumulative reads. These limits count repeated bytes and
+operate independently of the live allocation guards. A fragmented input is
+also limited to 1,048,576 declared samples across all tracks and all fragments.
+Unselected tracks still consume work. Empty sample runs are rejected.
+
+The parser builds its own index from cluster and block headers or MP4 fragment
+tables. Cues, SeekHead and movie fragment random access tables are optional.
+The initial pass may span the full file, even for a short clip. The parser
+skips payload extents and reads 128-byte prefixes on large EBML misses and
+1 KiB for large fragmented MP4 after track selection, expanding only for
+required table or lace headers. A small host-side lookahead can overlap ordinary block
+prefixes across adjacent clusters. It holds up to 64 prefixes of 128 bytes
+with at most six speculative reads in flight. Every request uses realm read
+credit and counts against the scan budget. Only exact requested ranges reach
+the parser. Finite cluster sizes are required. Original
+presentation times, verified-key preroll, bounded snapshots and output
+selection apply to the selected interval.
+
 Header reads remain bounded to 64 KiB. The packet/read-credit, metadata/index,
 linear and aggregate demux ceilings remain 16, 32, 64 and 128 MiB respectively.
 Resource admission includes growth overlap, main snapshot master, job copy,

@@ -310,6 +310,78 @@ selection, conversion and download timings and awaits deletion of the guest
 fixture. Use the separate resource measurement for browser memory and read
 counts. Move the ignored recipe out of the checkout after the focused run.
 
+### WebM, MKV and fragmented MP4 above 4 GiB
+
+Stage the three pinned reconstruction recipes as
+`validation/windows/inputs/large-container-{webm,mkv,fmp4}.bin`. The recipe
+SHA-256 and length pins are in `large-container-trim.ts`. Select
+`--scenario large-container-trim --browser msedge --mode desktop` through the
+Windows controller. Allocate space for the largest reconstructed file
+(4,439,206,967 bytes), the extracted bundle and the small saved animations.
+
+The profile reconstructs one physical input at a time from its verified recipe
+and hashes it before opening the file picker. It saves GIF and WebP for the
+first, middle and last two seconds. The app uses Low quality, 50% scale, smart
+frame skipping off and repeat forever. The decoder checks the saved animation
+dimensions, frame timing and loop state. The start and middle clips cover
+the same source frames at different offsets, and the end covers a different
+GOP. The result records selection, conversion and download timings. The
+browser context closes and the reconstructed input is deleted after each
+fixture. Use the separate resource measurement for browser memory and source
+reads.
+
+#### Recreate the pinned recipes
+
+Use the Debian FFmpeg 7.1.6 build with libx264 and libvpx. Run from the
+repository root with a fresh private `scratch` directory on a volume with
+at least 14 GiB free. The commands create synthetic inputs only. The
+scenario verifies the pinned hashes before reading the recipes. A codec
+or muxer build change may yield different bytes.
+
+```bash
+video=(-nostdin -hide_banner -loglevel error -threads 4 -f lavfi
+  -i testsrc2=size=1280x720:rate=24:duration=4
+  -vf noise=alls=32:allf=t+u:all_seed=708 -an -pix_fmt yuv420p -g 48 -threads 4)
+ffmpeg "${video[@]}" -c:v libx264 -preset veryfast -crf 14 -bf 0 -keyint_min 48 -sc_threshold 0 -n "$scratch/avc.mp4"
+ffmpeg "${video[@]}" -c:v libvpx -deadline realtime -cpu-used 5 -b:v 0 -crf 12 -qmin 12 -qmax 12 -keyint_min 48 -auto-alt-ref 0 -n "$scratch/vp8.ivf"
+mux=(-map 0:v -c copy -an -fflags +bitexact)
+clusters=(-cluster_time_limit 2000 -write_crc32 0)
+ffmpeg -nostdin -stream_loop 125 -i "$scratch/vp8.ivf" "${mux[@]}" "${clusters[@]}" -n "$scratch/webm.webm"
+ffmpeg -nostdin -stream_loop 101 -i "$scratch/avc.mp4" "${mux[@]}" "${clusters[@]}" -n "$scratch/mkv.mkv"
+ffmpeg -nostdin -stream_loop 101 -i "$scratch/avc.mp4" "${mux[@]}" -movflags +frag_keyframe+empty_moov+default_base_moof -n "$scratch/fmp4.mp4"
+python3 -I - "$scratch" <<'PYTHON'
+from pathlib import Path
+import hashlib, json, struct, subprocess, sys
+
+for name, extension, duration in [('webm', 'webm', 504), ('mkv', 'mkv', 408), ('fmp4', 'mp4', 408)]:
+    path = Path(sys.argv[1]) / f'{name}.{extension}'
+    probe = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        '-show_packets', '-show_entries', 'packet=pos,size', '-of', 'json', path])
+    parts, pool, offsets = [], bytearray(), {}
+    sha = hashlib.sha256()
+    with path.open('rb') as source:
+        def append(count):
+            assert 0 < count <= 4 * 1024**2
+            data = source.read(count)
+            assert len(data) == count
+            sha.update(data)
+            key = hashlib.sha256(data).digest()
+            if key not in offsets:
+                offsets[key] = len(pool)
+                pool.extend(data)
+            parts.append([offsets[key], count])
+
+        for packet in json.loads(probe)['packets']:
+            append(int(packet['pos']) + 32 - source.tell())
+            append(int(packet['size']) - 64)
+        append(path.stat().st_size - source.tell())
+    header = json.dumps(dict(name=name, bytes=path.stat().st_size, sha256=sha.hexdigest(),
+        duration=duration, parts=parts), separators=(',', ':')).encode()
+    with Path(f'validation/windows/inputs/large-container-{name}.bin').open('xb') as output:
+        output.write(struct.pack('<I', len(header)) + header + pool)
+PYTHON
+```
+
 For focused packet-lookup qualification, run `vp run prepare:e2e:fixture` and put
 `{"scenario":"packet-lookup"}` in the ignored
 `validation/windows/inputs/packet-lookup.json` selector, with other focused

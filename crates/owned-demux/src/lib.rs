@@ -20,8 +20,13 @@ pub const METADATA_BUDGET: usize = 32 * 1024 * 1024;
 pub const PACKET_BUDGET: u32 = 16 * 1024 * 1024 - 1024;
 pub const MAX_SAMPLES: usize = 100_000_000;
 const STANDARD_INPUT_LIMIT: u64 = 500 * 1024 * 1024;
-const FRAGMENTED_MP4_INPUT_LIMIT: u64 = 512 * 1024 * 1024;
-const MP4_INPUT_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+// Bounds on metadata work for range-backed inputs, separate from resident memory.
+const MAX_RANGE_REQUESTS: usize = 1 << 18;
+const MAX_RANGE_READ_BYTES: usize = 128 * 1024 * 1024;
+const MAX_FRAGMENT_SAMPLES: usize = 1 << 20;
+#[cfg(test)]
+const PREVIOUS_MP4_LIMIT: u64 = 512 * 1024 * 1024;
+const RANGE_INPUT_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -91,6 +96,9 @@ pub struct Mp4Session {
     compact_builder: Option<mp4_compact::CompactBuilder>,
     compact_index: Option<mp4_compact::CompactIndex>,
     classic_selected: bool,
+    remaining_reads: usize,
+    remaining_bytes: usize,
+    remaining_fragment_samples: usize,
     fragment: Option<mp4::FragmentBuilder>,
     track: Option<Track>,
     status: Status,
@@ -160,7 +168,7 @@ struct PendingBox {
 
 impl Mp4Session {
     pub fn new(len: u64) -> Result<Self, Error> {
-        if !(8..=MP4_INPUT_LIMIT).contains(&len) {
+        if !(8..=RANGE_INPUT_LIMIT).contains(&len) {
             return Err(Error::ResourceLimit);
         }
         Ok(Self {
@@ -174,6 +182,13 @@ impl Mp4Session {
             compact_builder: None,
             compact_index: None,
             classic_selected: false,
+            remaining_reads: MAX_RANGE_REQUESTS,
+            remaining_bytes: MAX_RANGE_READ_BYTES,
+            remaining_fragment_samples: if len > STANDARD_INPUT_LIMIT {
+                MAX_FRAGMENT_SAMPLES
+            } else {
+                MAX_SAMPLES
+            },
             fragment: None,
             track: None,
             status: Status::Yield,
@@ -496,7 +511,25 @@ impl Mp4Session {
             return Ok(Some(&self.input[start..start + wanted]));
         }
         let available = self.len - offset;
-        let length = available.min(INPUT_CAPACITY as u64) as u32;
+        // An EBML block can be followed by hundreds of KiB of media. Read
+        // only a small prefix unless a larger table or lace header is needed.
+        let extended = self.len > STANDARD_INPUT_LIMIT;
+        let read_ahead = match self.format {
+            Format::Ebml if extended => 128,
+            Format::Mp4 if extended && self.track.is_some() && !self.classic_selected => 1024,
+            _ => INPUT_CAPACITY,
+        };
+        let length = available.min(read_ahead.max(wanted) as u64) as u32;
+        if extended {
+            self.remaining_reads = self
+                .remaining_reads
+                .checked_sub(1)
+                .ok_or(Error::ResourceLimit)?;
+            self.remaining_bytes = self
+                .remaining_bytes
+                .checked_sub(length as usize)
+                .ok_or(Error::ResourceLimit)?;
+        }
         self.need = Some(Request { offset, length });
         self.status = Status::NeedInput;
         Ok(None)
@@ -525,10 +558,31 @@ impl Mp4Session {
                     return Ok(());
                 };
                 let size = u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
-                if &header[4..8] != b"ftyp" || size < 16 || size % 4 != 0 || size > len {
+                if size == ebml::EBML {
+                    let (_, body, head) = ebml::header(header, 0)?;
+                    if body == 0 || body > (INPUT_CAPACITY - head) as u64 {
+                        return Err(Error::ResourceLimit);
+                    }
+                    let Some(bytes) = self.window(0, head + body as usize)? else {
+                        return Ok(());
+                    };
+                    let fields =
+                        ebml::children(&bytes[head..], 64).map_err(|_| Error::ResourceLimit)?;
+                    let mut types = fields
+                        .iter()
+                        .filter(|(id, _)| *id == 0x4282)
+                        .map(|(_, value)| *value);
+                    if !matches!(types.next(), Some(b"webm" | b"matroska"))
+                        || types.next().is_some()
+                    {
+                        return Err(Error::ResourceLimit);
+                    }
+                    Format::Ebml
+                } else if &header[4..8] == b"ftyp" && size >= 16 && size % 4 == 0 && size <= len {
+                    Format::Mp4
+                } else {
                     return Err(Error::ResourceLimit);
                 }
-                Format::Mp4
             } else {
                 let Some(prefix) = self.window(0, 5)? else {
                     return Ok(());
@@ -573,7 +627,7 @@ impl Mp4Session {
             }
             if let Some(fragment) = &mut self.fragment {
                 let track = self.track.as_mut().ok_or(Error::Invalid)?;
-                if fragment.advance(track, 64)? {
+                if fragment.advance(track, 64, &mut self.remaining_fragment_samples)? {
                     self.fragment = None;
                 }
                 self.status = Status::Yield;
@@ -599,10 +653,6 @@ impl Mp4Session {
                         return Err(Error::Invalid);
                     }
                     let (mut track, tables) = mp4::parse_moov(&pending.data)?;
-                    // Larger files must support indexed seeks without scanning fragment bodies.
-                    if tables.is_none() && self.len > FRAGMENTED_MP4_INPUT_LIMIT {
-                        return Err(Error::Unsupported);
-                    }
                     if let Some(range) = tables {
                         self.classic_selected = true;
                         if mp4_compact::CompactBuilder::preferred(&pending.data, range)? {
@@ -783,38 +833,41 @@ impl Mp4Session {
                 }
                 continue;
             }
-            if self
-                .ebml
-                .stack
-                .last()
-                .is_some_and(|frame| frame.id == ebml::CLUSTER && self.cursor == frame.end)
-                && !self.ebml.presentation.is_empty()
-            {
-                if let Some((_, index)) = self.ebml.presentation.last_key_value() {
-                    let packet = &self.track.as_ref().ok_or(Error::Invalid)?.packets[*index];
-                    let end = packet
-                        .pts
-                        .checked_add(i64::try_from(packet.duration).map_err(|_| Error::Overflow)?)
-                        .ok_or(Error::Overflow)?;
-                    self.ebml.observed_duration = self
-                        .ebml
-                        .observed_duration
-                        .max(u64::try_from(end).map_err(|_| Error::Overflow)?);
-                }
-                for _ in 0..64 {
-                    if self.ebml.presentation.pop_first().is_none() {
-                        break;
-                    }
-                }
-                self.status = Status::Yield;
-                return Ok(());
-            }
             while self
                 .ebml
                 .stack
                 .last()
                 .is_some_and(|frame| self.cursor == frame.end)
             {
+                // Drain a cluster even when its last BlockGroup ended at the same byte.
+                if self
+                    .ebml
+                    .stack
+                    .last()
+                    .is_some_and(|frame| frame.id == ebml::CLUSTER)
+                    && !self.ebml.presentation.is_empty()
+                {
+                    if let Some((_, index)) = self.ebml.presentation.last_key_value() {
+                        let packet = &self.track.as_ref().ok_or(Error::Invalid)?.packets[*index];
+                        let end = packet
+                            .pts
+                            .checked_add(
+                                i64::try_from(packet.duration).map_err(|_| Error::Overflow)?,
+                            )
+                            .ok_or(Error::Overflow)?;
+                        self.ebml.observed_duration = self
+                            .ebml
+                            .observed_duration
+                            .max(u64::try_from(end).map_err(|_| Error::Overflow)?);
+                    }
+                    for _ in 0..64 {
+                        if self.ebml.presentation.pop_first().is_none() {
+                            break;
+                        }
+                    }
+                    self.status = Status::Yield;
+                    return Ok(());
+                }
                 let frame = self.ebml.stack.pop().unwrap();
                 if frame.id == ebml::BLOCK_GROUP {
                     if let (Some(index), Some(track)) = (frame.packet, self.track.as_mut()) {
@@ -1002,13 +1055,15 @@ impl Mp4Session {
                 let ranges = if flags & 0x06 == 0 {
                     ebml::lace_ranges(bytes, size, flags, head)?
                 } else {
-                    let n = usize::try_from(size.min(INPUT_CAPACITY as u64))
+                    // Retain the element header too, so a retry can resume
+                    // without alternating between two disjoint windows.
+                    let n = usize::try_from(size.min((INPUT_CAPACITY - header_len) as u64))
                         .map_err(|_| Error::ResourceLimit)?;
-                    let Some(header) = self.window(start, n)? else {
+                    let Some(header) = self.window(cursor, header_len + n)? else {
                         self.cursor = cursor;
                         return Ok(());
                     };
-                    ebml::lace_ranges(header, size, flags, head)?
+                    ebml::lace_ranges(&header[header_len..], size, flags, head)?
                 };
                 if self
                     .track
@@ -1038,9 +1093,15 @@ impl Mp4Session {
                     };
                     // Account for the old and replacement Vec arenas while reserve
                     // copies, the tree's worst-case nodes, description and input.
+                    let live_entries = self
+                        .ebml
+                        .presentation
+                        .len()
+                        .checked_add(ranges.len())
+                        .ok_or(Error::Overflow)?;
                     let live_bytes = overlap_capacity
                         .checked_mul(std::mem::size_of::<Packet>())
-                        .and_then(|n| n.checked_add(needed.checked_mul(96)?))
+                        .and_then(|n| n.checked_add(live_entries.checked_mul(96)?))
                         .and_then(|n| n.checked_add(track.description.capacity()))
                         .and_then(|n| n.checked_add(INPUT_CAPACITY + 8 * 1024))
                         .ok_or(Error::Overflow)?;
@@ -1699,9 +1760,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extended_mp4_requires_a_complete_leading_ftyp_header() {
+    fn extended_inputs_reject_unrecognized_or_malformed_headers() {
         assert!(matches!(
-            Mp4Session::new(MP4_INPUT_LIMIT + 1),
+            Mp4Session::new(RANGE_INPUT_LIMIT + 1),
             Err(Error::ResourceLimit)
         ));
         for (size, tag) in [
@@ -1711,11 +1772,11 @@ mod tests {
             (1, *b"ftyp"),
             (12, *b"ftyp"),
             (17, *b"ftyp"),
-            (FRAGMENTED_MP4_INPUT_LIMIT as u32 + 4, *b"ftyp"),
+            (PREVIOUS_MP4_LIMIT as u32 + 4, *b"ftyp"),
             (0x1a45_dfa3, *b"webm"),
             (0x4700_0000, *b"...."),
         ] {
-            let mut session = Mp4Session::new(FRAGMENTED_MP4_INPUT_LIMIT).unwrap();
+            let mut session = Mp4Session::new(PREVIOUS_MP4_LIMIT).unwrap();
             assert_eq!(session.step(1), Status::NeedInput);
             assert_eq!(
                 session.request(),
@@ -1735,7 +1796,7 @@ mod tests {
 
     #[test]
     fn extended_mp4_can_skip_to_a_box_above_the_standard_limit() {
-        let limit = FRAGMENTED_MP4_INPUT_LIMIT;
+        let limit = PREVIOUS_MP4_LIMIT;
         let mut session = Mp4Session::new(limit).unwrap();
         assert_eq!(session.step(1), Status::NeedInput);
         session.input[..16].copy_from_slice(b"\0\0\0\x10ftypisom\0\0\0\0");
@@ -1761,7 +1822,7 @@ mod tests {
             (1u64 << 32) + 7,
             (1u64 << 32) + 8,
             (1u64 << 32) + 9,
-            MP4_INPUT_LIMIT,
+            RANGE_INPUT_LIMIT,
         ] {
             let mut session = Mp4Session::new(len).unwrap();
             assert_eq!(session.step(1), Status::NeedInput);
@@ -1898,22 +1959,114 @@ mod tests {
         }
     }
 
+    fn elem(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        if body.len() < 127 {
+            out.push(0x80 | body.len() as u8);
+        } else if body.len() < 16_383 {
+            let len = body.len() as u16 | 0x4000;
+            out.extend_from_slice(&len.to_be_bytes());
+        } else {
+            let len = body.len() as u32 | 0x1000_0000;
+            out.extend_from_slice(&len.to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+    fn ebml_track() -> Track {
+        Track {
+            track_id: 1,
+            codec: *b"vp09",
+            width: 16,
+            height: 16,
+            display_width: 16,
+            display_height: 16,
+            color_primaries: 0,
+            color_transfer: 0,
+            color_matrix: 0,
+            color_full_range: -1,
+            timescale: 1_000_000_000,
+            duration: 0,
+            rotation: 0,
+            description: Vec::new(),
+            packets: Vec::new(),
+            fragment_default_duration: 1_000_000,
+            fragment_default_size: 0,
+            fragment_default_flags: 0,
+            edit_shift: 0,
+        }
+    }
+
+    #[test]
+    fn range_windows_charge_only_misses_and_never_issue_over_budget() {
+        let mut session = Mp4Session::new(RANGE_INPUT_LIMIT).unwrap();
+        session.format = Format::Ebml;
+        session.remaining_reads = 1;
+        session.remaining_bytes = 128;
+        let at = (1u64 << 32) + 13;
+        assert!(session.window(at, 1).unwrap().is_none());
+        assert_eq!(
+            session.request(),
+            Some(Request {
+                offset: at,
+                length: 128
+            })
+        );
+        session.feed(128).unwrap();
+        assert_eq!(session.window(at + 127, 1).unwrap().unwrap().len(), 1);
+        assert_eq!(session.remaining_reads, 0);
+        assert_eq!(session.remaining_bytes, 0);
+        assert_eq!(session.window(at + 128, 1), Err(Error::ResourceLimit));
+        assert!(session.request().is_none());
+        session.remaining_reads = 1;
+        assert_eq!(session.window(at + 128, 1), Err(Error::ResourceLimit));
+        assert!(session.request().is_none());
+    }
+
+    #[test]
+    fn large_laced_block_and_final_group_do_not_stall_the_next_cluster() {
+        let mut body = vec![0x81, 0, 0, 0x04, 1];
+        body.resize(INPUT_CAPACITY + 5, 0x77);
+        let group = elem(&[0xa0], &elem(&[0xa1], &body));
+        let mut segment = elem(&[0x1f, 0x43, 0xb6, 0x75], &group);
+        segment.extend(elem(
+            &[0x1f, 0x43, 0xb6, 0x75],
+            &elem(&[0xa3], &[0x81, 0, 3, 0x80, 0x88]),
+        ));
+        let base = 1u64 << 32;
+        let mut session = Mp4Session::new(base + segment.len() as u64).unwrap();
+        session.format = Format::Ebml;
+        session.cursor = base;
+        session.track = Some(ebml_track());
+        let mut reads = 0;
+        for _ in 0..32 {
+            match session.step(64) {
+                Status::NeedInput => {
+                    reads += 1;
+                    let r = session.request().unwrap();
+                    let at = (r.offset - base) as usize;
+                    let n = r.length as usize;
+                    assert!(n <= INPUT_CAPACITY);
+                    session.input[..n].copy_from_slice(&segment[at..at + n]);
+                    session.feed(n).unwrap();
+                }
+                Status::Yield => (),
+                Status::Complete => break,
+                Status::Error => panic!("unexpected error {:?}", session.error()),
+            }
+        }
+        assert_eq!(session.status, Status::Complete);
+        assert!(reads <= 4);
+        let packets = &session.track.as_ref().unwrap().packets;
+        assert_eq!(packets.len(), 3);
+        assert!(packets.iter().all(|p| p.offset > base && p.key));
+        assert_eq!(packets[0].size, 32768);
+        assert_eq!(packets[1].size, 32768);
+        assert_eq!(packets[2].size, 1);
+    }
+
     #[test]
     fn ebml_packet_capacity_grows_geometrically_within_admitted_budget() {
-        fn elem(id: &[u8], body: &[u8]) -> Vec<u8> {
-            let mut out = id.to_vec();
-            if body.len() < 127 {
-                out.push(0x80 | body.len() as u8);
-            } else if body.len() < 16_383 {
-                let len = body.len() as u16 | 0x4000;
-                out.extend_from_slice(&len.to_be_bytes());
-            } else {
-                let len = body.len() as u32 | 0x1000_0000;
-                out.extend_from_slice(&len.to_be_bytes());
-            }
-            out.extend_from_slice(body);
-            out
-        }
         // Build a Cluster with 200 unlaced SimpleBlocks plus one 3-frame fixed-lace SimpleBlock.
         let mut cluster_body = elem(&[0xe7], &[0]); // Timecode = 0
         for i in 0..200u16 {
@@ -1937,27 +2090,7 @@ mod tests {
         let mut session = Mp4Session::new(segment.len() as u64).unwrap();
         session.format = Format::Ebml;
         session.ebml.scale = 1_000_000;
-        session.track = Some(Track {
-            track_id: 1,
-            codec: *b"vp09",
-            width: 16,
-            height: 16,
-            display_width: 16,
-            display_height: 16,
-            color_primaries: 0,
-            color_transfer: 0,
-            color_matrix: 0,
-            color_full_range: -1,
-            timescale: 1_000_000_000,
-            duration: 0,
-            rotation: 0,
-            description: Vec::new(),
-            packets: Vec::new(),
-            fragment_default_duration: 1_000_000,
-            fragment_default_size: 0,
-            fragment_default_flags: 0,
-            edit_shift: 0,
-        });
+        session.track = Some(ebml_track());
 
         let mut capacities = Vec::new();
         for _ in 0..1024 {

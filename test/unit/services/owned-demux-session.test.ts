@@ -619,7 +619,7 @@ describe('large indexed MP4 ranges', () => {
     }
   });
 
-  it('keeps fragment-only input at the previous limit and rejects excess file sizes before reading', async () => {
+  it('admits fragmented input across the former boundary and rejects excess sizes before reading', async () => {
     const module = await wasm();
     const fragment = fixture('avc-fragmented');
     const makeFile = (length: number) => {
@@ -647,10 +647,96 @@ describe('large indexed MP4 ranges', () => {
     const source = makeFile(512 * 1024 ** 2 + 1);
     const session = new OwnedDemuxSession(source, module);
     try {
-      await expect(session.analyze()).rejects.toThrow('parser error 4');
+      expect((await session.analyze()).packetCount).toBeGreaterThan(0);
       expect(source.slice).toHaveBeenCalledOnce();
     } finally {
       session.release();
     }
   });
+});
+
+describe('large EBML ranges', () => {
+  it.each(['vp8.webm', 'avc.mkv'])(
+    'reads and reimports %s media after a 4 GiB Void',
+    async (id) => {
+      const { session: control, bytes } = await fixtureSession(id);
+      const module = await WebAssembly.compile(
+        Uint8Array.from(
+          readFileSync(new URL('../../../src/services/owned-demux.wasm', import.meta.url))
+        )
+      );
+      const gap = 2 ** 32;
+      const segment = Buffer.from(bytes).indexOf(Buffer.from([0x18, 0x53, 0x80, 0x67]));
+      expect(segment).toBeGreaterThan(8);
+      const prefix = Buffer.alloc(segment + 9);
+      prefix.set(bytes.subarray(0, segment));
+      prefix[segment] = 0xec;
+      prefix.writeBigUInt64BE((1n << 56n) | BigInt(gap - 9), segment + 1);
+      const source = new Blob();
+      Object.defineProperty(source, 'size', { value: gap + bytes.length });
+      vi.spyOn(source, 'slice').mockImplementation((start = 0, end = source.size) => {
+        expect(end - start).toBeLessThanOrEqual(64 * 1024);
+        const out = new Uint8Array(end - start);
+        if (start === 0) out.set(prefix.subarray(0, out.length));
+        else {
+          expect(start).toBeGreaterThanOrEqual(gap + segment);
+          out.set(bytes.subarray(start - gap, end - gap));
+        }
+        return new Blob([out]);
+      });
+      const parsed = new OwnedDemuxSession(source, module);
+      const restored = new OwnedDemuxSession(source, module);
+      const mismatch = new OwnedDemuxSession(source, module);
+      try {
+        const normal = await control.analyze();
+        expect((await parsed.analyze()).packetCount).toBe(normal.packetCount);
+        const snapshot = await parsed.exportIndex();
+        expect(snapshot).not.toBeNull();
+        await restored.importIndex(snapshot!);
+        const expected = control.packet(0);
+        for (const session of [parsed, restored]) {
+          expect(session.packet(0).offset).toBe(expected.offset + BigInt(gap));
+          expect(await session.readPacket(session.packet(0))).toEqual(
+            await control.readPacket(expected)
+          );
+        }
+        prefix.writeUInt32BE(16);
+        prefix.write('ftyp', 4);
+        await expect(mismatch.importIndex(snapshot!)).rejects.toThrow('container does not match');
+      } finally {
+        control.release();
+        parsed.release();
+        restored.release();
+        mismatch.release();
+      }
+    }
+  );
+});
+
+it('charges the actual VP9 key probe after filling the extended metadata byte budget', async () => {
+  const { session, source, bytes } = await fixtureSession('vp9.webm');
+  const size = 2 ** 32;
+  const first = Buffer.alloc(64 * 1024);
+  first.set(bytes);
+  first[bytes.length] = 0xec;
+  first.writeBigUInt64BE((1n << 56n) | BigInt(size - bytes.length - 9), bytes.length + 1);
+  // The fixture length is changed only for the range source. Recreate
+  // the parser to bind the same extended file length on both sides.
+  session.release();
+  Object.defineProperty(source, 'size', { value: size });
+  const mod = await WebAssembly.compile(
+    Uint8Array.from(
+      readFileSync(new URL('../../../src/services/owned-demux.wasm', import.meta.url))
+    )
+  );
+  const large = new OwnedDemuxSession(source, mod);
+  const reads = vi.spyOn(source, 'slice').mockReturnValue(new Blob([Uint8Array.from(first)]));
+  try {
+    Object.assign(large, { sourceReadBytes: 128 * 1024 * 1024 - first.length });
+    await expect(large.analyze()).rejects.toThrow('metadata read limit exceeded');
+    expect(reads).toHaveBeenCalledExactlyOnceWith(0, first.length);
+    expect(large.transferStats.sourceReadBytes).toBe(128 * 1024 * 1024);
+  } finally {
+    large.release();
+  }
 });

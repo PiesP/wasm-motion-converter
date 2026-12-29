@@ -3,7 +3,7 @@
 
 import { MAX_FILE_SIZE } from '@utils/constants';
 
-import { hasExtendedMp4Prefix, ownedInputLimit } from './owned-demux-intake';
+import { rangeContainerTag, ownedInputLimit } from './owned-demux-intake';
 /** A bounded content check complementing the main owner's exact Blob identity. */
 import { readOwnedRange } from './owned-demux-source-reads';
 
@@ -27,8 +27,8 @@ export async function fingerprintOwnedDemuxSource(
   const headLength = Math.min(EDGE_BYTES, rangeSource.size);
   const tailLength = Math.min(EDGE_BYTES, rangeSource.size - headLength);
   const head = new Uint8Array(await readOwnedRange(rangeSource, 0, headLength, signal));
-  if (rangeSource.size > MAX_FILE_SIZE && !hasExtendedMp4Prefix(head, rangeSource.size))
-    throw new Error('Owned demux fingerprint source is not range-backed MP4');
+  if (rangeSource.size > MAX_FILE_SIZE && !rangeContainerTag(head, rangeSource.size))
+    throw new Error('Owned demux fingerprint source is not range-backed MP4, WebM or MKV');
   const tail =
     tailLength > 0
       ? new Uint8Array(

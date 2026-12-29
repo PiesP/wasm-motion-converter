@@ -6,11 +6,8 @@
 import { schedulerYield as yieldToMain } from '@piesp/browser-core/util';
 import { MAX_FILE_SIZE } from '@utils/constants';
 
-import {
-  EXTENDED_MP4_HEADER_BYTES,
-  hasExtendedMp4Prefix,
-  ownedInputLimit,
-} from './owned-demux-intake';
+import { EbmlHeaderReads } from './ebml-header-reads';
+import { RANGE_HEADER_BYTES, rangeContainerTag, ownedInputLimit } from './owned-demux-intake';
 import {
   ownedReadCreditStats,
   readOwnedRange,
@@ -308,6 +305,7 @@ export class OwnedDemuxSession {
   private readonly wasm: DemuxExports;
   private readonly source: RangeSource;
   private readonly sourceIsBlob: boolean;
+  private headers: EbmlHeaderReads | undefined;
   private active = true;
   private ready = false;
   private analyzing = false;
@@ -436,6 +434,25 @@ export class OwnedDemuxSession {
     eventView(this.wasm, pointer);
   }
 
+  // Count the source requests at admission, including unused lookahead and
+  // VP9 key probes. Copying a prefetched prefix into WASM spends no new credit.
+  private chargeMetadataRead(length: number): boolean {
+    if (
+      this.source.size > MAX_FILE_SIZE &&
+      (this.rangeReads >= 262_144 || this.sourceReadBytes + length > 128 * 1024 * 1024)
+    )
+      return false;
+    this.rangeReads++;
+    this.sourceReadBytes += length;
+    return true;
+  }
+
+  private readMetadata(start: number, length: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    if (!this.chargeMetadataRead(length))
+      throw new Error('Owned demux metadata read limit exceeded');
+    return readOwnedRange(this.source, start, start + length, signal);
+  }
+
   async analyze(signal?: AbortSignal): Promise<OwnedDemuxTrack> {
     if (!this.active || this.ready || this.analyzing || this.snapshotOperation)
       throw new Error('Owned demux session state invalid');
@@ -458,10 +475,20 @@ export class OwnedDemuxSession {
           if (length < 1 || length > 64 * 1024 || start + length > this.source.size)
             throw new Error('Owned demux invalid input request');
           const window = new Uint8Array(
-            await readOwnedRange(this.source, start, start + length, signal)
+            await (this.headers
+              ? this.headers.read(start, length)
+              : this.readMetadata(start, length, signal))
           );
-          this.rangeReads++;
-          this.sourceReadBytes += window.byteLength;
+          if (
+            steps === 0 &&
+            this.source.size > MAX_FILE_SIZE &&
+            rangeContainerTag(window, this.source.size) === 2
+          )
+            this.headers = new EbmlHeaderReads(
+              this.source,
+              (length) => this.chargeMetadataRead(length),
+              signal
+            );
           yieldDeadline = 0;
           signal?.throwIfAborted();
           if (!this.active) throw new Error('Owned demux session released during read');
@@ -507,6 +534,8 @@ export class OwnedDemuxSession {
       this.release();
       throw error;
     } finally {
+      this.headers?.release();
+      this.headers = undefined;
       this.analyzing = false;
     }
   }
@@ -580,18 +609,18 @@ export class OwnedDemuxSession {
     this.snapshotOperation = true;
     try {
       signal?.throwIfAborted();
-      if (this.source.size > MAX_FILE_SIZE) {
-        const prefix = await readOwnedRange(this.source, 0, EXTENDED_MP4_HEADER_BYTES, signal);
-        this.rangeReads++;
-        this.sourceReadBytes += prefix.byteLength;
-        if (!hasExtendedMp4Prefix(new Uint8Array(prefix), this.source.size))
-          throw new Error('Owned demux snapshot source is not range-backed MP4');
-      }
-      signal?.throwIfAborted();
-      if (!this.active) throw new Error('Owned demux session released');
       const bytes = new Uint8Array(snapshot);
       if (bytes.byteLength < 64 + 64 + 40 + 4 || bytes.byteLength > MAX_SNAPSHOT_BYTES)
         throw new Error('Owned demux snapshot size invalid');
+      if (this.source.size > MAX_FILE_SIZE) {
+        const prefix = await readOwnedRange(this.source, 0, RANGE_HEADER_BYTES, signal);
+        this.rangeReads++;
+        this.sourceReadBytes += prefix.byteLength;
+        if (rangeContainerTag(new Uint8Array(prefix), this.source.size) !== bytes[12])
+          throw new Error('Owned demux snapshot container does not match its source');
+      }
+      signal?.throwIfAborted();
+      if (!this.active) throw new Error('Owned demux session released');
       if (
         this.wasm.memory.buffer.byteLength + bytes.byteLength + 16 * 1024 * 1024 >
         128 * 1024 * 1024
@@ -1128,11 +1157,7 @@ export class OwnedDemuxSession {
       if (!packet.key || packet.sourceEnd !== null) continue;
       const start = safeOffset(packet.offset);
       const length = Math.min(packet.byteLength, 4096);
-      const prefix = new Uint8Array(
-        await readOwnedRange(this.source, start, start + length, signal)
-      );
-      this.rangeReads++;
-      this.sourceReadBytes += prefix.byteLength;
+      const prefix = new Uint8Array(await this.readMetadata(start, length, signal));
       signal?.throwIfAborted();
       if (!this.active || prefix.byteLength !== length)
         throw new Error('Owned demux VP9 prefix read invalidated');
@@ -1306,6 +1331,8 @@ export class OwnedDemuxSession {
 
   release(): void {
     if (!this.active) return;
+    this.headers?.release();
+    this.headers = undefined;
     this.evictPacketWindow();
     this.packetWindowEnabled = false;
     this.active = false;

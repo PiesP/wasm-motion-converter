@@ -55,7 +55,13 @@ import {
 } from './helpers/owned-vp8-product.ts';
 import { withVp8WindowsEnvironment } from './helpers/vp8-windows-environment.ts';
 import {
+  LARGE_CONTAINER_RECIPES,
+  largeContainerRanges,
+  withLargeContainer,
+} from './large-container-trim.ts';
+import {
   inspectLargeMp4Download,
+  type LargeTrimRange,
   LARGE_MP4_RANGES,
   LARGE_MP4_RECIPE,
   selectLargeMp4Range,
@@ -3913,6 +3919,90 @@ async function exerciseOwnedCancellationCase(
   };
 }
 
+async function exerciseLargeTrim(
+  browser: Browser,
+  fixture: string,
+  url: string,
+  output: string,
+  prefix: string,
+  ranges: readonly LargeTrimRange[],
+  selectForever = false
+) {
+  const context = await browser.newContext({
+    locale: 'en-US',
+    serviceWorkers: 'block',
+    acceptDownloads: true,
+  });
+  const checks: Record<string, unknown>[] = [];
+  const pageErrors: string[] = [];
+  try {
+    const page = await context.newPage();
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await loadApplication(page, url);
+    const opened = performance.now();
+    await selectFixture(page, fixture);
+    const selectionMs = performance.now() - opened;
+    await chooseOption(page, 'quality', 'low');
+    await chooseOption(page, 'scale', '0.5');
+    await chooseOption(page, 'smart-frame-skip', 'off');
+    if (selectForever) await chooseOption(page, 'playback-count', 'forever');
+    for (const format of ['webp', 'gif'] as const) {
+      await chooseOption(page, 'format', format);
+      const hashes: string[] = [];
+      for (const range of ranges) {
+        await selectLargeMp4Range(page, range);
+        const convert = page.getByTestId('convert-button');
+        const downloadButton = page.getByTestId('download-result-button');
+        const previousHref = (await downloadButton.count())
+          ? await downloadButton.getAttribute('href')
+          : null;
+        const begun = performance.now();
+        await convert.click();
+        await proceedIfPrompted(page);
+        await page.waitForFunction(
+          (previous) => {
+            const href = document
+              .querySelector('[data-testid="download-result-button"]')
+              ?.getAttribute('href');
+            const failure = document.querySelector('[data-testid="error-display"]');
+            return Boolean(href && href !== previous) || Boolean(failure?.getClientRects().length);
+          },
+          previousHref,
+          { timeout: CONVERSION_TIMEOUT_MS }
+        );
+        await waitForConversionOutcome(page, CONVERSION_TIMEOUT_MS);
+        const conversionMs = performance.now() - begun;
+        const downloadBegin = performance.now();
+        const pending = page.waitForEvent('download', { timeout: 30_000 });
+        await downloadButton.click();
+        const download = await pending;
+        assert.equal(await download.failure(), null);
+        const downloadMs = performance.now() - downloadBegin;
+        const file = `${prefix}-${range.id}.${format}`;
+        const saved = join(output, file);
+        await download.saveAs(saved);
+        const decoded = await inspectLargeMp4Download(page, saved, format);
+        hashes.push(decoded.sha256);
+        checks.push({ range, format, file, conversionMs, downloadMs, ...decoded });
+      }
+      assert.equal(hashes[0], hashes[1], `${format} start and middle differ`);
+      assert.notEqual(hashes[0], hashes[2], `${format} end must show a different GOP`);
+    }
+    await page.screenshot({ path: join(output, `${prefix}-trim.png`), fullPage: true });
+    assert.deepEqual(pageErrors, []);
+    return { selectionMs, checks };
+  } finally {
+    try {
+      await writeFile(
+        join(output, `${prefix}-trim.json`),
+        JSON.stringify({ checks, pageErrors }, null, 2)
+      );
+    } finally {
+      await context.close();
+    }
+  }
+}
+
 export async function run({
   browser,
   root,
@@ -3930,6 +4020,52 @@ export async function run({
   assert.equal(typeof output, 'string', 'run.output must be the evidence directory path');
 
   const bundleRoot = await realpath(resolve(root));
+  const largeContainerSelector = 'validation/windows/inputs/large-container-trim.json';
+  let largeContainerSelectorText: string | undefined;
+  try {
+    largeContainerSelectorText = await readFile(
+      resolve(bundleRoot, largeContainerSelector),
+      'utf8'
+    );
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+  }
+  if (largeContainerSelectorText !== undefined) {
+    assert.deepEqual(JSON.parse(largeContainerSelectorText), { scenario: 'large-container-trim' });
+    const selectors = await readdir(resolve(bundleRoot, dirname(largeContainerSelector)));
+    assert.deepEqual(
+      selectors.filter((name) => name.endsWith('.json')),
+      [basename(largeContainerSelector)]
+    );
+    const build = await readBuild(bundleRoot, 'dist', validateBundleFile, {
+      verifyInventory: true,
+      exactInventory: true,
+    });
+    const started = await startStaticServer(bundleRoot);
+    try {
+      await mkdir(output, { recursive: true });
+      const fixtures = [];
+      for (const specimen of LARGE_CONTAINER_RECIPES) {
+        const recipe = await validateBundleFile(bundleRoot, specimen.path);
+        fixtures.push(
+          await withLargeContainer(recipe, specimen, bundleRoot, (fixture) =>
+            exerciseLargeTrim(
+              browser,
+              fixture,
+              started.url,
+              output,
+              `large-${specimen.name}`,
+              largeContainerRanges(specimen.duration),
+              true
+            )
+          )
+        );
+      }
+      return { profile: 'large-container-trim', status: 'passed', build, fixtures };
+    } finally {
+      await closeServer(started.server);
+    }
+  }
   const largeMp4Selector = 'validation/windows/inputs/large-mp4-trim.json';
   let largeMp4SelectorText: string | undefined;
   try {
@@ -3952,82 +4088,9 @@ export async function run({
     const started = await startStaticServer(bundleRoot);
     try {
       await mkdir(output, { recursive: true });
-      const inspected = await withLargeMp4(recipe, bundleRoot, async (fixture) => {
-        const context = await browser.newContext({
-          locale: 'en-US',
-          serviceWorkers: 'block',
-          acceptDownloads: true,
-        });
-        const checks: Record<string, unknown>[] = [];
-        const pageErrors: string[] = [];
-        try {
-          const page = await context.newPage();
-          page.on('pageerror', (error) => pageErrors.push(error.message));
-          await loadApplication(page, started.url);
-          const opened = performance.now();
-          await selectFixture(page, fixture);
-          const selectionMs = performance.now() - opened;
-          await chooseOption(page, 'quality', 'low');
-          await chooseOption(page, 'scale', '0.5');
-          await chooseOption(page, 'smart-frame-skip', 'off');
-          for (const format of ['webp', 'gif'] as const) {
-            await chooseOption(page, 'format', format);
-            const hashes: string[] = [];
-            for (const range of LARGE_MP4_RANGES) {
-              await selectLargeMp4Range(page, range);
-              const convert = page.getByTestId('convert-button');
-              const downloadButton = page.getByTestId('download-result-button');
-              const previousHref = (await downloadButton.count())
-                ? await downloadButton.getAttribute('href')
-                : null;
-              const begun = performance.now();
-              await convert.click();
-              await proceedIfPrompted(page);
-              await page.waitForFunction(
-                (previous) => {
-                  const href = document
-                    .querySelector('[data-testid="download-result-button"]')
-                    ?.getAttribute('href');
-                  const failure = document.querySelector('[data-testid="error-display"]');
-                  return (
-                    Boolean(href && href !== previous) || Boolean(failure?.getClientRects().length)
-                  );
-                },
-                previousHref,
-                { timeout: CONVERSION_TIMEOUT_MS }
-              );
-              await waitForConversionOutcome(page, CONVERSION_TIMEOUT_MS);
-              const conversionMs = performance.now() - begun;
-              const downloadBegin = performance.now();
-              const pending = page.waitForEvent('download', { timeout: 30_000 });
-              await downloadButton.click();
-              const download = await pending;
-              assert.equal(await download.failure(), null);
-              const downloadMs = performance.now() - downloadBegin;
-              const file = `large-mp4-${range.id}.${format}`;
-              const saved = join(output, file);
-              await download.saveAs(saved);
-              const decoded = await inspectLargeMp4Download(page, saved, format);
-              hashes.push(decoded.sha256);
-              checks.push({ range, format, file, conversionMs, downloadMs, ...decoded });
-            }
-            assert.equal(hashes[0], hashes[1], `${format} start and middle differ`);
-            assert.notEqual(hashes[0], hashes[2], `${format} end must show a different GOP`);
-          }
-          await page.screenshot({ path: join(output, 'large-mp4-trim.png'), fullPage: true });
-          assert.deepEqual(pageErrors, []);
-          return { selectionMs, checks };
-        } finally {
-          try {
-            await writeFile(
-              join(output, 'large-mp4-trim.json'),
-              JSON.stringify({ checks, pageErrors }, null, 2)
-            );
-          } finally {
-            await context.close();
-          }
-        }
-      });
+      const inspected = await withLargeMp4(recipe, bundleRoot, (fixture) =>
+        exerciseLargeTrim(browser, fixture, started.url, output, 'large-mp4', LARGE_MP4_RANGES)
+      );
       return { profile: 'large-mp4-trim', status: 'passed', build, ...inspected };
     } finally {
       await closeServer(started.server);

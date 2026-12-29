@@ -89,6 +89,36 @@ describe('validateVideoFile', () => {
     );
   });
 
+  it('admits an extended EBML prefix only within the bounded File range', async () => {
+    const testFile = (prefix: number[], length: number) => {
+      const bytes = new Uint8Array(16);
+      bytes.set(prefix);
+      const input = new File([bytes], 'clip.webm', { type: 'video/webm' });
+      Object.defineProperty(input, 'size', { value: length });
+      return input;
+    };
+    const magic = [0x1a, 0x45, 0xdf, 0xa3];
+    for (const length of [500 * 1024 ** 2 + 1, 2 ** 32 + 1, 16 * 1024 ** 3]) {
+      const source = testFile([...magic, 0x9f], length);
+      const read = vi.spyOn(source, 'slice');
+      expect((await validateVideoFile(source, mockT)).valid).toBe(true);
+      expect(read).toHaveBeenCalledExactlyOnceWith(0, 16);
+    }
+    for (const prefix of [
+      [...magic, 0xff],
+      [...magic, 0x80],
+      [...magic, 0],
+      [0x47],
+      [0, 0, 0, 0, 0x47],
+    ]) {
+      expect((await validateVideoFile(testFile(prefix, 2 ** 32), mockT)).valid).toBe(false);
+    }
+    const tooLarge = testFile([...magic, 0x9f], 16 * 1024 ** 3 + 1);
+    const read = vi.spyOn(tooLarge, 'slice');
+    expect((await validateVideoFile(tooLarge, mockT)).valid).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it('rejects file with unsupported MIME and no valid extension', async () => {
     const file = new File(['dummy'], 'video.xyz', { type: 'application/octet-stream' });
     const result = await validateVideoFile(file, mockT);

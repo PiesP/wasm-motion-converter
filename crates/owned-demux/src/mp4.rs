@@ -485,11 +485,25 @@ impl FragmentBuilder {
         Ok(())
     }
 
-    fn start_trun(&mut self, start: usize, end: usize, track: &mut Track) -> Result<(), Error> {
+    fn start_trun(
+        &mut self,
+        start: usize,
+        end: usize,
+        track: &mut Track,
+        remaining_samples: &mut usize,
+    ) -> Result<(), Error> {
         let traf = self.traf.as_mut().ok_or(Error::Invalid)?;
         let body = &self.raw[start..end];
         let flags = u32be(body, 0)? & 0x00ff_ffff;
         let count = u32be(body, 4)? as usize;
+        if count == 0 {
+            return Err(Error::Invalid);
+        }
+        // Charge every track, even when its data is skipped. Fragment-local
+        // defaults can otherwise encode extensive work in a tiny trun.
+        *remaining_samples = remaining_samples
+            .checked_sub(count)
+            .ok_or(Error::ResourceLimit)?;
         if count > MAX_SAMPLES || track.packets.len().saturating_add(count) > MAX_SAMPLES {
             return Err(Error::ResourceLimit);
         }
@@ -676,7 +690,12 @@ impl FragmentBuilder {
         Ok(())
     }
 
-    pub fn advance(&mut self, track: &mut Track, credit: u32) -> Result<bool, Error> {
+    pub fn advance(
+        &mut self,
+        track: &mut Track,
+        credit: u32,
+        remaining_samples: &mut usize,
+    ) -> Result<bool, Error> {
         for _ in 0..credit.clamp(1, 64) {
             if self.traf.as_ref().is_some_and(|traf| traf.trun.is_some()) {
                 self.one_sample(track)?;
@@ -691,7 +710,7 @@ impl FragmentBuilder {
                 let (kind, start, end) = atom_at(&self.raw, traf.at, traf.end)?;
                 traf.at = end;
                 if kind == *b"trun" {
-                    self.start_trun(start, end, track)?;
+                    self.start_trun(start, end, track, remaining_samples)?;
                 }
                 continue;
             }
@@ -1080,7 +1099,8 @@ mod tests {
             .concat(),
         );
         let mut fragment = FragmentBuilder::new(traf, 0, 1000).unwrap();
-        assert!(fragment.advance(&mut video, 64).unwrap());
+        let mut remaining = MAX_SAMPLES;
+        assert!(fragment.advance(&mut video, 64, &mut remaining).unwrap());
         assert_eq!(video.packets.len(), 1);
         assert_eq!(video.packets[0].offset, 500);
         assert_eq!(video.packets[0].size, 3);
@@ -1130,6 +1150,29 @@ mod tests {
         traf.extend_from_slice(&tfdt);
         traf.extend_from_slice(&trun);
         let raw = atom(b"traf", &traf);
+        // Non-selected tracks still consume cumulative sample credit.
+        let mut skipped = index_track();
+        skipped.track_id = 2;
+        let mut remaining = 255;
+        let mut first = FragmentBuilder::new(raw.clone(), 0, 1000).unwrap();
+        while !first.advance(&mut skipped, 64, &mut remaining).unwrap() {}
+        assert_eq!(remaining, 127);
+        assert!(skipped.packets.is_empty());
+        let mut second = FragmentBuilder::new(raw.clone(), 0, 1000).unwrap();
+        assert_eq!(
+            second.advance(&mut skipped, 64, &mut remaining),
+            Err(Error::ResourceLimit)
+        );
+        assert!(skipped.packets.is_empty());
+        let mut zero = raw.clone();
+        let trun = zero.windows(4).position(|bytes| bytes == b"trun").unwrap();
+        zero[trun + 8..trun + 12].fill(0);
+        let mut empty = FragmentBuilder::new(zero, 0, 1000).unwrap();
+        assert_eq!(
+            empty.advance(&mut skipped, 64, &mut remaining),
+            Err(Error::Invalid)
+        );
+
         let mut builder = FragmentBuilder::new(raw, 0, 1000).unwrap();
         let mut track = Track {
             track_id: 1,
@@ -1152,11 +1195,13 @@ mod tests {
             fragment_default_flags: 0,
             edit_shift: 0,
         };
-        assert!(!builder.advance(&mut track, 64).unwrap());
+        let mut remaining = 128;
+        assert!(!builder.advance(&mut track, 64, &mut remaining).unwrap());
         assert!(track.packets.len() < 64);
-        assert!(!builder.advance(&mut track, 64).unwrap());
+        assert!(!builder.advance(&mut track, 64, &mut remaining).unwrap());
         assert!(track.packets.len() < 128);
-        while !builder.advance(&mut track, 64).unwrap() {}
+        while !builder.advance(&mut track, 64, &mut remaining).unwrap() {}
+        assert_eq!(remaining, 0);
         assert_eq!(track.packets.len(), 128);
         assert_eq!(track.packets[0].offset, 500);
         assert_eq!(track.packets[127].offset, 627);
