@@ -6,11 +6,7 @@
 import { schedulerYield as yieldToMain } from '@piesp/browser-core/util';
 import { MAX_FILE_SIZE } from '@utils/constants';
 
-import {
-  EXTENDED_MP4_HEADER_BYTES,
-  hasExtendedMp4Prefix,
-  ownedInputLimit,
-} from './owned-demux-intake';
+import { RANGE_HEADER_BYTES, rangeContainerTag, ownedInputLimit } from './owned-demux-intake';
 import {
   ownedReadCreditStats,
   readOwnedRange,
@@ -580,18 +576,18 @@ export class OwnedDemuxSession {
     this.snapshotOperation = true;
     try {
       signal?.throwIfAborted();
-      if (this.source.size > MAX_FILE_SIZE) {
-        const prefix = await readOwnedRange(this.source, 0, EXTENDED_MP4_HEADER_BYTES, signal);
-        this.rangeReads++;
-        this.sourceReadBytes += prefix.byteLength;
-        if (!hasExtendedMp4Prefix(new Uint8Array(prefix), this.source.size))
-          throw new Error('Owned demux snapshot source is not range-backed MP4');
-      }
-      signal?.throwIfAborted();
-      if (!this.active) throw new Error('Owned demux session released');
       const bytes = new Uint8Array(snapshot);
       if (bytes.byteLength < 64 + 64 + 40 + 4 || bytes.byteLength > MAX_SNAPSHOT_BYTES)
         throw new Error('Owned demux snapshot size invalid');
+      if (this.source.size > MAX_FILE_SIZE) {
+        const prefix = await readOwnedRange(this.source, 0, RANGE_HEADER_BYTES, signal);
+        this.rangeReads++;
+        this.sourceReadBytes += prefix.byteLength;
+        if (rangeContainerTag(new Uint8Array(prefix), this.source.size) !== bytes[12])
+          throw new Error('Owned demux snapshot container does not match its source');
+      }
+      signal?.throwIfAborted();
+      if (!this.active) throw new Error('Owned demux session released');
       if (
         this.wasm.memory.buffer.byteLength + bytes.byteLength + 16 * 1024 * 1024 >
         128 * 1024 * 1024

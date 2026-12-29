@@ -22,7 +22,7 @@
  */
 
 import { getErrorMessage, isCancellationError } from '@piesp/browser-core/error';
-import { readExtendedMp4Prefix } from '@services/owned-demux-intake';
+import { readRangeContainerPrefix } from '@services/owned-demux-intake';
 import type { TranslationKeys } from '@t/i18n-types';
 import type { DurationValidationResult } from '@t/validation-types';
 
@@ -114,7 +114,7 @@ async function detectVideoMagicBytes(file: File): Promise<boolean> {
  * Validate a video file for size and format compatibility
  *
  * Performs two validation checks in order:
- * 1. **File size**: Uses the standard cap, with an extended limit for range-backed MP4
+ * 1. **File size**: Uses the standard cap, with an extended limit for range-backed MP4, WebM or MKV
  * 2. **Format**: Checks MIME type, then extension with fallback chain
  *
  * **MIME/extension fallback chain**:
@@ -142,7 +142,7 @@ export async function validateVideoFile(
   signal?: AbortSignal
 ): Promise<FileValidationResult> {
   if (file.size > MAX_FILE_SIZE) {
-    if (await readExtendedMp4Prefix(file, signal)) return { valid: true };
+    if (await readRangeContainerPrefix(file, signal)) return { valid: true };
     return {
       valid: false,
       error: t('validation.fileTooLarge'),

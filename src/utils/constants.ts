@@ -23,8 +23,8 @@ export const BYTES_PER_MB = BYTES_PER_KB * BYTES_PER_KB;
 
 /** Standard local input size limit (500 MiB). */
 export const MAX_FILE_SIZE = 500 * BYTES_PER_MB;
-/** Extended limit for MP4 validated through file-backed range reads. */
-export const MAX_RANGE_MP4_BYTES = 16 * 1024 * BYTES_PER_MB;
+/** Extended limit for validated file-backed MP4 and EBML ranges. */
+export const MAX_RANGE_INPUT_BYTES = 16 * 1024 * BYTES_PER_MB;
 
 /** Maximum codec-private decoder configuration retained or sent to a Worker. */
 export const MAX_CODEC_DESCRIPTION_BYTES = 1 * BYTES_PER_MB;
