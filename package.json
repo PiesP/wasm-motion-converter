@@ -50,6 +50,7 @@
     "pretest:watch": "vp run build:owned-wasm",
     "test:e2e": "playwright test",
     "pretest:e2e": "vp run build:owned-wasm",
+    "prepare:large-mp4-trim": "node --experimental-strip-types validation/windows/large-mp4-trim.ts",
     "prepare:e2e:fixture": "node --experimental-strip-types scripts/test/generate-e2e-video.ts",
     "prepare:owned-vp8-near-cap": "node --experimental-strip-types scripts/test/generate-owned-vp8-near-cap.ts",
     "prepare:owned-vp8-large-admitted": "node --experimental-strip-types scripts/test/generate-owned-vp8-large-admitted.ts",

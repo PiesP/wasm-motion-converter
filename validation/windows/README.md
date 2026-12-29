@@ -271,6 +271,45 @@ scenario does not need `prior-dist/`, a public target, or the full
 output-contract corpus. It retains a completed-result screenshot for each of
 the five cases and fails on unexpected page or console errors.
 
+### Indexed MP4 above 4 GiB
+
+Use FFmpeg 7.1.6 to create the fixture in private scratch. Stage the pinned
+recipe as `validation/windows/inputs/large-mp4-trim.bin`. A matching
+`above.mp4` from the large-MP4 comparison can supply the same recipe.
+
+```bash
+ffmpeg -nostdin -f lavfi -i 'testsrc2=size=1280x720:rate=24:duration=4' \
+  -vf 'noise=alls=32:allf=t+u:all_seed=708' -c:v libx264 -pix_fmt yuv420p \
+  -threads 4 -crf 14 -preset veryfast -g 48 -keyint_min 48 -sc_threshold 0 \
+  -an -n "$scratch/seed.mp4"
+ffmpeg -nostdin -stream_loop 99 -i "$scratch/seed.mp4" -map 0:v -c copy -an -n "$scratch/above.mp4"
+python3 -I - "$scratch/above.mp4" validation/windows/inputs/large-mp4-trim.bin <<'PYTHON'
+from pathlib import Path
+import sys
+
+with Path(sys.argv[1]).open('rb') as source, Path(sys.argv[2]).open('xb') as recipe:
+    recipe.write(source.read(48 + 43_313_641))
+    source.seek(4_331_364_148)
+    recipe.write(source.read())
+PYTHON
+```
+
+The 43,467,307-byte recipe must match SHA-256
+`c9845e470bd6dd388fbe000ce50e9e193c469b29a5c7de99243ac5c5a795d072`.
+Select `--scenario large-mp4-trim --browser msedge --mode desktop` through the
+Windows controller. Provision enough space for the 4,331,517,766-byte
+reconstructed file alongside the normal guest bundle. The focused build
+packages only the recipe and the production build. On the guest the scenario
+rebuilds and hashes the physical MP4, selects it through the app's file input,
+and saves GIF and WebP for 0–2 s, 200–202 s and 398–400 s. It compares the
+start and middle downloads byte for byte and checks that the end shows the
+other GOP in the repeated sample. The decoder checks actual output dimensions,
+frame timing and loop state. The first two conversions in each format cover
+identical source frames at different timeline offsets. The run records
+selection, conversion and download timings and awaits deletion of the guest
+fixture. Use the separate resource measurement for browser memory and read
+counts. Move the ignored recipe out of the checkout after the focused run.
+
 For focused packet-lookup qualification, run `vp run prepare:e2e:fixture` and put
 `{"scenario":"packet-lookup"}` in the ignored
 `validation/windows/inputs/packet-lookup.json` selector, with other focused

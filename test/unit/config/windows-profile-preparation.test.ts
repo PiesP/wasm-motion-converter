@@ -100,6 +100,25 @@ describe('Windows campaign preparation contract', () => {
     expect(source).toContain("scenario === 'gif-quantization-default'");
   });
 
+  it('limits the large-MP4 recipe to the focused installed Edge profile', () => {
+    const selected = profile.preparation.scenarios['large-mp4-trim']!;
+    expect(selected.browsers).toEqual(['msedge']);
+    expect(selected.modes).toEqual(['desktop']);
+    expect(selected.selector).toBe('large-mp4-trim.json');
+    expect(selected.required_inputs).toEqual([
+      'dist',
+      'dist-validation/large-mp4-trim.bin',
+      `validation/windows/inputs/${selected.selector}`,
+    ]);
+    expect(selected.generated_assets).toEqual(['dist-validation/large-mp4-trim.bin']);
+    expect(selected.build_commands).toEqual([
+      ['vp', 'run', 'prepare:large-mp4-trim'],
+      ['vp', 'run', 'build:ci'],
+    ]);
+    expect(profile.assets).not.toContain('dist-validation/large-mp4-trim.bin');
+    expect(profile.assets).toContain('validation/windows/large-mp4-trim.ts');
+  });
+
   it('keeps settings-schema inputs scoped to the branch that executes it', () => {
     const selected = profile.preparation.scenarios['settings-schema']!;
     expect(selected.selector).toBe('settings-schema.json');
