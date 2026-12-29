@@ -4,16 +4,24 @@
 import type { DurationValidationResult, ValidationWarning } from '@t/validation-types';
 
 import { DEFAULT_FPS, WEBP_MAX_DURATION_MS, WEBP_MAX_FRAMES } from './constants';
+import { getTrimmedDurationSeconds } from './trim-time';
 
 export function estimateFrameCount(durationMs: number, fps = DEFAULT_FPS): number {
   return Math.ceil((durationMs / 1000) * fps);
 }
 
 export function assessVideoDuration(
-  duration: number,
+  sourceDurationMs: number,
   targetFormat: string,
-  fps = DEFAULT_FPS
+  fps = DEFAULT_FPS,
+  range?: { trimStart: number; trimEnd: number }
 ): DurationValidationResult {
+  const duration =
+    range && (range.trimStart > 0 || range.trimEnd > 0)
+      ? Math.round(
+          getTrimmedDurationSeconds(sourceDurationMs / 1000, range.trimStart, range.trimEnd) * 1000
+        )
+      : sourceDurationMs;
   const estimatedFrames = estimateFrameCount(duration, fps);
   const warnings: ValidationWarning[] = [];
 

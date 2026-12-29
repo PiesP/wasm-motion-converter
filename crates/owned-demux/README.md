@@ -123,7 +123,13 @@ The idle selected state retains no parser instance or codec scratch peak.
 ## Bounds and qualification limits
 
 The standard input limit is 500 MiB. The host admits file-backed range reads
-up to 512 MiB when the source has a leading ordinary MP4 file-type box.
+up to 2 GiB when the source has a leading ordinary MP4 file-type box.
+Above 512 MiB the selected video track must have a populated classic sample
+table. Fragment-only tracks retain the previous limit. File length and packet
+positions are 64-bit integers. Only the current requested ranges enter memory.
+The input cap admits analysis, not a guarantee of successful conversion.
+The selected interval controls duration advice and output planning. Decode
+starts at a verified keyframe, so preroll still consumes packet credits.
 At the extended limit, fresh analysis checks that prefix and snapshot import
 requires the MP4 format. The host verifies the source prefix before importing.
 Header reads remain bounded to 64 KiB. The packet/read-credit, metadata/index,

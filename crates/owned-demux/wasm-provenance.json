@@ -22,7 +22,7 @@
     "crates/owned-demux/rust-toolchain.toml": "280e26d220c2f11e1ab937fe810f4e7d2a53754f29c662457a6ca6b9f622a95e",
     "crates/owned-demux/src/codec_metadata.rs": "f1c65fd17a0792749614ae401c5ab5428c9322a55dbcc978862f75c541e4fb2a",
     "crates/owned-demux/src/ebml.rs": "2294f8460667b7f3833ac9754beb7cc4970260c20c9ba273662705672ae208a7",
-    "crates/owned-demux/src/lib.rs": "87869b32e56619c1b4af996852ee5e1398e0c052c28ed0c8ae0cdf8139432260",
+    "crates/owned-demux/src/lib.rs": "3cdaea466b4354c65ff5f5ded5a797e15b0bbc7212d1d1e3762545676dfbc471",
     "crates/owned-demux/src/mp4.rs": "88aad4f4b652c306ef644eb9bb5707cdeb4fff7df0caa22e96a4f7003f0c5815",
     "crates/owned-demux/src/mp4_compact.rs": "b10ae1495684a927f7485658b19bf11e86bc485b245fd0310bf5b4c20cde9f8b",
     "crates/owned-demux/src/snapshot.rs": "417138104c8a9c58b97ad9f6a41a159eae221a4c7efd799c7f4005acf1b0ec2a",
@@ -31,9 +31,9 @@
     "scripts/build/build-gif-scalar-wasm.ts": "83920c77b98f7e163655621013ab5a01e5713f2ef6f0d492262ce1c8ee414f0c"
   },
   "artifact": {
-    "sha256": "afc45f9410e5672edf085fcfc534c9a9ecf647b2d090fbcab24e9b04091efb6f",
-    "rawBytes": 142625,
-    "gzipBytes": 57623,
+    "sha256": "ec4323f9a4ff32fc3071a559bd7217a1b925e333b1fee50fd124651a51d4650f",
+    "rawBytes": 142643,
+    "gzipBytes": 57628,
     "maxLinearBytes": 67108864
   }
 }

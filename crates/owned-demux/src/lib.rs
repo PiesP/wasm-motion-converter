@@ -20,7 +20,8 @@ pub const METADATA_BUDGET: usize = 32 * 1024 * 1024;
 pub const PACKET_BUDGET: u32 = 16 * 1024 * 1024 - 1024;
 pub const MAX_SAMPLES: usize = 100_000_000;
 const STANDARD_INPUT_LIMIT: u64 = 500 * 1024 * 1024;
-const MP4_INPUT_LIMIT: u64 = 512 * 1024 * 1024;
+const FRAGMENTED_MP4_INPUT_LIMIT: u64 = 512 * 1024 * 1024;
+const MP4_INPUT_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -598,6 +599,10 @@ impl Mp4Session {
                         return Err(Error::Invalid);
                     }
                     let (mut track, tables) = mp4::parse_moov(&pending.data)?;
+                    // Larger files must support indexed seeks without scanning fragment bodies.
+                    if tables.is_none() && self.len > FRAGMENTED_MP4_INPUT_LIMIT {
+                        return Err(Error::Unsupported);
+                    }
                     if let Some(range) = tables {
                         self.classic_selected = true;
                         if mp4_compact::CompactBuilder::preferred(&pending.data, range)? {
@@ -1706,11 +1711,11 @@ mod tests {
             (1, *b"ftyp"),
             (12, *b"ftyp"),
             (17, *b"ftyp"),
-            (MP4_INPUT_LIMIT as u32 + 4, *b"ftyp"),
+            (FRAGMENTED_MP4_INPUT_LIMIT as u32 + 4, *b"ftyp"),
             (0x1a45_dfa3, *b"webm"),
             (0x4700_0000, *b"...."),
         ] {
-            let mut session = Mp4Session::new(MP4_INPUT_LIMIT).unwrap();
+            let mut session = Mp4Session::new(FRAGMENTED_MP4_INPUT_LIMIT).unwrap();
             assert_eq!(session.step(1), Status::NeedInput);
             assert_eq!(
                 session.request(),
@@ -1898,7 +1903,10 @@ mod tests {
         laced.extend_from_slice(&[1, 2, 3, 4, 5, 6]); // 2 bytes each
         cluster_body.extend(elem(&[0xa3], &laced));
 
-        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &elem(&[0x1f, 0x43, 0xb6, 0x75], &cluster_body));
+        let segment = elem(
+            &[0x18, 0x53, 0x80, 0x67],
+            &elem(&[0x1f, 0x43, 0xb6, 0x75], &cluster_body),
+        );
         let mut session = Mp4Session::new(segment.len() as u64).unwrap();
         session.format = Format::Ebml;
         session.ebml.scale = 1_000_000;

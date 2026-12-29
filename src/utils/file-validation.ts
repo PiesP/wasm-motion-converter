@@ -328,7 +328,9 @@ async function extractVideoDuration(file: File, signal?: AbortSignal): Promise<n
  * @param targetFormat - Target conversion format ('gif', 'webp', or other)
  * @param t - Translation function for warning messages
  * @param fps - Known framerate from video metadata (default: 30fps fallback)
- * @returns Promise with duration, frame estimate, warnings, and valid flag
+ * @param knownDurationMs - Original media duration if already available
+ * @param range - Selected presentation range in seconds, using zero for an open end
+ * @returns Promise with selected duration, frame estimate, warnings, and valid flag
  *
  * @example
  * // WebP exceeds maximum duration
@@ -342,18 +344,19 @@ export async function validateVideoDuration(
   t: TFunction,
   fps?: number,
   signal?: AbortSignal,
-  knownDurationMs?: number
+  knownDurationMs?: number,
+  range?: { trimStart: number; trimEnd: number }
 ): Promise<DurationValidationResult> {
   if (signal?.aborted) {
     throw new DOMException('Cancelled', 'AbortError');
   }
   if (knownDurationMs !== undefined && Number.isFinite(knownDurationMs) && knownDurationMs > 0) {
-    return assessVideoDuration(knownDurationMs, targetFormat, fps);
+    return assessVideoDuration(knownDurationMs, targetFormat, fps, range);
   }
   try {
     // STEP 1: Extract video metadata
     const duration = await extractVideoDuration(file, signal);
-    return assessVideoDuration(duration, targetFormat, fps);
+    return assessVideoDuration(duration, targetFormat, fps, range);
   } catch (error) {
     if (isCancellationError(error)) throw error;
     // ERROR HANDLING: If duration extraction fails (unsupported codec, corrupted file, network error)
