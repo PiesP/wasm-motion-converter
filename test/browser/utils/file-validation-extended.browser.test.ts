@@ -117,6 +117,29 @@ describe('validateVideoDuration', () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:validation-test');
   });
 
+  it.each([undefined, 3_600_000])(
+    'estimates the same short range with supplied or probed duration (%s)',
+    async (knownMs) => {
+      video.duration = 3600;
+      const result = validateVideoDuration(
+        new File(['x'], 'clip.mp4'),
+        'webp',
+        t,
+        24,
+        undefined,
+        knownMs,
+        { trimStart: 3598, trimEnd: 0 }
+      );
+      if (knownMs === undefined) video.onloadedmetadata?.();
+      await expect(result).resolves.toEqual({
+        valid: true,
+        duration: 2000,
+        estimatedFrames: 48,
+        warnings: [],
+      });
+    }
+  );
+
   it('returns WebP warnings for duration and frame limits', async () => {
     video.duration = 901;
     const promise = validateVideoDuration(new File(['x'], 'video.bin'), 'webp', t, 30);

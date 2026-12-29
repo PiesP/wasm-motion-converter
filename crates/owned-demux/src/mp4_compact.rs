@@ -9,6 +9,7 @@ use crate::{Error, Packet, Track, INPUT_CAPACITY, MAX_SAMPLES, METADATA_BUDGET, 
 
 // Bound metadata work independently of bytes and the logical packet count. A
 // fixed-size run can represent many packets without visiting each packet.
+// This limit applies only to work performed by the compact builder.
 const MAX_BUILD_WORK: usize = 108_000;
 
 fn check_build_work(
@@ -618,7 +619,9 @@ impl CompactBuilder {
         if count == 0 || count > MAX_SAMPLES {
             return Err(Error::ResourceLimit);
         }
-        Ok(count >= 200_000)
+        // Only fixed-size runs can skip the per-sample build work. A variable
+        // STSZ track this large exceeds the compact work cap on sizes alone.
+        Ok(count >= crate::mp4::LARGE_TRACK_SAMPLES && u32be(sizes, 4)? != 0)
     }
 
     pub fn new(
@@ -1211,7 +1214,7 @@ mod tests {
         raw.extend(atom(b"stss", &keys));
         let len = raw.len();
         assert!(matches!(
-            CompactBuilder::new(raw, (0, len), 16_800_100, &mut track()),
+            CompactBuilder::new(raw, (0, len), 16_800_100, &track()),
             Err(Error::ResourceLimit)
         ));
     }
@@ -1492,7 +1495,9 @@ mod tests {
         }
         let mut co64 = vec![0; 8];
         co64[4..8].copy_from_slice(&4u32.to_be_bytes());
-        for offset in [100u64, 200, 300, 400] {
+        // The first sample in the last chunk straddles the 32-bit offset boundary.
+        let boundary = 1u64 << 32;
+        for offset in [100u64, 200, 300, boundary - 3] {
             co64.extend_from_slice(&offset.to_be_bytes());
         }
         let mut stsc = vec![0; 8];
@@ -1527,7 +1532,7 @@ mod tests {
         ]
         .concat();
         let mut track = track();
-        let mut index = complete(raw, 1000, &mut track).unwrap();
+        let mut index = complete(raw, boundary + 12, &mut track).unwrap();
         assert_eq!(index.count(), 6);
         assert_eq!(index.max_packet(), 8);
         assert_eq!(track.duration, 135);
@@ -1535,7 +1540,7 @@ mod tests {
             (0..6)
                 .map(|i| query_packet(&mut index, i).offset)
                 .collect::<Vec<_>>(),
-            [100, 103, 200, 300, 400, 407]
+            [100, 103, 200, 300, boundary - 3, boundary + 4]
         );
         assert_eq!(
             (0..6)

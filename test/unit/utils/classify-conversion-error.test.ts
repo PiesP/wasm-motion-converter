@@ -226,6 +226,15 @@ describe('classifyConversionError', () => {
       );
       expect(result.type).toBe('memory');
       expect(result.suggestion).toContain('too complex');
+      const short = classifyConversionError('Unexpected issue', meta, {
+        format: 'webp',
+        quality: 'medium',
+        scale: 1,
+        smartFrameSkip: 'off',
+        trimStart: 299.5,
+        trimEnd: 0,
+      });
+      expect(short.type).toBe('general');
     });
   });
 

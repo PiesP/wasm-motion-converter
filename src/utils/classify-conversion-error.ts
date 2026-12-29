@@ -23,11 +23,12 @@ import type {
 } from '@t/conversion-types';
 import type { ErrorCode } from '@t/conversion-types';
 import type { TranslationKeys } from '@t/i18n-types';
+import { DECODED_FRAME_DIMENSION_LIMIT, MAX_TOTAL_PIXEL_COUNT } from '@utils/constants';
 // ---------------------------------------------------------------------------
 // Error code type — re-exported from conversion-types.ts for convenience.
 // The canonical definition lives in conversion-types.ts (ErrorContext.code).
 // ---------------------------------------------------------------------------
-import { DECODED_FRAME_DIMENSION_LIMIT, MAX_TOTAL_PIXEL_COUNT } from '@utils/constants';
+import { getTrimmedDurationSeconds } from '@utils/trim-time';
 
 // ---------------------------------------------------------------------------
 // Error classification rule system
@@ -246,11 +247,13 @@ export function isKnownConversionErrorCode(value: string): value is ErrorCode {
 /**
  * Check whether the video is too complex (high total pixel count).
  */
-function isVideoTooComplex(metadata: VideoMetadata): boolean {
-  return (
-    metadata.width * metadata.height * metadata.framerate * metadata.duration >
-    MAX_TOTAL_PIXEL_COUNT
+function isVideoTooComplex(metadata: VideoMetadata, settings?: ConversionSettings): boolean {
+  const duration = getTrimmedDurationSeconds(
+    metadata.duration,
+    settings?.trimStart ?? 0,
+    settings?.trimEnd ?? 0
   );
+  return metadata.width * metadata.height * metadata.framerate * duration > MAX_TOTAL_PIXEL_COUNT;
 }
 
 /**
@@ -328,7 +331,7 @@ export function classifyConversionError(
   }
 
   // Check for overly complex videos (high total pixel count)
-  if (metadata && isVideoTooComplex(metadata)) {
+  if (metadata && isVideoTooComplex(metadata, conversionSettings)) {
     return {
       type: 'memory',
       code: 'OUT_OF_MEMORY',

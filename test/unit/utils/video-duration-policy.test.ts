@@ -6,6 +6,24 @@ import { assessVideoDuration, estimateFrameCount } from '@utils/video-duration-p
 import { describe, expect, it } from 'vite-plus/test';
 
 describe('video duration policy', () => {
+  it.each([
+    [0, 3],
+    [3600, 3603],
+    [7197, 0],
+    [7197, 7250],
+  ])('assesses only the selected WebP range %d–%d', (trimStart, trimEnd) => {
+    expect(assessVideoDuration(7_200_000, 'webp', 60, { trimStart, trimEnd })).toEqual({
+      valid: true,
+      duration: 3000,
+      estimatedFrames: 180,
+      warnings: [],
+    });
+  });
+  it('still warns when the selection itself is too long', () => {
+    expect(
+      assessVideoDuration(7_200_000, 'webp', 60, { trimStart: 6000, trimEnd: 0 }).warnings
+    ).toHaveLength(2);
+  });
   it('estimates frames with the provided FPS and rounds up', () => {
     expect(estimateFrameCount(5000, 24)).toBe(120);
     expect(estimateFrameCount(101, 10)).toBe(2);

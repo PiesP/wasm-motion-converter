@@ -440,6 +440,10 @@ export class OwnedDemuxSession {
     if (!this.active || this.ready || this.analyzing || this.snapshotOperation)
       throw new Error('Owned demux session state invalid');
     this.analyzing = true;
+    // Dense tables need many short parser calls. Keep per-step cancellation
+    // and work credits, but avoid one browser timer per 64 descriptors.
+    let yieldDeadline = 0;
+    let consecutiveSteps = 0;
     try {
       for (let steps = 0; steps < MAX_STEPS; steps++) {
         signal?.throwIfAborted();
@@ -458,6 +462,7 @@ export class OwnedDemuxSession {
           );
           this.rangeReads++;
           this.sourceReadBytes += window.byteLength;
+          yieldDeadline = 0;
           signal?.throwIfAborted();
           if (!this.active) throw new Error('Owned demux session released during read');
           if (window.length !== length) throw new Error('Owned demux truncated read');
@@ -469,7 +474,11 @@ export class OwnedDemuxSession {
           this.inputCopiedToWasmBytes += window.byteLength;
           if (!this.wasm.demux_feed(length)) throw new Error('Owned demux input feed failed');
         } else if (status === 2) {
-          await nextTask();
+          if (++consecutiveSteps >= 32 || performance.now() >= yieldDeadline) {
+            await nextTask();
+            consecutiveSteps = 0;
+            yieldDeadline = performance.now() + 4;
+          }
         } else if (status === 3) {
           let track = this.readTrackRecord();
           const info = await this.validateIndex(this.readIndexInfo(track.packetCount), signal);

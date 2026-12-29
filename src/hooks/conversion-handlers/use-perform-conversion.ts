@@ -183,7 +183,8 @@ export async function handleConvert(
       t,
       metadata?.framerate,
       intent.signal,
-      knownDurationMs
+      knownDurationMs,
+      settings
     );
     if (!intent.isActive()) return;
     const needsConfirmation = durationValidation.warnings.some(

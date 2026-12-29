@@ -11,6 +11,7 @@
       "analysis-worker-recovery.json",
       "app-update.json",
       "conversion-option-contract.json",
+      "large-mp4-trim.json",
       "narrow-output.json",
       "native-ui.json",
       "motion-signature.json",
@@ -188,6 +189,26 @@
         "generated_assets": ["dist"],
         "bundle_asset_policy": "source-modules-and-required-inputs",
         "build_commands": [["vp", "run", "build:ci"]],
+        "unused_full_campaign_assets": [
+          "validation/windows/prior-dist",
+          "validation/windows/public-target.json"
+        ]
+      },
+      "large-mp4-trim": {
+        "selector": "large-mp4-trim.json",
+        "browsers": ["msedge"],
+        "modes": ["desktop"],
+        "required_inputs": [
+          "dist",
+          "dist-validation/large-mp4-trim.bin",
+          "validation/windows/inputs/large-mp4-trim.json"
+        ],
+        "generated_assets": ["dist-validation/large-mp4-trim.bin"],
+        "bundle_asset_policy": "source-modules-and-required-inputs",
+        "build_commands": [
+          ["vp", "run", "prepare:large-mp4-trim"],
+          ["vp", "run", "build:ci"]
+        ],
         "unused_full_campaign_assets": [
           "validation/windows/prior-dist",
           "validation/windows/public-target.json"
@@ -585,6 +606,7 @@
     "validation/windows/narrow-output.ts",
     "validation/windows/native-ui.ts",
     "validation/windows/trim-submission.ts",
+    "validation/windows/large-mp4-trim.ts",
     "validation/windows/webp-initialization.ts",
     "validation/windows/settings-schema.ts",
     "validation/windows/analysis-worker-recovery.ts",

@@ -20,7 +20,8 @@ pub const METADATA_BUDGET: usize = 32 * 1024 * 1024;
 pub const PACKET_BUDGET: u32 = 16 * 1024 * 1024 - 1024;
 pub const MAX_SAMPLES: usize = 100_000_000;
 const STANDARD_INPUT_LIMIT: u64 = 500 * 1024 * 1024;
-const MP4_INPUT_LIMIT: u64 = 512 * 1024 * 1024;
+const FRAGMENTED_MP4_INPUT_LIMIT: u64 = 512 * 1024 * 1024;
+const MP4_INPUT_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -503,7 +504,7 @@ impl Mp4Session {
 
     /// Each call performs at most `work_credit` outer steps. An index step
     /// expands at most 64 samples; a source-copy or TS-feed step reads at most
-    /// 64 KiB. The host returns to a browser task between yielded calls.
+    /// 64 KiB. The host reschedules after 32 Yield events or a 4 ms slice.
     pub fn step(&mut self, work_credit: u32) -> Status {
         if self.status == Status::Error || self.status == Status::Complete || self.need.is_some() {
             return self.status;
@@ -598,6 +599,10 @@ impl Mp4Session {
                         return Err(Error::Invalid);
                     }
                     let (mut track, tables) = mp4::parse_moov(&pending.data)?;
+                    // Larger files must support indexed seeks without scanning fragment bodies.
+                    if tables.is_none() && self.len > FRAGMENTED_MP4_INPUT_LIMIT {
+                        return Err(Error::Unsupported);
+                    }
                     if let Some(range) = tables {
                         self.classic_selected = true;
                         if mp4_compact::CompactBuilder::preferred(&pending.data, range)? {
@@ -1706,11 +1711,11 @@ mod tests {
             (1, *b"ftyp"),
             (12, *b"ftyp"),
             (17, *b"ftyp"),
-            (MP4_INPUT_LIMIT as u32 + 4, *b"ftyp"),
+            (FRAGMENTED_MP4_INPUT_LIMIT as u32 + 4, *b"ftyp"),
             (0x1a45_dfa3, *b"webm"),
             (0x4700_0000, *b"...."),
         ] {
-            let mut session = Mp4Session::new(MP4_INPUT_LIMIT).unwrap();
+            let mut session = Mp4Session::new(FRAGMENTED_MP4_INPUT_LIMIT).unwrap();
             assert_eq!(session.step(1), Status::NeedInput);
             assert_eq!(
                 session.request(),
@@ -1730,10 +1735,11 @@ mod tests {
 
     #[test]
     fn extended_mp4_can_skip_to_a_box_above_the_standard_limit() {
-        let mut session = Mp4Session::new(MP4_INPUT_LIMIT).unwrap();
+        let limit = FRAGMENTED_MP4_INPUT_LIMIT;
+        let mut session = Mp4Session::new(limit).unwrap();
         assert_eq!(session.step(1), Status::NeedInput);
         session.input[..16].copy_from_slice(b"\0\0\0\x10ftypisom\0\0\0\0");
-        let next_box = MP4_INPUT_LIMIT - 8;
+        let next_box = limit - 8;
         session.input[16..20].copy_from_slice(&((next_box - 16) as u32).to_be_bytes());
         session.input[20..24].copy_from_slice(b"free");
         session.feed(INPUT_CAPACITY).unwrap();
@@ -1747,6 +1753,32 @@ mod tests {
             })
         );
         assert_eq!(session.input.capacity(), INPUT_CAPACITY);
+    }
+
+    #[test]
+    fn extended_mdat_skips_preserve_both_halves_of_the_next_offset() {
+        for len in [
+            (1u64 << 32) + 7,
+            (1u64 << 32) + 8,
+            (1u64 << 32) + 9,
+            MP4_INPUT_LIMIT,
+        ] {
+            let mut session = Mp4Session::new(len).unwrap();
+            assert_eq!(session.step(1), Status::NeedInput);
+            session.input[..16].copy_from_slice(b"\0\0\0\x10ftypisom\0\0\0\0");
+            session.input[16..24].copy_from_slice(b"\0\0\0\x01mdat");
+            session.input[24..32].copy_from_slice(&(len - 24).to_be_bytes());
+            session.feed(INPUT_CAPACITY).unwrap();
+            assert_eq!(session.step(3), Status::NeedInput);
+            assert_eq!(
+                session.request(),
+                Some(Request {
+                    offset: len - 8,
+                    length: 8
+                })
+            );
+            assert_eq!(session.input.capacity(), INPUT_CAPACITY);
+        }
     }
 
     #[test]
@@ -1898,7 +1930,10 @@ mod tests {
         laced.extend_from_slice(&[1, 2, 3, 4, 5, 6]); // 2 bytes each
         cluster_body.extend(elem(&[0xa3], &laced));
 
-        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &elem(&[0x1f, 0x43, 0xb6, 0x75], &cluster_body));
+        let segment = elem(
+            &[0x18, 0x53, 0x80, 0x67],
+            &elem(&[0x1f, 0x43, 0xb6, 0x75], &cluster_body),
+        );
         let mut session = Mp4Session::new(segment.len() as u64).unwrap();
         session.format = Format::Ebml;
         session.ebml.scale = 1_000_000;

@@ -54,7 +54,14 @@ Packet presentation times need not increase in decode order. Metadata duration
 uses the final indexed presentation end, not an untrusted MP4 mdhd duration.
 Native decoding/configuration capabilities remain browser-dependent.
 
-Large classic MP4 tracks retain checked STSZ, STCO/CO64, STSC, STTS, CTTS and
+Classic MP4 tracks with variable sample sizes use expanded descriptors.
+Admission checks the existing 32 MiB metadata budget and separately bounds
+construction to 1,048,576 visits, including the duration scan and CTTS heap
+operations. The compact builder keeps its independent 108,000 work limit.
+The parser chooses once from STSZ before allocation. It never retries a
+rejected build with another index.
+
+Large fixed-size classic MP4 tracks retain checked STSZ, STCO/CO64, STSC, STTS, CTTS and
 STSS tables with sparse byte prefixes and run starts. Packet descriptors are
 computed from those records in decode order. CTTS tracks retain a presentation
 index proportional to the number of CTTS runs: sorted run starts and prefix
@@ -123,7 +130,13 @@ The idle selected state retains no parser instance or codec scratch peak.
 ## Bounds and qualification limits
 
 The standard input limit is 500 MiB. The host admits file-backed range reads
-up to 512 MiB when the source has a leading ordinary MP4 file-type box.
+up to 16 GiB when the source has a leading ordinary MP4 file-type box.
+Above 512 MiB the selected video track must have a populated classic sample
+table. Fragment-only tracks retain the previous limit. File length and packet
+positions are 64-bit integers. Only the current requested ranges enter memory.
+The input cap admits analysis, not a guarantee of successful conversion.
+The selected interval controls duration advice and output planning. Decode
+starts at a verified keyframe, so preroll still consumes packet credits.
 At the extended limit, fresh analysis checks that prefix and snapshot import
 requires the MP4 format. The host verifies the source prefix before importing.
 Header reads remain bounded to 64 KiB. The packet/read-credit, metadata/index,
