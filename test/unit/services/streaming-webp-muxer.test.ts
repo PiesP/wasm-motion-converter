@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
+import { selectedDurationMs } from '@services/output-limits';
 import { StreamingWebpMuxer } from '@services/streaming-webp-encoder';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
@@ -13,6 +14,33 @@ function dummyBitstream(size = 100, seed = 0): Uint8Array {
 }
 
 describe('StreamingWebpMuxer', () => {
+  it('uses only the selected timeline for projections', () => {
+    expect(
+      selectedDurationMs({ duration: 20, trimStartUs: 10_000_000, trimEndUs: 12_000_000 })
+    ).toBe(2000);
+    expect(selectedDurationMs({ duration: 20, trimStartUs: 18_000_000 })).toBe(2000);
+    expect(
+      selectedDurationMs({ duration: 20, trimStartUs: 18_000_000, trimEndUs: 25_000_000 })
+    ).toBe(2000);
+  });
+
+  it('uses only emitted WebP records and their covered time for the size warning', () => {
+    const muxer = new StreamingWebpMuxer(16, 16, { maxOutputBytes: 1024 });
+    for (let i = 0; i < 4; i++) {
+      muxer.addPresentationFrame(dummyBitstream(100, i), {
+        startUs: i * 100_000,
+        endUs: (i + 1) * 100_000,
+      });
+    }
+    expect(muxer.projectsOverBudget(2000)).toBe(false);
+    muxer.addPresentationFrame(dummyBitstream(100, 4), {
+      startUs: 400_000,
+      endUs: 500_000,
+    });
+    expect(muxer.projectsOverBudget(2000)).toBe(true);
+    expect(muxer.projectsOverBudget(500)).toBe(false);
+    expect(muxer.projectsOverBudget(NaN)).toBe(false);
+  });
   it.each([0, 1, 2, 3, 10, 65535])(
     'writes total playback count %i without changing frame data',
     async (count) => {

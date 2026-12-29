@@ -5312,13 +5312,24 @@ export async function run({
           if (message.type() === 'error') observed.consoleErrors.push(message.text());
         });
       }
-      async function convertSmall(page: Page, format: 'gif' | 'webp') {
+      async function convertSmall(
+        page: Page,
+        format: 'gif' | 'webp',
+        scale: '0.5' | '0.25' | '720p' = '0.5'
+      ) {
         await page.emulateMedia({ reducedMotion: 'no-preference' });
         await loadApplication(page, started.url);
         await selectFixture(page, fixturePath);
         await chooseOption(page, 'format', format);
         await chooseOption(page, 'quality', 'low');
-        await chooseOption(page, 'scale', '0.5');
+        await chooseOption(page, 'scale', scale);
+        if (scale === '0.25') {
+          await page.getByTestId('sharing-settings').locator('summary').click();
+          assert(
+            await page.getByTestId('sharing-settings-button').isDisabled(),
+            'Sharing must preserve a smaller output'
+          );
+        }
         await chooseOption(page, 'smart-frame-skip', 'off');
         await page.locator('[data-testid="convert-button"]').click();
         await proceedIfPrompted(page);
@@ -5341,7 +5352,12 @@ export async function run({
           if (!(element instanceof HTMLImageElement)) throw new Error('Result is not an image');
           return { width: element.naturalWidth, height: element.naturalHeight };
         });
-        assert.deepEqual(dimensions, { width: 80, height: 45 });
+        const expected = {
+          '0.5': { width: 80, height: 45 },
+          '0.25': { width: 40, height: 22 },
+          '720p': { width: 160, height: 90 },
+        };
+        assert.deepEqual(dimensions, expected[scale]);
         return { bytes, dimensions };
       }
       async function retainOutput(
@@ -5508,6 +5524,34 @@ export async function run({
         await recordScreenshot(webpPage, output, 'conversion-option-webp-serial.png', artifacts);
       } finally {
         await webpContext.close();
+      }
+      for (const scale of ['0.25', '720p'] as const) {
+        const page = await browser.newPage({
+          locale: 'en-US',
+          serviceWorkers: 'block',
+          viewport: { width: 390, height: 844 },
+        });
+        try {
+          watchBrowserErrors(page, 'webp-parallel-' + scale);
+          const workers = new Set<string>();
+          page.on('worker', (worker) => {
+            const url = new URL(worker.url());
+            if (
+              url.origin === new URL(started.url).origin &&
+              /^\/assets\/webp-encoder-worker-[\w-]+\.js$/.test(url.pathname)
+            )
+              workers.add(url.pathname);
+          });
+          const converted = await convertSmall(page, 'webp', scale);
+          assert.equal(workers.size, 1, 'Expected the built parallel Canvas worker asset');
+          assert(build.state.files.some((file) => workers.has('/' + file.path)));
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+          const label = scale === '0.25' ? 'webp-quarter' : 'webp-fit';
+          checks.push({ id: label, scale, output: await retainOutput(label, 'webp', converted) });
+          await recordScreenshot(page, output, 'conversion-option-' + label + '.png', artifacts);
+        } finally {
+          await page.close();
+        }
       }
       for (const observed of browserErrors) {
         assert.deepEqual(observed.pageErrors, [], `${observed.route} emitted page errors`);

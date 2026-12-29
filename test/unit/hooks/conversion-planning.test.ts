@@ -4,6 +4,7 @@
 import {
   buildConversionMemoryPlan,
   conversionAdvice,
+  reducedScale,
   resolveMemoryPressureDecimation,
   serializeConversionInputs,
 } from '@hooks/conversion-handlers/conversion-planning';
@@ -371,4 +372,22 @@ it('warns on the selected duration and storage route without blocking conversion
     conversionAdvice(clip, { ...defaultSettings, format: 'webp', scale: 0.25, trimEnd: 24 })
   ).toBeNull();
   expect(conversionAdvice({ ...clip, duration: 0 }, defaultSettings)).toBeNull();
+});
+
+it('preserves smaller outputs when reducing settings and keeps the special GIF guard', () => {
+  const metadata = { ...defaultMetadata, width: 3840, height: 2160 };
+  expect(reducedScale(0.25, metadata)).toBe(0.25);
+  expect(reducedScale('720p', metadata)).toBe('720p');
+  expect(reducedScale('720p', defaultMetadata)).toBe(0.5);
+  const oversized = {
+    ...metadata,
+    width: 4096,
+    height: 2458,
+    config: { codec: 'vp09.00.10.08', codedWidth: 4096, codedHeight: 2458 },
+  };
+  expect(conversionAdvice(oversized, { ...defaultSettings, scale: 0.25 })).toBe('capacity.halfGif');
+  expect(conversionAdvice(oversized, { ...defaultSettings, scale: 0.5 })).toBeNull();
+  expect(conversionAdvice({ ...oversized, rotation: 90 }, defaultSettings)).toBe(
+    'error.resolution'
+  );
 });

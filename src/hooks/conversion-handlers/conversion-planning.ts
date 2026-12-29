@@ -11,8 +11,10 @@ import {
   estimateActiveFrameBytes,
   estimateRuntimeDecodedSourceFrameBytes,
 } from '@services/frame-memory';
+import { resolveConversionDimensions } from '@services/frame-utils';
 import { resolveOutputLimits } from '@services/output-limits';
 import { resolveScale, type ConversionSettings, type VideoMetadata } from '@t/conversion-types';
+import type { TranslationKey } from '@t/i18n-types';
 import {
   DEFAULT_FPS,
   FRAME_PIPELINE_MEMORY_BUDGET_BYTES,
@@ -71,14 +73,33 @@ export function buildConversionMemoryPlan(
   };
 }
 
+export function reducedScale(scale: ConversionSettings['scale'], metadata: VideoMetadata | null) {
+  if (!metadata && typeof scale === 'string') return scale;
+  return resolveScale(scale, metadata) > 0.5 ? 0.5 : scale;
+}
+
 // An estimate can suggest a smaller job, but cannot establish a limit violation.
 // Compression, coalescing, native frame layout and the selected route vary at runtime.
 export function conversionAdvice(
   metadata: VideoMetadata | null,
   settings: ConversionSettings,
   tabGif = false
-) {
-  if (!metadata || !Number.isFinite(metadata.duration) || metadata.duration <= 0) return null;
+): TranslationKey | null {
+  if (!metadata) return null;
+  if (metadata.config) {
+    const config = { ...metadata.config, rotation: metadata.rotation ?? 0 };
+    const scale = resolveScale(settings.scale, metadata);
+    if (!resolveConversionDimensions(config, { ...settings, scale })) {
+      return resolveConversionDimensions(config, {
+        format: 'gif',
+        scale: 0.5,
+        smartFrameSkip: 'off',
+      })
+        ? 'capacity.halfGif'
+        : 'error.resolution';
+    }
+  }
+  if (!Number.isFinite(metadata.duration) || metadata.duration <= 0) return null;
   const plan = buildConversionMemoryPlan(metadata, settings);
   if (
     !plan ||

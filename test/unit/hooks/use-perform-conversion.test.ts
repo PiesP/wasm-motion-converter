@@ -52,7 +52,7 @@ vi.mock('@stores/conversion-store', () => ({
   appState: () => mocks.appState,
   errorContext: () => mocks.setErrorContext.mock.lastCall?.[0],
   inputFile: () => {
-    const file = new File(['video'], 'video.mp4', { type: 'video/mp4' });
+    const file = new File(['video'], 'video.mp4', { type: 'video/mp4', lastModified: 1000 });
     Object.defineProperty(file, 'arrayBuffer', { value: mocks.readWholeFile });
     return file;
   },
@@ -60,6 +60,7 @@ vi.mock('@stores/conversion-store', () => ({
   setConversionProgress: mocks.setConversionProgress,
   setConversionResults: mocks.setConversionResults,
   setConversionStatusMessage: mocks.setConversionStatusMessage,
+  setConversionOutputSizeWarning: vi.fn(),
   setCurrentFrame: mocks.setCurrentFrame,
   setErrorContext: mocks.setErrorContext,
   setErrorMessage: mocks.setErrorMessage,
@@ -1021,4 +1022,26 @@ it('only retries a parallel frame refusal with a fresh single-task pipeline on e
   expect(first![0]).toMatchObject({ singleWebpTask: false, parallelWebpOutput: 'blob' });
   expect(second![0]).toEqual({ ...first![0], singleWebpTask: true });
   expect(second![2]).not.toBe(first![2]);
+});
+
+it('discards a WebP result stopped during header verification and publishes the exact retry Blob', async () => {
+  mocks.settings = { ...mocks.settings, format: 'webp' };
+  mocks.validateVideoDuration.mockResolvedValue({ duration: 1000, warnings: [] });
+  const blob = new Blob(['RIFF....WEBPpayload'], { type: 'image/webp' });
+  const prefix = blob.slice(0, 16);
+  const pending = Promise.withResolvers<ArrayBuffer>();
+  const read = vi.spyOn(prefix, 'arrayBuffer').mockReturnValueOnce(pending.promise);
+  const slice = vi.spyOn(blob, 'slice').mockReturnValueOnce(prefix);
+  mocks.runConversionPipeline.mockResolvedValueOnce(blob).mockResolvedValueOnce(blob);
+  const runtime = createRuntime();
+  const first = handleConvert(runtime, localizedProgressT);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+  expect(slice).toHaveBeenCalledWith(0, 16);
+  handleCancelConversion(runtime);
+  pending.resolve(await blob.arrayBuffer());
+  await first;
+  expect(mocks.transitionToState).not.toHaveBeenCalledWith('done');
+  expect(mocks.transitionToState).not.toHaveBeenCalledWith('error');
+  await handleConvert(runtime, localizedProgressT);
+  expect(mocks.setConversionResults.mock.lastCall?.[0][0].outputBlob).toBe(blob);
 });

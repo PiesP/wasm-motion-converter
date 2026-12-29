@@ -61,6 +61,7 @@ export type WorkerResponse =
       memoryMB: number | null;
       /** Conversion-owned input, pool, and output estimate, separate from JS heap. */
       accountedMemoryMB?: number;
+      outputSizeWarning?: boolean;
       consumedChunks?: number;
       decodedFrames?: number;
       selectedFrames?: number;

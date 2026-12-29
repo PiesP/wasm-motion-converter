@@ -14,6 +14,7 @@ import SettingsPanel from '@components/SettingsPanel';
 import StatusAlerts from '@components/StatusAlerts';
 import TabGifResult from '@components/TabGifResult';
 import VideoMetadataDisplay from '@components/VideoMetadataDisplay';
+import { reducedScale } from '@hooks/conversion-handlers/conversion-planning';
 import { useConversionHandlers } from '@hooks/use-conversion-handlers';
 import { useLocale } from '@hooks/use-locale';
 import { useNetworkState } from '@hooks/use-network-state';
@@ -31,6 +32,7 @@ import {
   appState,
   conversionProgress,
   conversionResults,
+  conversionOutputSizeWarning,
   conversionStatusMessage,
   environmentSupported,
   errorContext,
@@ -45,7 +47,6 @@ import {
 } from '@stores/conversion-store';
 import type { AppState } from '@t/app-types';
 import type { ProgressPhase } from '@t/conversion-types';
-import { resolveScale } from '@t/conversion-types';
 import type { TFunction, TranslationKey } from '@t/i18n-types';
 import { focusElementUnlessUserIsEditing } from '@utils/dom-utils';
 import { assessEnvironmentCapabilities } from '@utils/environment-capabilities';
@@ -74,7 +75,6 @@ const attachTestHelpersPromise = import.meta.env.DEV
   : null;
 
 const SETTINGS_DEBOUNCE_MS = 500;
-const MEMORY_REDUCTION_SCALE = 0.5;
 
 const APP_STATE_LABEL_KEYS = {
   idle: 'settings.selectVideo',
@@ -272,16 +272,18 @@ const App: Component = () => {
     return parts.join(' · ');
   });
 
+  const applyReducedSettings = (): void => {
+    const settings = conversionSettings();
+    setConversionSettings({
+      ...settings,
+      quality: 'low',
+      scale: reducedScale(settings.scale, videoMetadata()),
+    });
+  };
+
   const handleReduceSettings = (): void => {
     if (!prepareOutputSettings()) return;
-    setConversionSettings({
-      ...conversionSettings(),
-      quality: 'low',
-      scale:
-        resolveScale(conversionSettings().scale, videoMetadata()) > MEMORY_REDUCTION_SCALE
-          ? MEMORY_REDUCTION_SCALE
-          : conversionSettings().scale,
-    });
+    applyReducedSettings();
 
     if (memoryWarning() && appState() !== 'converting') {
       setMemoryWarning(false);
@@ -434,6 +436,15 @@ const App: Component = () => {
                 startTime={dropzoneStatus()?.startTime}
                 status={dropzoneStatus()?.label}
                 statusMessage={dropzoneStatus()?.message}
+                outputSizeWarning={
+                  appState() === 'converting' && conversionOutputSizeWarning()
+                    ? t(
+                        conversionSettings().format === 'gif' && !tabGifSelected()
+                          ? 'capacity.gif'
+                          : 'capacity.output'
+                      )
+                    : undefined
+                }
                 phase={dropzoneStatus()?.phase}
                 outputFrames={dropzoneStatus()?.outputFrames}
                 fileName={inputFile()?.name}
@@ -483,9 +494,7 @@ const App: Component = () => {
                   setConversionSettings({ ...conversionSettings(), playCount })
                 }
                 onPlayCountValidityChange={setPlayCountValid}
-                onSharingSettings={() =>
-                  setConversionSettings({ ...conversionSettings(), quality: 'low', scale: 0.5 })
-                }
+                onSharingSettings={applyReducedSettings}
                 onSmartFrameSkipChange={(mode) =>
                   setConversionSettings({ ...conversionSettings(), smartFrameSkip: mode })
                 }

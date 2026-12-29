@@ -338,6 +338,7 @@ export interface ConversionRequest {
 export type ProgressPhase = 'demuxing' | 'decoding' | 'encoding' | 'assembling';
 
 export interface ConversionProgress {
+  outputSizeWarning?: boolean | undefined;
   phase: ProgressPhase;
   progress: number;
   fps: number;

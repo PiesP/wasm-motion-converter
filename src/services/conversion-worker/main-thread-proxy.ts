@@ -287,6 +287,9 @@ export async function runPipelineViaWorker(
             etaSeconds: response.etaSeconds ?? null,
             memoryMB: response.memoryMB,
             accountedMemoryMB: response.accountedMemoryMB,
+            ...(response.outputSizeWarning !== undefined
+              ? { outputSizeWarning: response.outputSizeWarning }
+              : {}),
             consumedChunks: response.consumedChunks,
             decodedFrames: response.decodedFrames,
             selectedFrames: response.selectedFrames,

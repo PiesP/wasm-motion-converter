@@ -86,7 +86,8 @@ export function createStreamingWebpEncoder(
   signal?: AbortSignal,
   sharedMemoryBudget?: WebpFrameMemoryBudget,
   profileOperation?: ProfileOperationRecorder,
-  playCount = 0
+  playCount = 0,
+  clipMs?: number
 ): StreamingWebpEncoder {
   const qualityF = getCanvasWebpQuality(quality);
 
@@ -306,6 +307,9 @@ export function createStreamingWebpEncoder(
               fps: 0,
               etaSeconds: null,
               memoryMB: null,
+              ...(clipMs !== undefined
+                ? { outputSizeWarning: muxer.projectsOverBudget(clipMs) }
+                : {}),
               currentFrame: completedFrames,
               totalFrames,
             });

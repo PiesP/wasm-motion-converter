@@ -30,6 +30,7 @@ interface FileDropzoneProps {
   busy?: boolean | undefined;
   status?: string | undefined;
   statusMessage?: string | undefined;
+  outputSizeWarning?: string | undefined;
   showElapsedTime?: boolean | undefined;
   startTime?: number | undefined;
   estimatedSecondsRemaining?: (number | null) | undefined;
@@ -61,6 +62,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
     'busy',
     'status',
     'statusMessage',
+    'outputSizeWarning',
     'showElapsedTime',
     'startTime',
     'estimatedSecondsRemaining',
@@ -417,6 +419,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
                 busy={isBusy()}
                 status={local.status || t('dropzone.processing')}
                 statusMessage={local.statusMessage}
+                outputSizeWarning={local.outputSizeWarning}
                 showSpinner={false}
                 showElapsedTime={local.showElapsedTime}
                 startTime={local.startTime}

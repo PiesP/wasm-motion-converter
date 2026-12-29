@@ -59,7 +59,7 @@ import {
 } from './frame-utils';
 import { encodeGif } from './gif-encoder-service';
 import { encodeWebpOffscreen } from './offscreen-webp-encoder';
-import { resolveOutputLimits } from './output-limits';
+import { resolveOutputLimits, selectedDurationMs } from './output-limits';
 import {
   discardOwnedVp8Module,
   getOwnedVp8ModuleBytes,
@@ -339,6 +339,10 @@ async function _runPipelineInner(
     };
 
     const encodingFpsTracker = { current: 0, lastTime: performance.now(), lastFrame: 0 };
+    let outputSizeWarning: boolean | undefined;
+    const recordOutputSizeWarning = (warning: boolean): void => {
+      outputSizeWarning = warning;
+    };
     const reportEncodingProgress = (
       progressFrame: number,
       currentFrame: number,
@@ -360,6 +364,7 @@ async function _runPipelineInner(
       transcodeSpan?.update({ encodedFrames: currentFrame });
       throttled.callback(
         buildEncodingProgress({
+          outputSizeWarning,
           progressFrame,
           currentFrame,
           etaFrame,
@@ -438,6 +443,7 @@ async function _runPipelineInner(
                 ...outputLimits,
                 assertAdditionalMemoryBytes: assertMemoryBudget,
                 onFrameDecoded: decodeProgressCb,
+                onOutputSizeWarning: recordOutputSizeWarning,
                 onFrameEncoded: (encodedFrameCount: number, _totalFrames: number) => {
                   reportEncodingProgress(encodedFrameCount, encodedFrameCount, encodedFrameCount);
                 },
@@ -546,6 +552,7 @@ async function _runPipelineInner(
           request.quality,
           estimatedOutputFrames,
           (p) => {
+            outputSizeWarning = p.outputSizeWarning;
             const currentFrame = p.currentFrame ?? 0;
             reportEncodingProgress(currentFrame, currentFrame, p.currentFrame ?? null);
           },
@@ -553,7 +560,8 @@ async function _runPipelineInner(
           signal,
           frameMemoryBudget,
           profileOperation,
-          request.playCount
+          request.playCount,
+          selectedDurationMs(demuxResult)
         );
         streamingWebpEncoder = streamingEncoder;
 
@@ -665,6 +673,7 @@ async function _runPipelineInner(
                 profileOperation,
                 profileCopyPath,
                 ...outputLimits,
+                onOutputSizeWarning: recordOutputSizeWarning,
                 onFrameDecoded: decodeProgressCb,
               },
               onEncodeProgress,
@@ -708,6 +717,7 @@ async function _runPipelineInner(
                 profileOperation,
                 profileCopyPath,
                 ...outputLimits,
+                onOutputSizeWarning: recordOutputSizeWarning,
                 onFrameDecoded: decodeProgressCb,
               },
               onEncodeProgress,

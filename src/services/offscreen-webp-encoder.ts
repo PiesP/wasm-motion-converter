@@ -23,6 +23,7 @@ import { decodeFrames } from './decoder-service';
 import type { DemuxResult } from './demuxer-service';
 import { createDynamicDecimationController } from './dynamic-decimation-controller';
 import type { BaseEncoderOptions } from './encoder-common';
+import { selectedDurationMs } from './output-limits';
 import { withPooledBuffer } from './pooled-buffer';
 import { StreamingWebpMuxer } from './streaming-webp-encoder';
 import { extractCanvasWebp } from './webp-bitstream';
@@ -88,6 +89,7 @@ export async function encodeWebpOffscreen(
 
   const muxer = new StreamingWebpMuxer(w, h, opts, opts.profileOperation, opts.playCount);
   let encodeIdx = 0;
+  const clipMs = selectedDurationMs(demux);
 
   const decimationController = createDynamicDecimationController(opts.decimationMemoryCheck);
 
@@ -176,6 +178,7 @@ export async function encodeWebpOffscreen(
 
           muxer.addPresentationFrame(bitstream, timing, iccProfile);
           encodeIdx++;
+          opts.onOutputSizeWarning?.(muxer.projectsOverBudget(clipMs));
           opts.onFrameEncoded?.(encodeIdx, demux.totalFrames);
         });
       },

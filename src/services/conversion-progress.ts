@@ -6,6 +6,7 @@ import { PROGRESS_PHASE, PROGRESS_PHASE_RANGES } from '@utils/constants';
 
 interface EncodingProgressInput {
   progressFrame: number;
+  outputSizeWarning?: boolean | undefined;
   currentFrame: number;
   etaFrame: number | null;
   totalFrames: number;
@@ -23,6 +24,9 @@ export function buildEncodingProgress(input: EncodingProgressInput): ConversionP
 
   return {
     phase: 'encoding',
+    ...(input.outputSizeWarning !== undefined
+      ? { outputSizeWarning: input.outputSizeWarning }
+      : {}),
     progress: Math.min(PROGRESS_PHASE.ENCODE_MAX, PROGRESS_PHASE.DECODE_MAX + encodePercent),
     fps: input.fps,
     etaSeconds:

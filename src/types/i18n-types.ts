@@ -118,6 +118,7 @@ export interface TranslationKeys {
   'metadata.bitrate': string;
   'metadata.unavailable': string;
 
+  'capacity.halfGif': string;
   'capacity.frames': string;
   'capacity.memory': string;
   'capacity.gif': string;

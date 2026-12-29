@@ -216,6 +216,10 @@ export async function runWorkerPipeline(
   let sourceTotalFrames = 0;
   let estimatedOutputFrames = 0;
   let observedCounts: ObservedFrameCounts = {};
+  let outputSizeWarning: boolean | undefined;
+  const recordOutputSizeWarning = (warning: boolean): void => {
+    outputSizeWarning = warning;
+  };
 
   const postProgress = (
     requestedPhase: 'demuxing' | 'decoding' | 'encoding' | 'assembling',
@@ -273,6 +277,7 @@ export async function runWorkerPipeline(
       etaSeconds,
       memoryMB: null,
       accountedMemoryMB,
+      ...(outputSizeWarning !== undefined ? { outputSizeWarning } : {}),
       ...observedCounts,
       ...(currentFrame !== undefined ? { currentFrame } : {}),
       ...(totalFrames > 0 ? { totalFrames } : {}),
@@ -442,6 +447,7 @@ export async function runWorkerPipeline(
           assertAdditionalMemoryBytes: assertMemoryBudget,
           precompiledModule: precompiledGifModule,
           onFrameDecoded: decodeProgressCb,
+          onOutputSizeWarning: recordOutputSizeWarning,
           onFrameEncoded: encodedProgressCb,
         },
         signal,
@@ -496,6 +502,7 @@ export async function runWorkerPipeline(
             maxFrames: request.maxFrames,
             maxOutputBytes: request.maxOutputBytes,
             onFrameDecoded: decodeProgressCb,
+            onOutputSizeWarning: recordOutputSizeWarning,
             onFrameEncoded: encodedProgressCb,
           },
           // Record encoder and mux frame counts through onEncodingComplete.

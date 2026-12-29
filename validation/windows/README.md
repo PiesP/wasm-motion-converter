@@ -263,11 +263,13 @@ route from overwriting the other's output. Cross-backend byte or exact-pixel
 equality is not a conversion-option requirement; prior failed comparisons remain
 failed evidence and the upstream gradient color difference is not classified as
 harmless. A third page forces the WebP encoder pool Worker to fail and verifies
-serial native Canvas encoding with an 80×45 preview. These route injections are
-controlled capability failures; they do not prove a field Worker failure. This
+serial native Canvas encoding with an 80×45 preview. Two additional narrow Edge pages use the normal Canvas Worker
+pool and check downloaded WebP files, the 40×22 quarter-size preview and the
+160×90 unscaled preview under the 720p preset. They also verify Worker asset
+identity, horizontal fit and the quarter-size sharing guard. The injected Worker failures exercise controlled fallback and do not prove a field failure. This
 scenario does not need `prior-dist/`, a public target, or the full
 output-contract corpus. It retains a completed-result screenshot for each of
-the three routes and fails on unexpected page or console errors.
+the five cases and fails on unexpected page or console errors.
 
 For focused packet-lookup qualification, run `vp run prepare:e2e:fixture` and put
 `{"scenario":"packet-lookup"}` in the ignored

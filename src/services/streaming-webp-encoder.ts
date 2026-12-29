@@ -15,7 +15,7 @@ import { resolvePlayCount } from '@utils/playback-count';
 
 import type { ProfileOperationRecorder } from './conversion-profiler';
 import type { OutputLimitOverrides, OutputLimits } from './output-limits';
-import { OutputLimitError, resolveOutputLimits } from './output-limits';
+import { OutputLimitError, projectsOverOutputBudget, resolveOutputLimits } from './output-limits';
 import { extractVp8Chunk, validateVp8Frame } from './webp-bitstream';
 
 // ---------------------------------------------------------------------------
@@ -79,6 +79,7 @@ export class StreamingWebpMuxer {
   private readonly width: number;
   private readonly height: number;
   private frameCount = 0;
+  private emittedMs = 0;
   private totalFrameBytes = 0; // Sum of all frame bitstream bytes (for capacity planning)
   // Only locally allocated headers and frame chunks enter this collection.
   // Borrowed codec views retain their broader backing type at the input boundary.
@@ -193,6 +194,16 @@ export class StreamingWebpMuxer {
       pending.bitstream.byteLength +
       (pending.bitstream.byteLength & 1);
     return this.retainedBytes + (this.headerWritten ? 0 : this.headerSize()) + count * chunkBytes;
+  }
+
+  projectsOverBudget(clipMs: number): boolean {
+    return projectsOverOutputBudget(
+      this.currentOffset,
+      this.frameCount,
+      this.emittedMs,
+      clipMs,
+      this.limits.maxOutputBytes
+    );
   }
 
   /** Number of frames added so far. */
@@ -470,6 +481,7 @@ export class StreamingWebpMuxer {
     this.currentOffset += chunk.length;
     this.totalFrameBytes += paddedBitstreamLen;
     this.frameCount++;
+    this.emittedMs += Math.min(Math.round(durationMs), 0xffffff);
     if (muxStart !== null) this.profileOperation?.('webpMuxing', performance.now() - muxStart);
   }
 

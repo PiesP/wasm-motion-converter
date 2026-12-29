@@ -310,6 +310,8 @@ export function isWorkerResponse(value: unknown): value is WorkerResponse {
       if (!isFiniteNonNegative(value.fps)) return false;
       if (!isNullableMeasurement(value.memoryMB)) return false;
       if (!isNullableMeasurement(value.etaSeconds)) return false;
+      if (value.outputSizeWarning !== undefined && typeof value.outputSizeWarning !== 'boolean')
+        return false;
       if (value.accountedMemoryMB !== undefined && !isFiniteNonNegative(value.accountedMemoryMB))
         return false;
       if (value.elapsedMs !== undefined && !isFiniteNonNegative(value.elapsedMs)) return false;

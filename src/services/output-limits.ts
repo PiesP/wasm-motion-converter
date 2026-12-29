@@ -8,6 +8,7 @@ import {
   WEBP_MAX_FRAMES,
   WEBP_MAX_OUTPUT_BYTES,
 } from '@utils/constants';
+import { getTrimmedDurationSeconds } from '@utils/trim-time';
 
 export interface OutputLimits {
   maxFrames: number;
@@ -54,4 +55,37 @@ export class OutputLimitError extends Error {
     this.name = 'OutputLimitError';
     this.code = kind === 'frame' ? 'OUTPUT_FRAME_LIMIT' : 'OUTPUT_BYTE_LIMIT';
   }
+}
+
+/** Estimate the selected timeline without counting packets pulled to decode preroll. */
+export function selectedDurationMs(demux: {
+  duration: number;
+  trimStartUs?: number | undefined;
+  trimEndUs?: number | undefined;
+}): number {
+  return (
+    1000 *
+    getTrimmedDurationSeconds(
+      demux.duration,
+      (demux.trimStartUs ?? 0) / 1_000_000,
+      (demux.trimEndUs ?? 0) / 1_000_000
+    )
+  );
+}
+
+/** Use final container bytes and their matching display time, excluding pending frames. */
+export function projectsOverOutputBudget(
+  bytes: number,
+  frames: number,
+  emittedMs: number,
+  clipMs: number,
+  budgetBytes: number
+): boolean {
+  return (
+    frames >= 4 &&
+    emittedMs >= 250 &&
+    Number.isFinite(clipMs) &&
+    clipMs > emittedMs &&
+    bytes * clipMs > budgetBytes * emittedMs
+  );
 }

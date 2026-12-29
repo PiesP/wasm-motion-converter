@@ -35,6 +35,7 @@ import {
   errorContext,
   inputFile,
   setAppState,
+  setConversionOutputSizeWarning,
   setConversionResults,
   setConversionStatusMessage,
   setCurrentFrame,
@@ -285,6 +286,7 @@ async function performConversion(
   try {
     batch(() => {
       transitionToState('converting');
+      setConversionOutputSizeWarning(false);
       setConversionStatusMessage('');
       setConversionResults([]);
     });
@@ -419,6 +421,8 @@ function createProgressCallback(
   return (progress) => {
     if (!isActive()) return;
     batch(() => {
+      if (progress.outputSizeWarning !== undefined)
+        setConversionOutputSizeWarning(progress.outputSizeWarning);
       runtime.updateProgress(progress.progress, progress.phase, progress.outputFrames);
       runtime.updateMemoryUsage(progress.memoryMB);
       if (progress.currentFrame != null) setCurrentFrame(progress.currentFrame);

@@ -24,7 +24,7 @@ import type { DemuxResult } from './demuxer-service';
 import { createDynamicDecimationController } from './dynamic-decimation-controller';
 import type { BaseEncoderOptions } from './encoder-common';
 import { WebpFrameMemoryBudget } from './frame-memory';
-import { OutputLimitError, resolveOutputLimits } from './output-limits';
+import { OutputLimitError, resolveOutputLimits, selectedDurationMs } from './output-limits';
 import { createOwnedVp8Encoder } from './owned-vp8-core';
 import { OwnedVp8MemoryAdmissionError, OwnedVp8OutputLimitError } from './owned-vp8-errors';
 import { OwnedVp8MemoryBroker } from './owned-vp8-memory';
@@ -84,6 +84,7 @@ export async function encodeWebpOwned(
   let totalInputFrames = 0;
   let skippedByDecimation = 0;
   let encodeIdx = 0;
+  const clipMs = selectedDurationMs(demux);
   let ownedVp8Steps = 0;
   let ownedVp8HostTaskYields = 0;
   let ownedVp8PeakActualLinearCapacityBytes = 0;
@@ -190,6 +191,7 @@ export async function encodeWebpOwned(
                 stats.reservedLinearCapacityBytes
               );
               encodeIdx++;
+              opts.onOutputSizeWarning?.(muxer.projectsOverBudget(clipMs));
               opts.onFrameEncoded?.(encodeIdx, demux.totalFrames);
             } finally {
               target.release();
