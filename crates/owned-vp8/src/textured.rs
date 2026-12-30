@@ -5377,16 +5377,16 @@ impl FrameEncoder {
         }
     }
 
-    #[allow(dead_code)] // Read by the ABI metrics record after lane integration.
-    pub(crate) fn update_count(&self) -> u32 {
+    #[cfg(test)]
+    fn update_count(&self) -> u32 {
         self.update_count
     }
-    #[allow(dead_code)] // Read by the ABI metrics record after lane integration.
-    pub(crate) fn default_frame_bytes(&self) -> u32 {
+    #[cfg(test)]
+    fn default_frame_bytes(&self) -> u32 {
         self.default_frame_bytes
     }
-    #[allow(dead_code)] // Read by the ABI metrics record after lane integration.
-    pub(crate) fn selected_frame_bytes(&self) -> u32 {
+    #[cfg(test)]
+    fn selected_frame_bytes(&self) -> u32 {
         self.selected_frame_bytes
     }
 

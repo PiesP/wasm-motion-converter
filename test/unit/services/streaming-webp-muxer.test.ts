@@ -289,12 +289,11 @@ describe('StreamingWebpMuxer', () => {
       expect(muxer.frameBytes).toBe(300);
     });
 
-    it('rejects invalid dimensions and mixed presentation APIs', () => {
+    it('rejects coded dimensions that do not match the output canvas', () => {
       const muxer = new StreamingWebpMuxer(16, 16);
       expect(() =>
         muxer.addPresentationFrame(dummyBitstream(100, 1), { startUs: 0, endUs: 1000 })
       ).not.toThrow();
-      expect(() => muxer.addFrame(dummyBitstream(), 1)).toThrow('Cannot mix');
       const wrongSize = dummyBitstream();
       wrongSize[6] = 15;
       expect(() => muxer.addPresentationFrame(wrongSize, { startUs: 1000, endUs: 2000 })).toThrow(
@@ -316,11 +315,13 @@ describe('StreamingWebpMuxer', () => {
         maxFrames: 1,
         maxOutputBytes: 1024,
       });
-      muxer.addFrame(dummyBitstream(100), 100);
+      muxer.addPresentationFrame(dummyBitstream(100, 0), { startUs: 0, endUs: 100_000 });
+      muxer.addPresentationFrame(dummyBitstream(100, 1), {
+        startUs: 100_000,
+        endUs: 200_000,
+      });
 
-      expect(() => muxer.addFrame(dummyBitstream(100), 100)).toThrow(
-        'WebP output frame limit exceeded'
-      );
+      expect(() => muxer.finishPresentation(200_000)).toThrow('WebP output frame limit exceeded');
       expect(muxer.frames).toBe(1);
     });
 
@@ -330,11 +331,14 @@ describe('StreamingWebpMuxer', () => {
         maxFrames: 2,
         maxOutputBytes: oneFrameBytes,
       });
-      muxer.addFrame(dummyBitstream(100), 100);
+      muxer.addPresentationFrame(dummyBitstream(100), { startUs: 0, endUs: 100_000 });
 
-      expect(() => muxer.addFrame(dummyBitstream(2), 100)).toThrow(
-        'WebP output byte limit exceeded'
-      );
+      expect(() =>
+        muxer.addPresentationFrame(dummyBitstream(11), {
+          startUs: 100_000,
+          endUs: 200_000,
+        })
+      ).toThrow('WebP output byte limit exceeded');
       expect(muxer.frames).toBe(1);
       expect(muxer.frameBytes).toBe(100);
     });
@@ -344,8 +348,12 @@ describe('StreamingWebpMuxer', () => {
         maxFrames: 2,
         maxOutputBytes: 1024,
       });
-      muxer.addFrame(dummyBitstream(100), 100);
-      muxer.addFrame(dummyBitstream(100), 100);
+      muxer.addPresentationFrame(dummyBitstream(100, 0), { startUs: 0, endUs: 100_000 });
+      muxer.addPresentationFrame(dummyBitstream(100, 1), {
+        startUs: 100_000,
+        endUs: 200_000,
+      });
+      muxer.finishPresentation(200_000);
 
       await expect(muxer.finish()).resolves.toHaveLength(308);
     });
@@ -354,8 +362,9 @@ describe('StreamingWebpMuxer', () => {
   describe('finish()', () => {
     it('produces valid WebP output after adding frames', async () => {
       const muxer = new StreamingWebpMuxer(16, 16);
-      muxer.addFrame(dummyBitstream(), 100);
-      muxer.addFrame(dummyBitstream(42), 200);
+      muxer.addPresentationFrame(dummyBitstream(), { startUs: 0, endUs: 100_000 });
+      muxer.addPresentationFrame(dummyBitstream(42), { startUs: 100_000, endUs: 300_000 });
+      muxer.finishPresentation(300_000);
 
       const output = await muxer.finish();
 
@@ -398,7 +407,8 @@ describe('StreamingWebpMuxer', () => {
     it('honors cancellation before final allocation', async () => {
       const controller = new AbortController();
       const muxer = new StreamingWebpMuxer(16, 16);
-      muxer.addFrame(dummyBitstream(), 100);
+      muxer.addPresentationFrame(dummyBitstream(), { startUs: 0, endUs: 100_000 });
+      muxer.finishPresentation(100_000);
       controller.abort();
 
       await expect(muxer.finish(controller.signal)).rejects.toMatchObject({
@@ -414,8 +424,12 @@ describe('StreamingWebpMuxer', () => {
 
       // Add enough frames to create a non-trivial output
       for (let i = 0; i < 50; i++) {
-        muxer.addFrame(dummyBitstream(200), 40);
+        muxer.addPresentationFrame(dummyBitstream(200, i), {
+          startUs: i * 40_000,
+          endUs: (i + 1) * 40_000,
+        });
       }
+      muxer.finishPresentation(50 * 40_000);
 
       const output = await muxer.finish();
 
@@ -435,9 +449,10 @@ describe('StreamingWebpMuxer', () => {
 
     it('reports correct frame count and byte totals', async () => {
       const muxer = new StreamingWebpMuxer(16, 16);
-      muxer.addFrame(dummyBitstream(100), 100);
-      muxer.addFrame(dummyBitstream(200), 200);
-      muxer.addFrame(dummyBitstream(50), 50);
+      muxer.addPresentationFrame(dummyBitstream(100), { startUs: 0, endUs: 100_000 });
+      muxer.addPresentationFrame(dummyBitstream(200), { startUs: 100_000, endUs: 300_000 });
+      muxer.addPresentationFrame(dummyBitstream(50), { startUs: 300_000, endUs: 350_000 });
+      muxer.finishPresentation(350_000);
 
       expect(muxer.frames).toBe(3);
       // frameBytes = sum of padded bitstream lengths
@@ -446,29 +461,20 @@ describe('StreamingWebpMuxer', () => {
     });
   });
 
-  describe('padLastFrameDuration()', () => {
-    it('no-ops when no frames exist', () => {
-      const muxer = new StreamingWebpMuxer(16, 16);
-      expect(() => muxer.padLastFrameDuration(100)).not.toThrow();
-    });
-
-    it('no-ops when extraMs is zero or negative', () => {
-      const muxer = new StreamingWebpMuxer(16, 16);
-      muxer.addFrame(dummyBitstream(), 100);
-      expect(() => muxer.padLastFrameDuration(0)).not.toThrow();
-      expect(() => muxer.padLastFrameDuration(-1)).not.toThrow();
-    });
-  });
-
-  describe('addFrame() with odd-length bitstream', () => {
+  describe('odd-length presentation bitstream', () => {
     it('handles odd-length bitstreams (padding to even)', async () => {
       const muxer = new StreamingWebpMuxer(16, 16);
-      muxer.addFrame(dummyBitstream(99), 100); // odd length
-      muxer.addFrame(dummyBitstream(100), 200); // even length
+      muxer.addPresentationFrame(dummyBitstream(99), { startUs: 0, endUs: 100_000 });
+      muxer.addPresentationFrame(dummyBitstream(100), { startUs: 100_000, endUs: 300_000 });
+      muxer.finishPresentation(300_000);
 
       const output = await muxer.finish();
       expect(output).toBeInstanceOf(Uint8Array);
-      expect(output.length).toBeGreaterThan(44);
+      const firstVp8Size = 44 + 28;
+      const view = new DataView(output.buffer, output.byteOffset, output.byteLength);
+      expect(view.getUint32(firstVp8Size, true)).toBe(99);
+      expect(output[firstVp8Size + 4 + 99]).toBe(0);
+      expect(view.getUint32(44 + 132, false)).toBe(0x414e4d46);
       expect(muxer.frames).toBe(2);
     });
   });

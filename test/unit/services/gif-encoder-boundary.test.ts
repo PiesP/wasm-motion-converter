@@ -20,11 +20,9 @@ vi.mock('@services/decoder-service', () => ({
       endUs: 100_000,
     });
     return {
-      outputTotalMs: 0,
       skippedByDecimation: 0,
       smartSkipped: 0,
       sourceTotalMs: 140,
-      tailAccumulatedMs: 0,
       presentationEndUs: 140_000,
       totalInputFrames: 1,
     };

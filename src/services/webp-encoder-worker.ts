@@ -9,7 +9,7 @@
  * and returns the VP8 bitstream.
  *
  * Protocol:
- *   Main → Worker: { id, rgbaData, width, height, quality, durationMs }
+ *   Main → Worker: { id, rgbaData, width, height, quality }
  *   Worker → Main: { id, bitstream, iccProfile } or { id, error }
  *   iccProfile is null when absent. Transfer the bitstream and any ICC profile.
  */
@@ -28,7 +28,6 @@ interface EncodeRequest {
   width: number;
   height: number;
   quality: number;
-  durationMs: number;
 }
 
 const RGBA_BYTES_PER_PIXEL = 4;
@@ -55,14 +54,6 @@ function isEncodeRequest(value: unknown): value is EncodeRequest {
   ) {
     return false;
   }
-  if (
-    typeof value.durationMs !== 'number' ||
-    !Number.isFinite(value.durationMs) ||
-    value.durationMs < 0
-  ) {
-    return false;
-  }
-
   const pixelCount = value.width * value.height;
   const expectedRgbaBytes = pixelCount * RGBA_BYTES_PER_PIXEL;
   const maxPooledRgbaBytes = 2 ** Math.ceil(Math.log2(expectedRgbaBytes));

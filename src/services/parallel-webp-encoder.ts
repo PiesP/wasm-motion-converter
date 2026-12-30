@@ -31,6 +31,7 @@ import {
   WebpFrameMemoryBudget,
 } from './frame-memory';
 import type { OutputLimitOverrides } from './output-limits';
+import type { PresentationInterval } from './presentation-timing';
 import { StreamingWebpMuxer } from './streaming-webp-encoder';
 import { WebpFrameMemoryLimitError } from './webp-parallel-memory-limit-error';
 import type { EncodeTask, EncodeTaskResult, WebpWorkerPool } from './worker-pool';
@@ -38,23 +39,19 @@ import type { EncodeTask, EncodeTaskResult, WebpWorkerPool } from './worker-pool
 interface FrameEncodeResult {
   bitstream: Uint8Array;
   iccProfile?: Uint8Array | null | undefined;
-  durationMs: number;
-  timing?: { startUs: number; endUs: number } | undefined;
+  timing: PresentationInterval;
 }
 
 export interface StreamingWebpEncoder {
   submit: (
     rgbaData: Uint8Array,
-    durationMs: number,
-    memoryHandoff?: FrameMemoryHandoff,
-    timing?: { startUs: number; endUs: number }
+    timing: PresentationInterval,
+    memoryHandoff?: FrameMemoryHandoff
   ) => Promise<void>;
-  finish: (presentationEndUs?: number) => Promise<Uint8Array>;
-  finishBlob: (presentationEndUs?: number) => Promise<Blob>;
+  finish: (presentationEndUs: number) => Promise<Uint8Array>;
+  finishBlob: (presentationEndUs: number) => Promise<Blob>;
   /** Signals the first asynchronous worker failure to the decoder immediately. */
   failureSignal: AbortSignal;
-  /** Pad the last frame's duration (for tail-accumulated durations from decimation/smart-skip). */
-  padLastFrame: (extraMs: number) => void;
   /** Release conversion-scoped reservations after the Worker pool is terminated. */
   dispose: () => void;
   /** Successful worker payloads, before presentation coalescing. */
@@ -103,7 +100,6 @@ export function createStreamingWebpEncoder(
   let submittedCount = 0;
   let encodedCount = 0;
   let firstEncodeError: Error | null = null;
-  let pendingTailMs = 0;
   const inFlight = new Set<Promise<void>>();
   const outstandingTasks = new Map<number, OutstandingTask>();
   const failureController = new AbortController();
@@ -186,8 +182,7 @@ export function createStreamingWebpEncoder(
     while (resultBuffer.has(nextExpectedId)) {
       const r = resultBuffer.get(nextExpectedId)!;
       if (r.bitstream.length > 0) {
-        if (r.timing) muxer.addPresentationFrame(r.bitstream, r.timing, r.iccProfile ?? null);
-        else muxer.addFrame(r.bitstream, r.durationMs, r.iccProfile ?? null);
+        muxer.addPresentationFrame(r.bitstream, r.timing, r.iccProfile ?? null);
       }
       resultBuffer.delete(nextExpectedId);
       const task = outstandingTasks.get(nextExpectedId);
@@ -223,9 +218,8 @@ export function createStreamingWebpEncoder(
 
   const submit = async (
     rgbaData: Uint8Array,
-    durationMs: number,
-    memoryHandoff?: FrameMemoryHandoff,
-    timing?: { startUs: number; endUs: number }
+    timing: PresentationInterval,
+    memoryHandoff?: FrameMemoryHandoff
   ): Promise<void> => {
     const queueStart = profileOperation ? performance.now() : null;
     let reservation: FrameMemoryReservation | null = null;
@@ -256,7 +250,6 @@ export function createStreamingWebpEncoder(
         width,
         height,
         quality: qualityF,
-        durationMs,
       };
       outstandingTasks.set(id, { reservation, state: 'active' });
       if (queueStart !== null)
@@ -292,7 +285,6 @@ export function createStreamingWebpEncoder(
           resultBuffer.set(result.id, {
             bitstream: result.bitstream,
             iccProfile: result.iccProfile,
-            durationMs,
             timing,
           });
           flushResultsToMuxer();
@@ -338,7 +330,7 @@ export function createStreamingWebpEncoder(
     }
   };
 
-  const finishInput = async (presentationEndUs?: number): Promise<void> => {
+  const finishInput = async (presentationEndUs: number): Promise<void> => {
     await awaitWithCancellation(Promise.allSettled([...inFlight]));
 
     if (firstEncodeError) {
@@ -357,25 +349,17 @@ export function createStreamingWebpEncoder(
       throw new Error('No frames encoded for streaming WebP encoding');
     }
 
-    if (presentationEndUs !== undefined) muxer.finishPresentation(presentationEndUs);
-    else if (pendingTailMs > 0) {
-      muxer.padLastFrameDuration(pendingTailMs);
-      pendingTailMs = 0;
-    }
+    muxer.finishPresentation(presentationEndUs);
   };
 
-  const finish = async (presentationEndUs?: number): Promise<Uint8Array> => {
+  const finish = async (presentationEndUs: number): Promise<Uint8Array> => {
     await finishInput(presentationEndUs);
     return await muxer.finish(signal);
   };
 
-  const finishBlob = async (presentationEndUs?: number): Promise<Blob> => {
+  const finishBlob = async (presentationEndUs: number): Promise<Blob> => {
     await finishInput(presentationEndUs);
     return muxer.finishBlob(signal);
-  };
-
-  const padLastFrame = (extraMs: number): void => {
-    if (extraMs > 0) pendingTailMs += extraMs;
   };
 
   const dispose = (): void => {
@@ -394,7 +378,6 @@ export function createStreamingWebpEncoder(
     finish,
     finishBlob,
     failureSignal: failureController.signal,
-    padLastFrame,
     dispose,
     get encodedFrames() {
       return encodedCount;

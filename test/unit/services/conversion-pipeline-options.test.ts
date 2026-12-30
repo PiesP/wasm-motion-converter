@@ -536,8 +536,6 @@ describe('main conversion pipeline encoder options', () => {
           skippedByDecimation: 0,
           smartSkipped: 0,
           sourceTotalMs: 100,
-          outputTotalMs: 100,
-          tailAccumulatedMs: 0,
         };
       });
     try {

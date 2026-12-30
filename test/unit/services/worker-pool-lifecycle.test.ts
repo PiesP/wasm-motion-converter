@@ -52,8 +52,8 @@ describe('WebpWorkerPool buffer ownership', () => {
     );
     let next: Promise<void> | undefined;
     try {
-      await encoder.submit(new Uint8Array(16 * 16 * 4), 100);
-      next = encoder.submit(new Uint8Array(16 * 16 * 4), 100);
+      await encoder.submit(new Uint8Array(16 * 16 * 4), { startUs: 0, endUs: 100_000 });
+      next = encoder.submit(new Uint8Array(16 * 16 * 4), { startUs: 100_000, endUs: 200_000 });
       await vi.waitFor(() => expect(pool.stats).toMatchObject({ active: 1, queued: 1 }));
       await next;
       const worker = FakeWorker.instances[0]!;
@@ -61,16 +61,16 @@ describe('WebpWorkerPool buffer ownership', () => {
 
       worker.onmessage?.(
         new MessageEvent('message', {
-          data: { id: 0, bitstream: new Uint8Array(8) },
+          data: { id: 0, bitstream: Uint8Array.of(0x10, 0, 0, 0x9d, 0x01, 0x2a, 16, 0, 16, 0) },
         })
       );
       expect(worker.postMessage).toHaveBeenCalledTimes(2);
       worker.onmessage?.(
         new MessageEvent('message', {
-          data: { id: 1, bitstream: new Uint8Array(8) },
+          data: { id: 1, bitstream: Uint8Array.of(0x10, 0, 0, 0x9d, 0x01, 0x2a, 16, 0, 16, 0) },
         })
       );
-      await expect(encoder.finish()).resolves.toBeInstanceOf(Uint8Array);
+      await expect(encoder.finish(200_000)).resolves.toBeInstanceOf(Uint8Array);
     } finally {
       pool.terminate();
       encoder.dispose();
@@ -92,7 +92,6 @@ describe('WebpWorkerPool buffer ownership', () => {
       width: 2,
       height: 2,
       quality: 80,
-      durationMs: 100,
     });
     const queued = pool.encode({
       id: 2,
@@ -100,7 +99,6 @@ describe('WebpWorkerPool buffer ownership', () => {
       width: 2,
       height: 2,
       quality: 80,
-      durationMs: 100,
     });
 
     pool.terminate();
@@ -133,7 +131,7 @@ describe('WebpWorkerPool buffer ownership', () => {
     const buffer = new Uint8Array(4);
     const release = vi.spyOn(globalBufferPool, 'release');
     await expect(
-      pool.encode({ id: 1, rgbaData: buffer, width: 1, height: 1, quality: 0.8, durationMs: 40 })
+      pool.encode({ id: 1, rgbaData: buffer, width: 1, height: 1, quality: 0.8 })
     ).rejects.toThrow('no active workers');
     expect(release).toHaveBeenCalledWith(buffer);
     pool.terminate();
@@ -152,7 +150,6 @@ describe('WebpWorkerPool buffer ownership', () => {
       width: 1,
       height: 1,
       quality: 0.8,
-      durationMs: 40,
     });
     const first = pool.encode(task(1));
     const second = pool.encode(task(2));
@@ -175,7 +172,6 @@ describe('WebpWorkerPool buffer ownership', () => {
         width: 2,
         height: 2,
         quality: 80,
-        durationMs: 100,
       });
 
       expect(vi.getTimerCount()).toBe(1);
@@ -205,7 +201,6 @@ describe('WebpWorkerPool buffer ownership', () => {
         width: 2,
         height: 2,
         quality: 80,
-        durationMs: 100,
       });
 
       await expect(pending).rejects.toThrow('transfer failed');
@@ -240,7 +235,6 @@ describe('WebpWorkerPool buffer ownership', () => {
       width: 1,
       height: 1,
       quality: 0.8,
-      durationMs: 40,
     });
 
     worker?.onmessage?.({ data: response } as MessageEvent);
@@ -261,7 +255,6 @@ describe('WebpWorkerPool buffer ownership', () => {
       width: 1,
       height: 1,
       quality: 0.8,
-      durationMs: 40,
     });
     const bitstream = new Uint8Array([1, 2, 3]);
 
@@ -286,7 +279,6 @@ describe('WebpWorkerPool buffer ownership', () => {
         width: 1,
         height: 1,
         quality: 0.8,
-        durationMs: 40,
       });
       const timeoutRejection = expect(timedOutTask).rejects.toThrow(
         'Encoding task 30 timed out after 1000ms'
@@ -309,7 +301,6 @@ describe('WebpWorkerPool buffer ownership', () => {
         width: 1,
         height: 1,
         quality: 0.8,
-        durationMs: 40,
       });
 
       expect(retiredWorker?.postMessage).toHaveBeenCalledOnce();

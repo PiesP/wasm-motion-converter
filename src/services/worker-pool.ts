@@ -56,7 +56,6 @@ export interface EncodeTask {
   width: number;
   height: number;
   quality: number;
-  durationMs: number;
 }
 
 export interface EncodeTaskResult {

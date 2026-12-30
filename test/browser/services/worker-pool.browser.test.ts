@@ -42,7 +42,6 @@ describe('WebpWorkerPool public API', () => {
           width: 1,
           height: 1,
           quality: 0.8,
-          durationMs: 40,
         });
       const first = task(1);
       const worker = FakeWorker.instances[0]!;
@@ -111,7 +110,6 @@ describe('WebpWorkerPool public API', () => {
         width: 1,
         height: 1,
         quality: 0.8,
-        durationMs: 40,
       })
     ).rejects.toThrow('terminated');
     expect(release).toHaveBeenCalledOnce();
@@ -188,7 +186,6 @@ describe('WebpWorkerPool public API', () => {
         width: 1,
         height: 1,
         quality: 0.8,
-        durationMs: 40,
       });
       const olderWorker = FakeWorker.instances.find(
         (worker) => worker.postMessage.mock.calls.length > 0
@@ -201,7 +198,6 @@ describe('WebpWorkerPool public API', () => {
         width: 1,
         height: 1,
         quality: 0.8,
-        durationMs: 40,
       });
       void newerResult.then(() => {
         newerResolved = true;

@@ -30,11 +30,9 @@ vi.mock('@services/decoder-service', () => ({
       if (target) expect(target.isReleased).toBe(true);
     }
     return {
-      outputTotalMs: 0,
       skippedByDecimation: 0,
       smartSkipped: 0,
       sourceTotalMs: 200,
-      tailAccumulatedMs: 0,
       totalInputFrames: 2,
       presentationEndUs: 200000,
       consumedChunks: 2,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-import { extractCanvasWebp, extractVp8Chunk } from '@services/webp-bitstream';
+import { extractCanvasWebp } from '@services/webp-bitstream';
 
 function makeIccWebp(profile: number[]): Uint8Array {
   const frame = [0x06, 0, 0, 0x9d, 0x01, 0x2a, 2, 0, 2, 0];
@@ -38,12 +38,14 @@ function makeSimpleWebp(bitstream: number[]): Uint8Array {
 }
 
 describe('extractCanvasWebp', () => {
-  it('preserves a Canvas ICC profile while keeping the WASM parser strict', () => {
+  it('preserves a Canvas ICC profile and rejects unsupported features', () => {
     const input = makeIccWebp([1, 2, 3]);
     const parsed = extractCanvasWebp(input);
     expect(parsed.bitstream[0]).toBe(0x16);
     expect(parsed.iccProfile).toEqual(new Uint8Array([1, 2, 3]));
-    expect(() => extractVp8Chunk(input)).toThrow('unsupported features');
+    const withAlpha = new Uint8Array(input);
+    withAlpha[20] = 0x30;
+    expect(() => extractCanvasWebp(withAlpha)).toThrow('unsupported features');
     const missingFlag = new Uint8Array(input);
     missingFlag[20] = 0;
     expect(() => extractCanvasWebp(missingFlag)).toThrow('ICCP');

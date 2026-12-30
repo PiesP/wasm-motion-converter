@@ -6,7 +6,7 @@ import { secondsToMicroseconds } from '@utils/trim-time';
 
 import { globalBufferPool } from './buffer-pool';
 import { findReturns, suggestRate, type MotionSample } from './clip-motion';
-import { decodeFrames } from './decoder-service';
+import { type DecodeOptions, decodeFrames, decodeTimestamps } from './decoder-service';
 import { demuxVideo } from './demuxer-service';
 import { computeMotionSignature } from './frame-utils';
 import { copyOwnedInputIndex } from './owned-input-index-cache';
@@ -22,13 +22,16 @@ export interface Clip {
 
 const US = 1_000_000;
 const MAX_SAMPLES = 720;
+const MOTION_WIDTH = 64;
+const MOTION_HEIGHT = 48;
 
 async function readWindow(
   clip: Clip,
   start: number,
   end: number,
   capacity: number,
-  stepping = false
+  mode: 'motion' | 'timestamps' = 'motion',
+  progress = clip.progress
 ) {
   const { file, metadata, signal } = clip;
   signal.throwIfAborted();
@@ -53,39 +56,49 @@ async function readWindow(
   const frames: MotionSample[] = [];
   const timestamps: number[] = [];
   let origin: number | undefined;
+  let observed = 0;
+  const reportProgress = (time: number) => {
+    progress(Math.max(0, Math.min(99, Math.floor(((time - start) * 100) / (end - start)))));
+  };
+  const options = {
+    width: MOTION_WIDTH,
+    height: MOTION_HEIGHT,
+    maxInputChunks: capacity + 480,
+    onSourceTimestamp(timestamp: number, visibleStart: number, visibleEnd: number) {
+      if (observed >= capacity) throw new RangeError('Clip analysis frame limit reached');
+      observed++;
+      origin ??= visibleStart;
+      if (mode === 'timestamps') {
+        timestamps.push(timestamp);
+        reportProgress(visibleEnd);
+      }
+    },
+  };
+  const onFrameAvailable: DecodeOptions['onFrameAvailable'] = (
+    pixels,
+    _duration,
+    _index,
+    _handoff,
+    interval
+  ) => {
+    try {
+      signal.throwIfAborted();
+      const visibleOrigin = origin ?? start;
+      frames.push({
+        time: visibleOrigin + interval.startUs,
+        rgb: computeMotionSignature(pixels, MOTION_WIDTH, MOTION_HEIGHT).means,
+      });
+      reportProgress(visibleOrigin + interval.endUs);
+    } finally {
+      globalBufferPool.release(pixels);
+    }
+  };
   try {
-    await decodeFrames(
-      demux,
-      {
-        width: 64,
-        height: 48,
-        maxInputChunks: capacity + 480,
-        onSourceTimestamp(timestamp, visibleStart) {
-          origin ??= visibleStart;
-          if (timestamps.length >= capacity)
-            throw new RangeError('Clip analysis frame limit reached');
-          timestamps.push(timestamp);
-        },
-        onFrameAvailable(pixels, _duration, _index, _handoff, interval) {
-          try {
-            signal.throwIfAborted();
-            if (!stepping && origin !== undefined) {
-              frames.push({
-                time: origin + interval.startUs,
-                rgb: computeMotionSignature(pixels, 64, 48).means,
-              });
-            }
-            const time = (origin ?? start) + interval.endUs;
-            clip.progress(
-              Math.min(99, Math.floor(((time - clip.start) * 100) / (clip.end - clip.start)))
-            );
-          } finally {
-            globalBufferPool.release(pixels);
-          }
-        },
-      },
-      signal
-    );
+    if (mode === 'timestamps') {
+      await decodeTimestamps(demux, options, signal);
+    } else {
+      await decodeFrames(demux, { ...options, onFrameAvailable }, signal);
+    }
     signal.throwIfAborted();
     return { frames, timestamps };
   } finally {
@@ -99,7 +112,7 @@ export async function stepEndpoint(clip: Clip, boundary: 'start' | 'end', direct
   const from = direction === 1 ? point : Math.max(0, point - US);
   const to = direction === 1 ? Math.min(duration, point + US) : point;
   if (from >= to) return null;
-  const { timestamps } = await readWindow(clip, from, to, 256, true);
+  const { timestamps } = await readWindow(clip, from, to, 256, 'timestamps');
   if (to === duration) timestamps.push(duration);
   const next =
     direction === 1 ? timestamps.find((t) => t > point) : timestamps.findLast((t) => t < point);
@@ -129,12 +142,14 @@ export async function analyzeRate(clip: Clip, rates: readonly number[]) {
     ? [clip.start, clip.start + Math.floor((length - US) / 2), clip.end - US]
     : [clip.start];
   const windows: MotionSample[][] = [];
-  for (const start of starts) {
+  for (const [index, start] of starts.entries()) {
     const { frames } = await readWindow(
       clip,
       start,
       partial ? start + US : clip.end,
-      MAX_SAMPLES / starts.length
+      MAX_SAMPLES / starts.length,
+      'motion',
+      (percent) => clip.progress(Math.floor((index * 100 + percent) / starts.length))
     );
     windows.push(frames);
   }
