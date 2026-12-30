@@ -46,7 +46,27 @@ function readFrameDurations(output: Uint8Array): number[] {
   return durations;
 }
 
-describe('createStreamingWebpEncoder tail timing', () => {
+function timingAt(index: number) {
+  return { startUs: index * 100_000, endUs: (index + 1) * 100_000 };
+}
+
+function workerBitstream(seed = 0, width = 16, height = 16): Uint8Array {
+  return Uint8Array.of(
+    0x10,
+    0,
+    0,
+    0x9d,
+    0x01,
+    0x2a,
+    width & 255,
+    width >> 8,
+    height & 255,
+    height >> 8,
+    seed
+  );
+}
+
+describe('createStreamingWebpEncoder', () => {
   beforeEach(() => {
     mocks.pending.clear();
     mocks.tasks.clear();
@@ -67,9 +87,9 @@ describe('createStreamingWebpEncoder tail timing', () => {
       undefined,
       3
     );
-    await encoder.submit(new Uint8Array(16), 100);
-    mocks.pending.get(0)?.resolve({ id: 0, bitstream: new Uint8Array(8) });
-    const output = await encoder.finish();
+    await encoder.submit(new Uint8Array(16), timingAt(0));
+    mocks.pending.get(0)?.resolve({ id: 0, bitstream: workerBitstream() });
+    const output = await encoder.finish(100_000);
     expect(String.fromCharCode(...output.subarray(30, 34))).toBe('ANIM');
     const view = new DataView(output.buffer, output.byteOffset, output.byteLength);
     expect(view.getUint16(42, true)).toBe(3);
@@ -77,27 +97,26 @@ describe('createStreamingWebpEncoder tail timing', () => {
 
   it('retains the worker ICC profile once in the animated output', async () => {
     const encoder = createStreamingWebpEncoder(createWorkerPool(), 16, 16, 'medium', 1);
-    await encoder.submit(new Uint8Array(16), 100);
+    await encoder.submit(new Uint8Array(16), timingAt(0));
     const profile = new Uint8Array([1, 2, 3]);
-    mocks.pending.get(0)?.resolve({ id: 0, bitstream: new Uint8Array(8), iccProfile: profile });
-    const output = await encoder.finish();
+    mocks.pending.get(0)?.resolve({ id: 0, bitstream: workerBitstream(), iccProfile: profile });
+    const output = await encoder.finish(100_000);
     expect(output[20]).toBe(0x22);
     expect(output.subarray(38, 41)).toEqual(profile);
     expect(String.fromCharCode(...output.subarray(42, 46))).toBe('ANIM');
   });
 
-  it('applies deferred tail duration to the final frame after in-flight work settles', async () => {
+  it('uses the source endpoint for the final hold after in-flight work settles', async () => {
     const encoder = createStreamingWebpEncoder(createWorkerPool(), 16, 16, 'medium', 2);
-    await encoder.submit(new Uint8Array(16), 100);
-    await encoder.submit(new Uint8Array(16), 200);
+    await encoder.submit(new Uint8Array(16), timingAt(0));
+    await encoder.submit(new Uint8Array(16), { startUs: 100_000, endUs: 300_000 });
     await vi.waitFor(() => expect(mocks.tasks.size).toBe(2));
 
     expect(mocks.tasks.get(0)?.quality).toBe(0.75);
 
-    encoder.padLastFrame(75);
-    mocks.pending.get(1)?.resolve({ id: 1, bitstream: new Uint8Array(8) });
-    mocks.pending.get(0)?.resolve({ id: 0, bitstream: new Uint8Array(8) });
-    const output = await encoder.finish();
+    mocks.pending.get(1)?.resolve({ id: 1, bitstream: workerBitstream(1) });
+    mocks.pending.get(0)?.resolve({ id: 0, bitstream: workerBitstream() });
+    const output = await encoder.finish(375_000);
     const durations = readFrameDurations(output);
 
     expect(durations).toEqual([100, 275]);
@@ -111,8 +130,10 @@ describe('createStreamingWebpEncoder tail timing', () => {
     const rejectedBuffer = new Uint8Array(16);
     const firstError = new Error('first worker failure');
 
-    const submissions = Array.from({ length: 4 }, () => encoder.submit(new Uint8Array(16), 100));
-    const blockedSubmission = encoder.submit(rejectedBuffer, 100);
+    const submissions = Array.from({ length: 4 }, (_, index) =>
+      encoder.submit(new Uint8Array(16), timingAt(index))
+    );
+    const blockedSubmission = encoder.submit(rejectedBuffer, timingAt(4));
     await vi.waitFor(() => expect(mocks.tasks.size).toBe(4));
 
     mocks.pending.get(0)?.reject(firstError);
@@ -124,11 +145,11 @@ describe('createStreamingWebpEncoder tail timing', () => {
     expect(globalBufferPool.totalPooledMemory).toBe(rejectedBuffer.byteLength);
 
     for (let index = 1; index < 4; index++) {
-      mocks.pending.get(index)?.resolve({ id: index, bitstream: new Uint8Array(8) });
+      mocks.pending.get(index)?.resolve({ id: index, bitstream: workerBitstream() });
     }
     await Promise.allSettled(submissions);
 
-    await expect(encoder.finish()).rejects.toBe(firstError);
+    await expect(encoder.finish(100_000)).rejects.toBe(firstError);
   });
 
   it('applies output limits to out-of-order worker results', async () => {
@@ -136,32 +157,32 @@ describe('createStreamingWebpEncoder tail timing', () => {
       maxFrames: 1,
       maxOutputBytes: 1024,
     });
-    const firstSubmission = encoder.submit(new Uint8Array(16), 100);
-    const secondSubmission = encoder.submit(new Uint8Array(16), 100);
+    const firstSubmission = encoder.submit(new Uint8Array(16), timingAt(0));
+    const secondSubmission = encoder.submit(new Uint8Array(16), timingAt(1));
     await vi.waitFor(() => expect(mocks.tasks.size).toBe(2));
 
-    mocks.pending.get(1)?.resolve({ id: 1, bitstream: new Uint8Array(8) });
-    mocks.pending.get(0)?.resolve({ id: 0, bitstream: new Uint8Array(8) });
+    mocks.pending.get(1)?.resolve({ id: 1, bitstream: workerBitstream(1) });
+    mocks.pending.get(0)?.resolve({ id: 0, bitstream: workerBitstream() });
     await Promise.all([firstSubmission, secondSubmission]);
 
-    await expect(encoder.finish()).rejects.toThrow('WebP output frame limit exceeded');
+    await expect(encoder.finish(200_000)).rejects.toThrow('WebP output frame limit exceeded');
   });
 
   it('waits for a near-budget Worker frame before accepting the next one', async () => {
     const encoder = createStreamingWebpEncoder(createWorkerPool(), 3000, 2000, 'medium', 2);
-    const firstSubmission = encoder.submit(new Uint8Array(16), 100);
+    const firstSubmission = encoder.submit(new Uint8Array(16), timingAt(0));
     await vi.waitFor(() => expect(mocks.tasks.size).toBe(1));
 
-    const secondSubmission = encoder.submit(new Uint8Array(16), 100);
+    const secondSubmission = encoder.submit(new Uint8Array(16), timingAt(1));
     expect(mocks.tasks.size).toBe(1);
 
-    mocks.pending.get(0)?.resolve({ id: 0, bitstream: new Uint8Array(8) });
+    mocks.pending.get(0)?.resolve({ id: 0, bitstream: workerBitstream(0, 3000, 2000) });
     await firstSubmission;
     await vi.waitFor(() => expect(mocks.tasks.size).toBe(2));
-    mocks.pending.get(1)?.resolve({ id: 1, bitstream: new Uint8Array(8) });
+    mocks.pending.get(1)?.resolve({ id: 1, bitstream: workerBitstream(0, 3000, 2000) });
     await secondSubmission;
 
-    await expect(encoder.finish()).resolves.toBeInstanceOf(Uint8Array);
+    await expect(encoder.finish(200_000)).resolves.toBeInstanceOf(Uint8Array);
   });
 
   it('bounds sequentially awaited submissions and retained out-of-order result backing', async () => {
@@ -188,22 +209,23 @@ describe('createStreamingWebpEncoder tail timing', () => {
     );
 
     for (let index = 0; index < 4; index++) {
-      await encoder.submit(new Uint8Array(16), 100);
+      await encoder.submit(new Uint8Array(16), timingAt(index));
     }
     expect(mocks.tasks.size).toBe(4);
     expect(budget.usage.targetBytes).toBe(4 * budget.targetTaskBytes);
 
     let fifthAccepted = false;
-    const fifthSubmission = encoder.submit(new Uint8Array(16), 100).then(() => {
+    const fifthSubmission = encoder.submit(new Uint8Array(16), timingAt(4)).then(() => {
       fifthAccepted = true;
     });
 
     for (let index = 1; index < 4; index++) {
       const backing = new Uint8Array(1024);
+      backing.set(workerBitstream(index));
       const profileBacking = index === 3 ? new Uint8Array(64) : backing;
       mocks.pending.get(index)?.resolve({
         id: index,
-        bitstream: backing.subarray(0, 8),
+        bitstream: backing.subarray(0, 11),
         iccProfile: profileBacking.subarray(16, 19),
       });
     }
@@ -217,7 +239,7 @@ describe('createStreamingWebpEncoder tail timing', () => {
 
     mocks.pending.get(0)?.resolve({
       id: 0,
-      bitstream: new Uint8Array(8),
+      bitstream: workerBitstream(),
       iccProfile: new Uint8Array(3),
     });
     await fifthSubmission;
@@ -226,10 +248,10 @@ describe('createStreamingWebpEncoder tail timing', () => {
 
     mocks.pending.get(4)?.resolve({
       id: 4,
-      bitstream: new Uint8Array(8),
+      bitstream: workerBitstream(),
       iccProfile: new Uint8Array(3),
     });
-    await expect(encoder.finish()).resolves.toBeInstanceOf(Uint8Array);
+    await expect(encoder.finish(500_000)).resolves.toBeInstanceOf(Uint8Array);
     encoder.dispose();
     budget.dispose();
     expect(budget.usage.totalBytes).toBe(0);
@@ -257,17 +279,19 @@ describe('createStreamingWebpEncoder tail timing', () => {
       budget
     );
 
-    const submissions = Array.from({ length: 8 }, () => encoder.submit(new Uint8Array(16), 100));
+    const submissions = Array.from({ length: 8 }, (_, index) =>
+      encoder.submit(new Uint8Array(16), timingAt(index))
+    );
     await vi.waitFor(() => expect(mocks.tasks.size).toBe(budget.maxOutstandingTasks));
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(mocks.tasks.size).toBe(budget.maxOutstandingTasks);
 
     for (let index = 0; index < submissions.length; index++) {
       await vi.waitFor(() => expect(mocks.pending.has(index)).toBe(true));
-      mocks.pending.get(index)?.resolve({ id: index, bitstream: new Uint8Array(8) });
+      mocks.pending.get(index)?.resolve({ id: index, bitstream: workerBitstream() });
     }
     await Promise.all(submissions);
-    await expect(encoder.finish()).resolves.toBeInstanceOf(Uint8Array);
+    await expect(encoder.finish(800_000)).resolves.toBeInstanceOf(Uint8Array);
 
     encoder.dispose();
     budget.dispose();
@@ -298,10 +322,10 @@ describe('createStreamingWebpEncoder tail timing', () => {
     );
 
     for (let index = 0; index < 4; index++) {
-      await encoder.submit(new Uint8Array(16), 100);
+      await encoder.submit(new Uint8Array(16), timingAt(index));
     }
     const blockedBuffers = Array.from({ length: 3 }, () => globalBufferPool.acquire(16));
-    const blocked = blockedBuffers.map((buffer) => encoder.submit(buffer, 100));
+    const blocked = blockedBuffers.map((buffer) => encoder.submit(buffer, timingAt(4)));
     controller.abort(new DOMException('Cancelled', 'AbortError'));
 
     const outcomes = await Promise.allSettled(blocked);
@@ -335,7 +359,7 @@ describe('createStreamingWebpEncoder tail timing', () => {
     );
     const frame = globalBufferPool.acquire(16);
 
-    await expect(encoder.submit(frame, 100)).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(encoder.submit(frame, timingAt(0))).rejects.toMatchObject({ name: 'AbortError' });
     expect(globalBufferPool.totalActiveMemory).toBe(0);
 
     encoder.dispose();
@@ -362,9 +386,9 @@ describe('createStreamingWebpEncoder tail timing', () => {
         return read.promise;
       });
       try {
-        await encoder.submit(new Uint8Array(16), 100);
-        mocks.pending.get(0)!.resolve({ id: 0, bitstream: new Uint8Array(8) });
-        const finishing = encoder.finish();
+        await encoder.submit(new Uint8Array(16), timingAt(0));
+        mocks.pending.get(0)!.resolve({ id: 0, bitstream: workerBitstream() });
+        const finishing = encoder.finish(100_000);
         await started.promise;
         controller.abort();
         if (outcome === 'resolve') {
@@ -404,8 +428,8 @@ describe('createStreamingWebpEncoder tail timing', () => {
       controller.signal,
       budget
     );
-    await encoder.submit(new Uint8Array(16), 100);
-    const finishing = encoder.finish();
+    await encoder.submit(new Uint8Array(16), timingAt(0));
+    const finishing = encoder.finish(100_000);
 
     controller.abort(new DOMException('Cancelled', 'AbortError'));
 
@@ -440,11 +464,11 @@ describe('createStreamingWebpEncoder tail timing', () => {
       undefined,
       budget
     );
-    await encoder.submit(new Uint8Array(16), 100);
+    await encoder.submit(new Uint8Array(16), timingAt(0));
 
-    mocks.pending.get(0)?.resolve({ id: 0, bitstream: new Uint8Array(8) });
+    mocks.pending.get(0)?.resolve({ id: 0, bitstream: workerBitstream() });
 
-    await expect(encoder.finish()).rejects.toThrow(
+    await expect(encoder.finish(100_000)).rejects.toThrow(
       'WebP frame memory limit exceeded by encoded results'
     );
     expect(encoder.failureSignal.reason).toMatchObject({

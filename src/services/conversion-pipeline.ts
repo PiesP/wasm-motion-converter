@@ -554,9 +554,7 @@ async function _runPipelineInner(
         streamingWebpEncoder = streamingEncoder;
 
         // Original presentation boundaries preserve holds across dynamic skips.
-        let presentationEndUs: number | undefined;
-
-        await scheduleTask(
+        const decodeResult = await scheduleTask(
           () =>
             decodeFrames(
               demuxResult,
@@ -575,7 +573,7 @@ async function _runPipelineInner(
                 onFrameDecoded: decodeProgressCb,
                 onFrameAvailable: async (
                   rgbaData: Uint8Array,
-                  frameDurationMs: number,
+                  _frameDurationMs: number,
                   frameNum: number,
                   memoryHandoff,
                   timing
@@ -589,30 +587,30 @@ async function _runPipelineInner(
                     globalBufferPool.release(rgbaData);
                     return;
                   }
-                  await streamingEncoder.submit(rgbaData, frameDurationMs, memoryHandoff, timing);
+                  await streamingEncoder.submit(rgbaData, timing, memoryHandoff);
                   // buffer ownership transferred to worker via postMessage — do NOT release
                 },
               },
               signal
-            ).then((result) => {
-              observedCounts = {
-                consumedChunks: result.consumedChunks,
-                decodedFrames: result.decodedFrames,
-                selectedFrames: result.selectedFrames,
-                encodedFrames: observedCounts.encodedFrames,
-              };
-              transcodeSpan?.update(observedCounts);
-              presentationEndUs = result.presentationEndUs;
-            }),
+            ),
           { priority: 'user-blocking' }
         );
+        observedCounts = {
+          consumedChunks: decodeResult.consumedChunks,
+          decodedFrames: decodeResult.decodedFrames,
+          selectedFrames: decodeResult.selectedFrames,
+          encodedFrames: observedCounts.encodedFrames,
+        };
+        transcodeSpan?.update(observedCounts);
 
         output = await scheduleTask(
           async () => {
             if (request.parallelWebpOutput === 'blob') {
-              return await streamingEncoder.finishBlob(presentationEndUs);
+              return await streamingEncoder.finishBlob(decodeResult.presentationEndUs);
             }
-            return toOwnedArrayBuffer(await streamingEncoder.finish(presentationEndUs));
+            return toOwnedArrayBuffer(
+              await streamingEncoder.finish(decodeResult.presentationEndUs)
+            );
           },
           { priority: 'user-visible' }
         );

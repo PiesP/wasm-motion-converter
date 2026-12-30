@@ -31,7 +31,6 @@ describe('WebP encoder worker message security', () => {
         width: 1,
         height: 1,
         quality: 0.8,
-        durationMs: 100,
       },
       source: {},
     } as unknown as MessageEvent);
@@ -63,7 +62,6 @@ describe('WebP encoder worker message security', () => {
         width: 2,
         height: 2,
         quality: 0.8,
-        durationMs: 40,
       },
     },
     {
@@ -74,7 +72,6 @@ describe('WebP encoder worker message security', () => {
         width: 100_000,
         height: 100_000,
         quality: 0.8,
-        durationMs: 40,
       },
     },
     {
@@ -85,7 +82,6 @@ describe('WebP encoder worker message security', () => {
         width: 1,
         height: 1,
         quality: 0.8,
-        durationMs: 40,
       },
     },
     {
@@ -96,7 +92,6 @@ describe('WebP encoder worker message security', () => {
         width: 1,
         height: 1,
         quality: 0.8,
-        durationMs: 40,
       },
     },
     {
@@ -107,7 +102,6 @@ describe('WebP encoder worker message security', () => {
         width: 1,
         height: 1,
         quality: Number.NaN,
-        durationMs: 40,
       },
     },
   ])('rejects $name before allocating a canvas', async ({ request }) => {
@@ -178,7 +172,6 @@ describe('WebP encoder worker message security', () => {
         width: 1,
         height: 1,
         quality: 0.75,
-        durationMs: 40,
       },
       source: null,
     } as unknown as MessageEvent);

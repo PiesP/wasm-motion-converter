@@ -52,11 +52,9 @@ vi.mock('@services/decoder-service', () => ({
         );
       }
       return {
-        outputTotalMs: 0,
         skippedByDecimation: 0,
         smartSkipped: 0,
         sourceTotalMs: mocks.presentationEndUs / 1000,
-        tailAccumulatedMs: 0,
         totalInputFrames: mocks.timedFrames.length,
         consumedChunks: mocks.timedFrames.length,
         decodedFrames: mocks.timedFrames.length,
@@ -74,11 +72,9 @@ vi.mock('@services/decoder-service', () => ({
     });
     return {
       frames: [],
-      outputTotalMs: 0,
       skippedByDecimation: 0,
       smartSkipped: 0,
       sourceTotalMs: 200,
-      tailAccumulatedMs: 0,
       presentationEndUs: 200_000,
       totalInputFrames: 2,
       consumedChunks: 2,

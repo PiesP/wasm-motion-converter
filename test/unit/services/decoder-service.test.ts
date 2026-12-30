@@ -2,7 +2,12 @@
 // Copyright (c) 2025-2026 PiesP
 
 import { globalBufferPool } from '@services/buffer-pool';
-import { type DecodeOptions, type DecodeResult, decodeFrames } from '@services/decoder-service';
+import {
+  type DecodeOptions,
+  type DecodeResult,
+  decodeFrames,
+  decodeTimestamps,
+} from '@services/decoder-service';
 import type { DemuxResult } from '@services/demuxer-service';
 import {
   calculateStagedFrameSourceCapacity,
@@ -41,8 +46,6 @@ describe('decoder-service', () => {
         skippedByDecimation: 0,
         smartSkipped: 0,
         sourceTotalMs: 0,
-        outputTotalMs: 0,
-        tailAccumulatedMs: 0,
       };
       expect(result.totalInputFrames).toBe(0);
     });
@@ -477,6 +480,103 @@ describe('decoder-service', () => {
       for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
     });
 
+    it('reports distinct trimmed source intervals without copying or resizing pixels', async () => {
+      vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+      const OffscreenCanvas = vi.fn();
+      vi.stubGlobal('OffscreenCanvas', OffscreenCanvas);
+      const onSourceTimestamp = vi.fn();
+      const demux = deliveryDemux(4);
+      const result = await decodeTimestamps(
+        {
+          ...demux,
+          chunks: [
+            fixtureChunk(0, 10, { frameDuration: null }),
+            fixtureChunk(0, 250, { frameDuration: null }),
+            fixtureChunk(100_000, 20, { frameDuration: 100_000 }),
+            fixtureChunk(200_000, 30, { frameDuration: 100_000 }),
+          ],
+          trimStartUs: 50_000,
+          trimEndUs: 250_000,
+        },
+        { width: 64, height: 48, onSourceTimestamp }
+      );
+
+      expect(onSourceTimestamp.mock.calls).toEqual([
+        [0, 50_000, 100_000],
+        [100_000, 100_000, 200_000],
+        [200_000, 200_000, 250_000],
+      ]);
+      expect(result).toMatchObject({
+        consumedChunks: 4,
+        decodedFrames: 4,
+        duplicateTimestamps: 1,
+        presentationEndUs: 200_000,
+        selectedFrames: 3,
+      });
+      expect(demux.dispose).toHaveBeenCalledOnce();
+      expect(FakeVideoFrame.copyStarts).toEqual([]);
+      expect(OffscreenCanvas).not.toHaveBeenCalled();
+      for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+    });
+
+    it.each(['abort', 'limit'] as const)(
+      'closes timestamp-only frames when stopping for %s',
+      async (stop) => {
+        vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+        const controller = new AbortController();
+        const demux = deliveryDemux(4);
+        const reason = new RangeError('fixture sample limit');
+        const onSourceTimestamp = vi.fn(() => {
+          if (stop === 'abort') controller.abort();
+          else throw reason;
+        });
+        const decoding = decodeTimestamps(
+          demux,
+          { width: 64, height: 48, onSourceTimestamp },
+          controller.signal
+        );
+        if (stop === 'abort') {
+          await expect(decoding).rejects.toMatchObject({
+            name: 'AbortError',
+            message: 'Cancelled',
+          });
+        } else {
+          await expect(decoding).rejects.toBe(reason);
+        }
+        expect(onSourceTimestamp).toHaveBeenCalledOnce();
+        expect(demux.dispose).toHaveBeenCalledOnce();
+        expect(FakeVideoFrame.copyStarts).toEqual([]);
+        expect(FakeVideoFrame.instances.length).toBeGreaterThan(0);
+        for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      }
+    );
+
+    it('does not observe the next frame when resolving an unknown interval triggers cancellation', async () => {
+      vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+      const controller = new AbortController();
+      const onSourceTimestamp = vi.fn(() => controller.abort());
+      const demux = deliveryDemux(2);
+      await expect(
+        decodeTimestamps(
+          {
+            ...demux,
+            chunks: [
+              fixtureChunk(0, 10, { frameDuration: null }),
+              fixtureChunk(100_000, 20, { frameDuration: 100_000 }),
+            ],
+          },
+          { width: 64, height: 48, onSourceTimestamp },
+          controller.signal
+        )
+      ).rejects.toMatchObject({ name: 'AbortError', message: 'Cancelled' });
+
+      expect(onSourceTimestamp.mock.calls).toEqual([[0, 0, 100_000]]);
+      expect(FakeVideoFrame.instances).toHaveLength(2);
+      for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
+      expect(FakeVideoFrame.copyStarts).toEqual([]);
+      expect(demux.dispose).toHaveBeenCalledOnce();
+    });
+
     it('checks the current codec description on every conversion and recovers after rejection', async () => {
       vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
       const probe = vi
@@ -701,7 +801,6 @@ describe('decoder-service', () => {
         expect(calls).toEqual([40, 40, 40]);
         expect(callback).toHaveBeenCalledTimes(3);
         expect(result.selectedFrames).toBe(3);
-        expect(result.outputTotalMs).toBe(0);
         expect(FakeVideoFrame.instances).toHaveLength(3);
         for (const frame of FakeVideoFrame.instances) expect(frame.close).toHaveBeenCalledOnce();
       }
@@ -1296,7 +1395,6 @@ describe('decoder-service', () => {
       ]);
       expect(result.presentationEndUs).toBe(400_000);
       expect(result.selectedFrames).toBe(2);
-      expect(result.tailAccumulatedMs).toBe(0);
     });
 
     it('preserves cancellation that occurs during decoder support resolution', async () => {
@@ -1853,7 +1951,7 @@ describe('decoder-service', () => {
           }
         );
         globalBufferPool.clear();
-        return { delivered, tailAccumulatedMs: result.tailAccumulatedMs };
+        return { delivered, presentationEndUs: result.presentationEndUs };
       };
 
       expect(await run('rgba')).toEqual(await run('rgb'));
@@ -2692,8 +2790,8 @@ describe('decoder-service', () => {
           stagedCopyLookahead: true,
           frameMemoryBudget: budget,
           processingFailureSignal: encoder.failureSignal,
-          onFrameAvailable: (rgbData, durationMs, _frameNumber, memoryHandoff) =>
-            encoder.submit(rgbData, durationMs, memoryHandoff),
+          onFrameAvailable: (rgbData, _durationMs, _frameNumber, memoryHandoff, timing) =>
+            encoder.submit(rgbData, timing, memoryHandoff),
         }
       );
 
@@ -2701,10 +2799,16 @@ describe('decoder-service', () => {
       expect(maxActiveTasks).toBe(2);
       expect(budget.usage.targetBytes).toBe(budget.targetTaskBytes * 2);
 
-      pending.get(1)?.({ id: 1, bitstream: new Uint8Array(8) });
-      pending.get(0)?.({ id: 0, bitstream: new Uint8Array(8) });
-      await decoding;
-      await expect(encoder.finish()).resolves.toBeInstanceOf(Uint8Array);
+      pending.get(1)?.({
+        id: 1,
+        bitstream: Uint8Array.of(0x10, 0, 0, 0x9d, 0x01, 0x2a, 8, 0, 8, 0),
+      });
+      pending.get(0)?.({
+        id: 0,
+        bitstream: Uint8Array.of(0x10, 0, 0, 0x9d, 0x01, 0x2a, 8, 0, 8, 0),
+      });
+      const result = await decoding;
+      await expect(encoder.finish(result.presentationEndUs)).resolves.toBeInstanceOf(Uint8Array);
       expect(budget.usage.sourceBytes).toBe(0);
       expect(budget.usage.targetBytes).toBe(0);
       expect(budget.usage.resultBytes).toBe(0);
@@ -2957,8 +3061,8 @@ describe('decoder-service', () => {
           stagedCopyLookahead: true,
           frameMemoryBudget: budget,
           processingFailureSignal: encoder.failureSignal,
-          onFrameAvailable: (rgbData, durationMs, _frameNumber, memoryHandoff) =>
-            encoder.submit(rgbData, durationMs, memoryHandoff),
+          onFrameAvailable: (rgbData, _durationMs, _frameNumber, memoryHandoff, timing) =>
+            encoder.submit(rgbData, timing, memoryHandoff),
         }
       );
 
@@ -2968,13 +3072,16 @@ describe('decoder-service', () => {
 
       for (let index = 0; index < outputCount; index++) {
         await vi.waitFor(() => expect(pending.has(index)).toBe(true));
-        pending.get(index)?.({ id: index, bitstream: new Uint8Array(8) });
+        pending.get(index)?.({
+          id: index,
+          bitstream: Uint8Array.of(0x10, 0, 0, 0x9d, 0x01, 0x2a, 192, 3, 28, 2),
+        });
       }
 
       const result = await decoding;
       expect(result.totalInputFrames).toBe(outputCount);
       expect(maxActiveTasks).toBe(1);
-      await expect(encoder.finish()).resolves.toBeInstanceOf(Uint8Array);
+      await expect(encoder.finish(result.presentationEndUs)).resolves.toBeInstanceOf(Uint8Array);
       expect(budget.usage.sourceBytes).toBe(0);
       expect(budget.usage.targetBytes).toBe(0);
       expect(budget.usage.resultBytes).toBe(0);
@@ -3035,8 +3142,8 @@ describe('decoder-service', () => {
           stagedCopyLookahead: true,
           frameMemoryBudget: budget,
           processingFailureSignal: encoder.failureSignal,
-          onFrameAvailable: (rgbData, durationMs, _frameNumber, memoryHandoff) =>
-            encoder.submit(rgbData, durationMs, memoryHandoff),
+          onFrameAvailable: (rgbData, _durationMs, _frameNumber, memoryHandoff, timing) =>
+            encoder.submit(rgbData, timing, memoryHandoff),
         }
       );
 
@@ -3044,7 +3151,7 @@ describe('decoder-service', () => {
       pending.get(0)?.reject(firstFailure);
 
       await expect(decoding).rejects.toThrow('Frame processing failed: connected worker failure');
-      await expect(encoder.finish()).rejects.toBe(firstFailure);
+      await expect(encoder.finish(17_000)).rejects.toBe(firstFailure);
       for (const frame of FakeVideoFrame.instances) {
         expect(frame.close).toHaveBeenCalledOnce();
       }

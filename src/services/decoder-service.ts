@@ -111,9 +111,15 @@ export interface BorrowedGifFrame {
   release(): void;
 }
 
+type SourceTimestampObserver = (
+  timestampUs: number,
+  visibleStartUs: number,
+  visibleEndUs: number
+) => void;
+
 export interface DecodeOptions {
   /** Observe distinct visible source timestamps before rebasing and sampling. */
-  onSourceTimestamp?: (timestampUs: number, visibleStartUs: number) => void;
+  onSourceTimestamp?: SourceTimestampObserver;
   /** An awaited retained GIF reader can consume an unscaled selected native frame. */
   onSelectedGifFrame?: (
     source: BorrowedGifFrame,
@@ -206,13 +212,6 @@ export interface DecodeResult {
   smartSkipped: number;
   /** Total source duration in milliseconds (from demux chunk durations) */
   sourceTotalMs: number;
-  /** Total output duration in milliseconds (sum of all frame durations) */
-  outputTotalMs: number;
-  /**
-   * Legacy field. Timestamp-aware callers use presentationEndUs to close the
-   * final retained hold, including any skipped trailing source frames.
-   */
-  tailAccumulatedMs: number;
 }
 
 /**
@@ -228,6 +227,31 @@ export interface DecodeResult {
 export async function decodeFrames(
   demux: DemuxResult,
   opts: DecodeOptions,
+  signal?: AbortSignal
+): Promise<DecodeResult> {
+  // Keep a runtime check for JavaScript callers before allocating decoder resources.
+  if (typeof opts.onFrameAvailable !== 'function') {
+    throw new Error('Streaming decode requires an onFrameAvailable callback');
+  }
+  return decode(demux, opts, signal);
+}
+
+/** Observe visible source intervals without allocating or copying output pixels. */
+export function decodeTimestamps(
+  demux: DemuxResult,
+  opts: Pick<DecodeOptions, 'width' | 'height' | 'maxInputChunks'> & {
+    onSourceTimestamp: SourceTimestampObserver;
+  },
+  signal?: AbortSignal
+): Promise<DecodeResult> {
+  return decode(demux, opts, signal);
+}
+
+async function decode(
+  demux: DemuxResult,
+  opts: Omit<DecodeOptions, 'onFrameAvailable'> & {
+    onFrameAvailable?: DecodeOptions['onFrameAvailable'];
+  },
   signal?: AbortSignal
 ): Promise<DecodeResult> {
   const {
@@ -252,10 +276,6 @@ export async function decodeFrames(
     frameMemoryBudget,
     maxInputChunks,
   } = opts;
-  // Keep a runtime check for JavaScript callers before allocating decoder resources.
-  if (typeof onFrameAvailable !== 'function') {
-    throw new Error('Streaming decode requires an onFrameAvailable callback');
-  }
   const requestedInputChunkLimit = maxInputChunks;
   const inputChunkLimit =
     typeof requestedInputChunkLimit === 'number' &&
@@ -922,6 +942,10 @@ export async function decodeFrames(
   const frameProcessor = {
     processDecodedFrame(frame: VideoFrame, sourceEndUs: number, deferredDuplicateCount = 0): void {
       try {
+        if (cancellationObserved) {
+          frame.close();
+          return;
+        }
         if (!hasSafeFrameDimensions(frame, activePaddedSource)) {
           recordDecoderError(new Error(DECODED_FRAME_DIMENSION_LIMIT));
           frame.close();
@@ -958,7 +982,7 @@ export async function decodeFrames(
           return;
         }
         try {
-          if (!duplicate) opts.onSourceTimestamp?.(sourceStartUs, overlapStartUs);
+          if (!duplicate) opts.onSourceTimestamp?.(sourceStartUs, overlapStartUs, overlapEndUs);
         } catch (error) {
           recordDecoderError(error);
           frame.close();
@@ -985,6 +1009,13 @@ export async function decodeFrames(
         reportDecodedProgress(inputFrameCount);
         if (firstPipelineFailure || signal?.aborted) {
           frame.close();
+          return;
+        }
+        if (!onFrameAvailable) {
+          // The timestamp-only consumer has all it needs. Close the native
+          // frame before staging source reservations or copying CPU pixels.
+          frame.close();
+          keptFrameCount++;
           return;
         }
         const frameDuration = Math.max(1, Math.round((overlapEndUs - overlapStartUs) / 1000));
@@ -1461,6 +1492,10 @@ export async function decodeFrames(
   const decoderInit: VideoDecoderInit = {
     output(frame: VideoFrame) {
       releaseEncodedChunkForOutput(frame.timestamp);
+      if (cancellationObserved) {
+        frame.close();
+        return;
+      }
       const paddedSource =
         !paddedGifActive &&
         paddedGifSource?.wider &&
@@ -1523,7 +1558,8 @@ export async function decodeFrames(
           return;
         }
       }
-      if (decodeError || hasProcessingFailure()) {
+      // Resolving the pending frame calls the observer, which can cancel decoding.
+      if (decodeError || cancellationObserved || hasProcessingFailure()) {
         frame.close();
         return;
       }
@@ -1841,10 +1877,6 @@ export async function decodeFrames(
     // Compute timing summary
     const sourceTotalMs =
       streamedSourceDurationUs > 0 ? streamedSourceDurationUs / 1000 : demux.sourceTotalMs;
-    // The encoder handles frame timing from presentation intervals.
-    // Keep this legacy summary field at its production streaming value.
-    const outputTotalMs = 0;
-
     logger.info('decoders', 'Decoding complete', {
       totalInputFrames: inputFrameCount,
       outputFrames: keptFrameCount,
@@ -1866,8 +1898,6 @@ export async function decodeFrames(
       skippedByDecimation,
       smartSkipped: smartSkippedCount,
       sourceTotalMs,
-      outputTotalMs,
-      tailAccumulatedMs: 0,
     };
   } catch (error) {
     primaryFailure = normalizeFailure(error);

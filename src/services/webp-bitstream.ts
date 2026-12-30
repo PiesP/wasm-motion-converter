@@ -33,7 +33,7 @@ export function validateVp8Frame(frame: Uint8Array, width: number, height: numbe
 }
 
 /** Return a borrowed VP8 payload only from a complete, opaque WebP container. */
-function parseVp8Chunk(webp: Uint8Array, allowIcc: boolean): CanvasWebpFrame {
+function parseVp8Chunk(webp: Uint8Array): CanvasWebpFrame {
   if (webp.length < 30) throw new Error('WebP container is too small');
   const view = new DataView(webp.buffer, webp.byteOffset, webp.byteLength);
   if (view.getUint32(0, false) !== RIFF_MAGIC || view.getUint32(8, false) !== WEBP_MAGIC) {
@@ -62,7 +62,7 @@ function parseVp8Chunk(webp: Uint8Array, allowIcc: boolean): CanvasWebpFrame {
       extended = true;
       const flags = webp[offset + 8]!;
       if (
-        (allowIcc ? flags !== 0 && flags !== 0x20 : flags !== 0) ||
+        (flags !== 0 && flags !== 0x20) ||
         webp[offset + 9] !== 0 ||
         webp[offset + 10] !== 0 ||
         webp[offset + 11] !== 0
@@ -71,7 +71,7 @@ function parseVp8Chunk(webp: Uint8Array, allowIcc: boolean): CanvasWebpFrame {
       iccFlag = flags === 0x20;
       vp8xWidth = 1 + webp[offset + 12]! + (webp[offset + 13]! << 8) + (webp[offset + 14]! << 16);
       vp8xHeight = 1 + webp[offset + 15]! + (webp[offset + 16]! << 8) + (webp[offset + 17]! << 16);
-    } else if (fourCC === ICCP_FOURCC && allowIcc) {
+    } else if (fourCC === ICCP_FOURCC) {
       if (!extended || !iccFlag || iccProfile || vp8 || size === 0)
         throw new Error('Invalid WebP ICCP chunk');
       iccProfile = webp.subarray(offset + 8, end);
@@ -97,13 +97,8 @@ function parseVp8Chunk(webp: Uint8Array, allowIcc: boolean): CanvasWebpFrame {
   return { bitstream: vp8, iccProfile };
 }
 
-/** Strict WASM codec path: metadata cannot be discarded. */
-export function extractVp8Chunk(webp: Uint8Array): Uint8Array {
-  return parseVp8Chunk(webp, false).bitstream;
-}
-
 function normalizeCanvasWebp(webp: Uint8Array, ownsContainer: boolean): CanvasWebpFrame {
-  const parsed = parseVp8Chunk(webp, true);
+  const parsed = parseVp8Chunk(webp);
   // A transferred ICC view already keeps the entire RIFF allocation alive.
   // Reuse that backing for VP8 too. Without ICC, transfer only the VP8 payload.
   const bitstream =

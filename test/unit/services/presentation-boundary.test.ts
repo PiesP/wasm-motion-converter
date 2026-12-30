@@ -529,8 +529,8 @@ describe('source presentation boundaries (issues #285 and #287)', () => {
                   pixelFormat: 'rgba',
                   frameDecimation: opts.frameDecimation,
                   smartFrameSkip: opts.smartFrameSkip,
-                  onFrameAvailable: (pixels, duration, _index, handoff, timing) =>
-                    encoder.submit(pixels, duration, handoff, timing),
+                  onFrameAvailable: (pixels, _duration, _index, handoff, timing) =>
+                    encoder.submit(pixels, timing, handoff),
                 });
                 bytes = await encoder.finish(result.presentationEndUs);
               } finally {

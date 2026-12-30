@@ -16,33 +16,8 @@ import { resolvePlayCount } from '@utils/playback-count';
 import type { ProfileOperationRecorder } from './conversion-profiler';
 import type { OutputLimitOverrides, OutputLimits } from './output-limits';
 import { OutputLimitError, projectsOverOutputBudget, resolveOutputLimits } from './output-limits';
-import { extractVp8Chunk, validateVp8Frame } from './webp-bitstream';
-
-// ---------------------------------------------------------------------------
-// VP8 bitstream extraction
-// ---------------------------------------------------------------------------
-
-/**
- * Extract the VP8 bitstream from a simple WebP (VP8) file.
- *
- * Simple VP8 WebP layout:
- *   0-3:   "RIFF"
- *   4-7:   file size - 8 (LE)
- *   8-11:  "WEBP"
- *   12-15: "VP8 " (or "VP8X" followed by an opaque VP8 chunk)
- *   16-19: chunk size (LE)
- *   20+:   raw VP8 bitstream for the simple form
- *
- * Returns a borrowed view; the muxer copies it before the encoder reuses the
- * underlying WASM memory. Unsupported codecs and alpha fail closed.
- */
-export function extractVP8Bitstream(webp: Uint8Array): Uint8Array {
-  return extractVp8Chunk(webp);
-}
-
-/**
-// WebP muxing (RIFF container)
-// ---------------------------------------------------------------------------
+import type { PresentationInterval } from './presentation-timing';
+import { validateVp8Frame } from './webp-bitstream';
 
 /**
  * Streaming animated WebP muxer.
@@ -54,8 +29,9 @@ export function extractVP8Bitstream(webp: Uint8Array): Uint8Array {
  * Usage:
  *   const muxer = new StreamingWebpMuxer(width, height);
  *   for (const frame of frames) {
- *     muxer.addFrame(frame.bitstream, frame.durationMs);
+ *     muxer.addPresentationFrame(frame.bitstream, frame.timing);
  *   }
+ *   muxer.finishPresentation(presentationEndUs);
  *   const result = await muxer.finish();
  */
 export class StreamingWebpMuxer {
@@ -239,7 +215,7 @@ export class StreamingWebpMuxer {
   /** Copy the borrowed codec view now; finalize its hold at the next source PTS. */
   addPresentationFrame(
     bitstream: Uint8Array,
-    timing: { startUs: number; endUs: number },
+    timing: PresentationInterval,
     iccProfile: Uint8Array | null = null
   ): void {
     if (
@@ -327,29 +303,12 @@ export class StreamingWebpMuxer {
           remaining > 0xffffff && remaining < 0xffffff + StreamingWebpMuxer.MIN_PRESENTATION_HOLD_MS
             ? remaining - StreamingWebpMuxer.MIN_PRESENTATION_HOLD_MS
             : Math.min(remaining, 0xffffff);
-        this.addFrame(pending.bitstream, hold, this.iccProfile);
+        this.appendFrameChunk(pending.bitstream, hold);
         remaining -= hold;
       }
     } catch (error) {
       this.pending = pending;
       throw error;
-    }
-  }
-
-  private setLastFrameDuration(durationMs: number): void {
-    const chunk = this.chunks[this.chunks.length - 1];
-    if (!chunk || this.frameCount === 0) throw new Error('No frame to finalize');
-    const payloadSize = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength).getUint32(
-      28,
-      true
-    );
-    const payload = chunk.subarray(32, 32 + payloadSize);
-    StreamingWebpMuxer.writeUint24(chunk, 20, Math.min(durationMs, 0xffffff));
-    let remainingMs = durationMs - 0xffffff;
-    while (remainingMs > 0) {
-      const hold = Math.min(remainingMs, 0xffffff);
-      this.addFrame(payload, hold, this.iccProfile);
-      remainingMs -= hold;
     }
   }
 
@@ -408,14 +367,8 @@ export class StreamingWebpMuxer {
     this.currentOffset += header.length;
   }
 
-  /**
-   * Add a frame's VP8 bitstream to the container.
-   * The bitstream is copied into the output buffer immediately — the caller
-   * can release the source buffer after this call.
-   */
-  addFrame(bitstream: Uint8Array, durationMs: number, iccProfile?: Uint8Array | null): void {
-    if (this.pending) throw new Error('Cannot mix WebP frame and presentation APIs');
-    this.checkProfile(iccProfile ?? null);
+  /** Write one hold after emitPending checks the full set of continuations. */
+  private appendFrameChunk(bitstream: Uint8Array, durationMs: number): void {
     const muxStart = this.profileOperation ? performance.now() : null;
     // RIFF spec requires all chunks to be even-length. When the VP8
     // bitstream is odd-length, a 0x00 pad byte must follow the data.
@@ -425,20 +378,6 @@ export class StreamingWebpMuxer {
     const anmfChunkData = StreamingWebpMuxer.ANMF_HEADER - 8 + frameDataSize;
     const anmfTotalSize = 8 + anmfChunkData; // ANMF FourCC + size + data
 
-    if (this.frameCount >= this.limits.maxFrames) {
-      throw new OutputLimitError('webp', 'frame', this.limits.maxFrames);
-    }
-    const headerBytes = this.headerWritten ? 0 : this.headerSize(iccProfile ?? null);
-    const nextOffset =
-      this.currentOffset +
-      headerBytes +
-      anmfTotalSize +
-      (this.iccProfile?.length ?? iccProfile?.length ?? 0);
-    if (!Number.isSafeInteger(nextOffset) || nextOffset > this.limits.maxOutputBytes) {
-      throw new OutputLimitError('webp', 'byte', this.limits.maxOutputBytes);
-    }
-
-    this.retainProfile(iccProfile ?? null);
     this.writeHeader();
 
     const chunk = new Uint8Array(anmfTotalSize);
@@ -461,7 +400,7 @@ export class StreamingWebpMuxer {
     off = StreamingWebpMuxer.writeUint24(chunk, off, Math.max(0, this.height - 1));
 
     // Completed presentation holds are split before the 24-bit duration limit.
-    off = StreamingWebpMuxer.writeUint24(chunk, off, Math.min(Math.round(durationMs), 0xffffff));
+    off = StreamingWebpMuxer.writeUint24(chunk, off, durationMs);
 
     // Frame Flags
     chunk[off++] = 0x00;
@@ -481,7 +420,7 @@ export class StreamingWebpMuxer {
     this.currentOffset += chunk.length;
     this.totalFrameBytes += paddedBitstreamLen;
     this.frameCount++;
-    this.emittedMs += Math.min(Math.round(durationMs), 0xffffff);
+    this.emittedMs += durationMs;
     if (muxStart !== null) this.profileOperation?.('webpMuxing', performance.now() - muxStart);
   }
 
@@ -522,31 +461,6 @@ export class StreamingWebpMuxer {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
     return output;
-  }
-
-  /**
-   * Add extra duration to the last frame already in the muxer.
-   *
-   * Used when dynamic decimation skips frames at the end of the video:
-   * their accumulated duration would otherwise be lost. Reads the existing
-   * ANMF duration (3-byte LE at offset 20), adds `extraMs`, and splits
-   * continuations at the 24-bit maximum under the existing output limits.
-   */
-  padLastFrameDuration(extraMs: number): void {
-    if (this.frameCount === 0 || extraMs <= 0) return;
-
-    const lastChunk = this.chunks[this.chunks.length - 1]!;
-    // ANMF chunk layout: FourCC(4) + size(4) + x(3) + y(3) + w(3) + h(3) + dur(3) + flags(1)
-    const durOffset = 20;
-    const view = new DataView(lastChunk.buffer, lastChunk.byteOffset, lastChunk.byteLength);
-
-    // Read existing 3-byte LE duration
-    const existingMs =
-      view.getUint8(durOffset) |
-      (view.getUint8(durOffset + 1) << 8) |
-      (view.getUint8(durOffset + 2) << 16);
-
-    this.setLastFrameDuration(existingMs + Math.round(extraMs));
   }
 
   private static writeUint24(output: Uint8Array, offset: number, value: number): number {

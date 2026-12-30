@@ -34,11 +34,9 @@ vi.mock('@services/decoder-service', () => ({
       if (!handoff.isTaken) target.release();
     }
     return {
-      outputTotalMs: 0,
       skippedByDecimation: 0,
       smartSkipped: 0,
       sourceTotalMs: 175,
-      tailAccumulatedMs: 0,
       presentationEndUs: 175_000,
       totalInputFrames: 1,
       consumedChunks: 3,
