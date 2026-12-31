@@ -26,6 +26,7 @@ const MAX_INDEX_BYTES = 32 * 1024 * 1024;
 const MAX_TRACK_PACKETS = 100_000_000;
 const EVENT_BYTES = 64;
 const PACKETS_PER_BATCH = 256;
+const YIELD_BUDGET_MS = 4;
 const SEEK_KEY_BYTES = Uint32Array.BYTES_PER_ELEMENT + Float64Array.BYTES_PER_ELEMENT;
 const MAX_STEPS = 2_000_000;
 let nextSessionId = 1;
@@ -301,6 +302,13 @@ async function nextTask(): Promise<void> {
   await yieldToMain();
 }
 
+function yieldIfDue(deadline: { at: number }): Promise<void> | void {
+  if (performance.now() < deadline.at) return;
+  return yieldToMain().then(() => {
+    deadline.at = performance.now() + YIELD_BUDGET_MS;
+  });
+}
+
 export class OwnedDemuxSession {
   private readonly wasm: DemuxExports;
   private readonly source: RangeSource;
@@ -327,8 +335,15 @@ export class OwnedDemuxSession {
   private preparedWasmCapacityBytes = 0;
   private analyzedTrack: OwnedDemuxTrack | null = null;
   private lastNativePacket: Readonly<OwnedDemuxPacket> | null = null;
+  private expandedBatchStart = -1;
+  private expandedBatch: OwnedDemuxPacket[] = [];
   private packetWindowEnabled = false;
   private packetWindow: { start: number; bytes: Uint8Array; lease: OwnedReadLease } | null = null;
+
+  private clearExpandedBatchCache(): void {
+    this.expandedBatchStart = -1;
+    this.expandedBatch.length = 0;
+  }
 
   /** Called only after the conversion's aggregate memory admission succeeds. */
   enablePacketReadWindow(): void {
@@ -456,6 +471,7 @@ export class OwnedDemuxSession {
   async analyze(signal?: AbortSignal): Promise<OwnedDemuxTrack> {
     if (!this.active || this.ready || this.analyzing || this.snapshotOperation)
       throw new Error('Owned demux session state invalid');
+    this.clearExpandedBatchCache();
     this.analyzing = true;
     // Dense tables need many short parser calls. Keep per-step cancellation
     // and work credits, but avoid one browser timer per 64 descriptors.
@@ -559,6 +575,7 @@ export class OwnedDemuxSession {
       this.snapshotOperation
     )
       throw new Error('Owned demux snapshot lease invalid');
+    this.clearExpandedBatchCache();
     this.snapshotOperation = true;
     try {
       signal?.throwIfAborted();
@@ -569,6 +586,7 @@ export class OwnedDemuxSession {
       if (this.wasm.memory.buffer.byteLength + total + 16 * 1024 * 1024 > 128 * 1024 * 1024)
         throw new Error('Owned demux snapshot resource limit exceeded');
       const output = new Uint8Array(total);
+      const yieldDeadline = { at: performance.now() + YIELD_BUDGET_MS };
       for (let at = 0; at < total;) {
         signal?.throwIfAborted();
         if (!this.active) throw new Error('Owned demux session released');
@@ -583,7 +601,8 @@ export class OwnedDemuxSession {
         at += length;
         if (this.wasm.memory.buffer.byteLength !== this.preparedWasmCapacityBytes)
           throw new Error('Owned demux snapshot changed WASM capacity');
-        await nextTask();
+        const pendingYield = yieldIfDue(yieldDeadline);
+        if (pendingYield !== undefined) await pendingYield;
       }
       signal?.throwIfAborted();
       if (!this.active) throw new Error('Owned demux session released');
@@ -630,6 +649,8 @@ export class OwnedDemuxSession {
         throw new Error('Owned demux snapshot resource limit exceeded');
       if (checkSnapshotStatus(this.wasm.demux_snapshot_import_begin(bytes.byteLength)) !== 1)
         throw new Error('Owned demux snapshot import admission failed');
+      this.clearExpandedBatchCache();
+      const yieldDeadline = { at: performance.now() + YIELD_BUDGET_MS };
       for (let at = 0; at < bytes.length;) {
         signal?.throwIfAborted();
         if (!this.active) throw new Error('Owned demux session released');
@@ -645,7 +666,8 @@ export class OwnedDemuxSession {
         if (checkSnapshotStatus(this.wasm.demux_snapshot_import_feed(length)) !== 1)
           throw new Error('Owned demux snapshot import feed failed');
         at += length;
-        await nextTask();
+        const pendingYield = yieldIfDue(yieldDeadline);
+        if (pendingYield !== undefined) await pendingYield;
       }
       for (let steps = 0; steps < MAX_STEPS; steps++) {
         signal?.throwIfAborted();
@@ -653,7 +675,8 @@ export class OwnedDemuxSession {
         const status = checkSnapshotStatus(this.wasm.demux_snapshot_import_step());
         if (status === 0) throw new Error('Owned demux snapshot import invalid');
         if (status === 2) break;
-        await nextTask();
+        const pendingYield = yieldIfDue(yieldDeadline);
+        if (pendingYield !== undefined) await pendingYield;
         if (steps === MAX_STEPS - 1)
           throw new Error('Owned demux snapshot logical work limit exceeded');
       }
@@ -847,9 +870,11 @@ export class OwnedDemuxSession {
     signal: AbortSignal | undefined,
     visit: (packet: OwnedDemuxPacket) => void
   ): Promise<void> {
+    const yieldDeadline = { at: performance.now() + YIELD_BUDGET_MS };
     for (let first = 0; first < total; first += PACKETS_PER_BATCH) {
       signal?.throwIfAborted();
-      await nextTask();
+      const pendingYield = yieldIfDue(yieldDeadline);
+      if (pendingYield !== undefined) await pendingYield;
       signal?.throwIfAborted();
       if (!this.active) throw new Error('Owned demux session released');
       const count = Math.min(PACKETS_PER_BATCH, total - first);
@@ -862,6 +887,33 @@ export class OwnedDemuxSession {
         visit(this.packetFromEvent(first + slot, view, slot * EVENT_BYTES));
       }
     }
+  }
+
+  private getExpandedPacketCached(index: number): OwnedDemuxPacket {
+    const info = this.indexInfo;
+    if (!info || info.mode !== 'expanded' || info.resumablePacketQuery) {
+      return this.readPacketRecord(index);
+    }
+    if (
+      this.expandedBatchStart >= 0 &&
+      index >= this.expandedBatchStart &&
+      index < this.expandedBatchStart + this.expandedBatch.length
+    ) {
+      return { ...this.expandedBatch[index - this.expandedBatchStart]! };
+    }
+    const count = Math.min(PACKETS_PER_BATCH, info.packetCount - index);
+    const pointer = this.wasm.demux_packet_batch(index, count);
+    if (!pointer) {
+      return this.readPacketRecord(index);
+    }
+    const view = eventView(this.wasm, pointer, count * EVENT_BYTES);
+    const batch: OwnedDemuxPacket[] = [];
+    for (let slot = 0; slot < count; slot++) {
+      batch.push(Object.freeze(this.packetFromEvent(index + slot, view, slot * EVENT_BYTES)));
+    }
+    this.expandedBatchStart = index;
+    this.expandedBatch = batch;
+    return { ...batch[0]! };
   }
 
   private packetFromEvent(index: number, view: DataView, base = 0): OwnedDemuxPacket {
@@ -899,7 +951,7 @@ export class OwnedDemuxSession {
       throw new Error('Owned demux packet query lease invalid');
     if (!Number.isSafeInteger(index) || index < 0 || index >= this.indexInfo.packetCount)
       throw new Error('Owned demux packet index invalid');
-    if (!this.indexInfo.resumablePacketQuery) return this.readPacketRecord(index);
+    if (!this.indexInfo.resumablePacketQuery) return this.getExpandedPacketCached(index);
     signal?.throwIfAborted();
     if (this.lastNativePacket?.index === index) {
       const current = this.readPacketRecord(index);
@@ -1116,6 +1168,7 @@ export class OwnedDemuxSession {
       throw new Error('Owned demux packet reconstruction admission failed');
     if (this.wasm.memory.buffer.byteLength !== this.preparedWasmCapacityBytes)
       throw new Error('Owned demux packet workspace grew after preparation');
+    const yieldDeadline = { at: performance.now() + YIELD_BUDGET_MS };
     while (at < end) {
       signal?.throwIfAborted();
       const length = Math.min(64 * 1024, end - at);
@@ -1135,7 +1188,8 @@ export class OwnedDemuxSession {
       if (this.wasm.memory.buffer.byteLength !== this.preparedWasmCapacityBytes)
         throw new Error('Owned demux packet workspace grew after preparation');
       at += length;
-      await nextTask();
+      const pendingYield = yieldIfDue(yieldDeadline);
+      if (pendingYield !== undefined) await pendingYield;
     }
     const pointer = this.wasm.demux_packet_finish();
     if (this.wasm.memory.buffer.byteLength !== this.preparedWasmCapacityBytes)
@@ -1240,6 +1294,7 @@ export class OwnedDemuxSession {
         presentationTicks[at] = ticks;
         indices[at] = packet.index;
       });
+      const verifyYieldDeadline = { at: performance.now() + YIELD_BUDGET_MS };
       while (count > 0) {
         signal?.throwIfAborted();
         if (!this.active) throw new Error('Owned demux session released');
@@ -1266,7 +1321,8 @@ export class OwnedDemuxSession {
             at = child;
           }
         }
-        await nextTask();
+        const pendingYield = yieldIfDue(verifyYieldDeadline);
+        if (pendingYield !== undefined) await pendingYield;
       }
       return null;
     } catch (error) {
@@ -1342,6 +1398,7 @@ export class OwnedDemuxSession {
     this.analyzedTrack = null;
     this.indexInfo = null;
     this.lastNativePacket = null;
+    this.clearExpandedBatchCache();
     this.generation++;
     this.wasm.demux_release();
   }

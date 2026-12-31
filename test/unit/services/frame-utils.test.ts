@@ -738,3 +738,75 @@ describe('convertRGBAToRGB', () => {
     expect(() => convertRGBAToRGB(rgba, 0, 0, 'RGBA')).not.toThrow();
   });
 });
+
+describe('GIF copyFrameToPixels fast paths', () => {
+  it('draws scaled frames directly without createImageBitmap and preserves alpha when requested', async () => {
+    const imageData = new Uint8ClampedArray([11, 22, 33, 7, 44, 55, 66, 9]);
+    const context2d = {
+      clearRect: vi.fn(),
+      drawImage: vi.fn(),
+      getImageData: vi.fn(() => ({ data: imageData })),
+    };
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext(): typeof context2d {
+          return context2d;
+        }
+      }
+    );
+    const createBitmap = vi.fn(async () => ({ close: vi.fn() }));
+    vi.stubGlobal('createImageBitmap', createBitmap);
+    const frame = {
+      codedWidth: 4,
+      codedHeight: 4,
+      displayWidth: 4,
+      displayHeight: 4,
+    } as unknown as VideoFrame;
+
+    const rgba = await copyFrameToPixels(frame, 2, 1, { copyPath: null }, 'rgba', 0, {
+      directCanvasScale: true,
+      skipAlphaNormalization: true,
+    });
+
+    expect(createBitmap).not.toHaveBeenCalled();
+    expect(context2d.drawImage).toHaveBeenCalledWith(frame, 0, 0, 2, 1);
+    expect([...rgba]).toEqual([11, 22, 33, 7, 44, 55, 66, 9]);
+  });
+
+  it('skips alpha rewrite on RGBX while still swapping channels on BGRA', async () => {
+    const rgbxFrame = {
+      allocationSize: () => 4,
+      codedHeight: 1,
+      codedWidth: 1,
+      displayHeight: 1,
+      displayWidth: 1,
+      copyTo: async (dest: AllowSharedBufferSource) => {
+        new Uint8Array(ArrayBuffer.isView(dest) ? dest.buffer : dest).set([10, 20, 30, 5]);
+        return [{ offset: 0, stride: 4 }];
+      },
+    } as unknown as VideoFrame;
+    const rgbx = await copyFrameToPixels(rgbxFrame, 1, 1, { copyPath: 'RGBX' }, 'rgba', 0, {
+      skipAlphaNormalization: true,
+    });
+    expect([...rgbx.subarray(0, 4)]).toEqual([10, 20, 30, 5]);
+    globalBufferPool.release(rgbx);
+
+    const bgraFrame = {
+      allocationSize: () => 4,
+      codedHeight: 1,
+      codedWidth: 1,
+      displayHeight: 1,
+      displayWidth: 1,
+      copyTo: async (dest: AllowSharedBufferSource) => {
+        new Uint8Array(ArrayBuffer.isView(dest) ? dest.buffer : dest).set([30, 20, 10, 5]);
+        return [{ offset: 0, stride: 4 }];
+      },
+    } as unknown as VideoFrame;
+    const bgra = await copyFrameToPixels(bgraFrame, 1, 1, { copyPath: 'BGRA' }, 'rgba', 0, {
+      skipAlphaNormalization: true,
+    });
+    expect([...bgra.subarray(0, 4)]).toEqual([10, 20, 30, 5]);
+    globalBufferPool.release(bgra);
+  });
+});

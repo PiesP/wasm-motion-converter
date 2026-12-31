@@ -178,6 +178,10 @@ export interface DecodeOptions {
   processingFailureSignal?: AbortSignal | undefined;
   /** Allow one ordered CPU pixel copy to overlap a slow downstream delivery. */
   stagedCopyLookahead?: boolean | undefined;
+  /** Bypass createImageBitmap when scaling through OffscreenCanvas. */
+  directCanvasScale?: boolean | undefined;
+  /** Skip forcing alpha to 255 for consumers that ignore the alpha channel (e.g. GIF). */
+  skipAlphaNormalization?: boolean | undefined;
   /** GIF admitted a serial half-scale decode and two bounded native source owners. */
   paddedGifSource?:
     | {
@@ -272,6 +276,8 @@ async function decode(
     smartFrameSkip: effectiveSmartSkip = 'off',
     processingFailureSignal,
     stagedCopyLookahead = false,
+    directCanvasScale = false,
+    skipAlphaNormalization = false,
     paddedGifSource,
     frameMemoryBudget,
     maxInputChunks,
@@ -1168,7 +1174,10 @@ async function decode(
                   const start = profileOperation ? performance.now() : null;
                   let pixels: Uint8Array | undefined;
                   try {
-                    pixels = await copyFrameToPixels(frame, width, height, frameCtx, 'rgba');
+                    pixels = await copyFrameToPixels(frame, width, height, frameCtx, 'rgba', 0, {
+                      directCanvasScale,
+                      skipAlphaNormalization,
+                    });
                     return pixels;
                   } finally {
                     try {
@@ -1204,7 +1213,8 @@ async function decode(
                 height,
                 frameCtx,
                 pixelFormat,
-                demux.rotation ?? 0
+                demux.rotation ?? 0,
+                { directCanvasScale, skipAlphaNormalization }
               );
             } finally {
               if (pixelCopyStart !== null) {
