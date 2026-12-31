@@ -25,11 +25,23 @@ const MAX_CONVERSION_BYTES = WORKER_MAX_MEMORY_MB * BYTES_PER_MB;
 /** Synchronous conversion-wide admission. The 128 MiB demux reserve already
  * includes both index copies; the original input ArrayBuffer is outside it. */
 export class OwnedVp8MemoryBroker implements OwnedVp8Accounting {
-  private linearCapacityBytes = 0;
-  private hostCopyBytes = 0;
+  private readonly workerLinear = new Map<number, number>();
+  private readonly workerHostCopy = new Map<number, number>();
   private released = false;
   private readonly removeFrameGuard: () => void;
   private readonly removePoolGuard: () => void;
+
+  private get totalLinearCapacityBytes(): number {
+    let total = 0;
+    for (const bytes of this.workerLinear.values()) total += bytes;
+    return total;
+  }
+
+  private get totalHostCopyBytes(): number {
+    let total = 0;
+    for (const bytes of this.workerHostCopy.values()) total += bytes;
+    return total;
+  }
 
   constructor(
     private readonly demux: DemuxResult,
@@ -41,8 +53,8 @@ export class OwnedVp8MemoryBroker implements OwnedVp8Accounting {
     this.removeFrameGuard = frames.installAdmissionGuard((nextUsage) => {
       this.assertTotal(
         this.muxer.retainedBytes,
-        this.linearCapacityBytes,
-        this.hostCopyBytes,
+        this.totalLinearCapacityBytes,
+        this.totalHostCopyBytes,
         getOwnedVp8ModuleBytes(),
         nextUsage
       );
@@ -51,8 +63,8 @@ export class OwnedVp8MemoryBroker implements OwnedVp8Accounting {
       this.removePoolGuard = globalBufferPool.installGrowthGuard((nextPooledBytes) => {
         this.assertTotal(
           this.muxer.retainedBytes,
-          this.linearCapacityBytes,
-          this.hostCopyBytes,
+          this.totalLinearCapacityBytes,
+          this.totalHostCopyBytes,
           getOwnedVp8ModuleBytes(),
           this.frames.usage,
           nextPooledBytes
@@ -129,35 +141,61 @@ export class OwnedVp8MemoryBroker implements OwnedVp8Accounting {
 
   assertModuleLoad(bytes: number): void {
     if (this.released) throw new OwnedVp8MemoryAdmissionError('Owned VP8 broker retired');
-    this.assertTotal(this.muxer.retainedBytes, this.linearCapacityBytes, this.hostCopyBytes, bytes);
+    this.assertTotal(
+      this.muxer.retainedBytes,
+      this.totalLinearCapacityBytes,
+      this.totalHostCopyBytes,
+      bytes
+    );
+  }
+
+  reserveWorker(workerId: number, linearCapacityBytes: number, hostOutputCopyBytes: number): void {
+    if (this.released) throw new OwnedVp8MemoryAdmissionError('Owned VP8 broker retired');
+    const nextLinear =
+      this.totalLinearCapacityBytes - (this.workerLinear.get(workerId) ?? 0) + linearCapacityBytes;
+    const nextHostCopy =
+      this.totalHostCopyBytes - (this.workerHostCopy.get(workerId) ?? 0) + hostOutputCopyBytes;
+    this.assertTotal(this.muxer.retainedBytes, nextLinear, nextHostCopy);
+    this.workerLinear.set(workerId, linearCapacityBytes);
+    this.workerHostCopy.set(workerId, hostOutputCopyBytes);
+  }
+
+  observeWorker(workerId: number, actualCapacityBytes: number): void {
+    if (this.released) return;
+    if (actualCapacityBytes > (this.workerLinear.get(workerId) ?? 0))
+      throw new OwnedVp8MemoryAdmissionError('Owned VP8 grew beyond reserved linear memory');
+    this.assertTotal(
+      this.muxer.retainedBytes,
+      this.totalLinearCapacityBytes,
+      this.totalHostCopyBytes
+    );
+  }
+
+  releaseWorker(workerId: number): void {
+    this.workerLinear.delete(workerId);
+    this.workerHostCopy.delete(workerId);
   }
 
   reserve(linearCapacityBytes: number, hostOutputCopyBytes: number): void {
-    if (this.released) throw new OwnedVp8MemoryAdmissionError('Owned VP8 broker retired');
-    this.assertTotal(this.muxer.retainedBytes, linearCapacityBytes, hostOutputCopyBytes);
-    this.linearCapacityBytes = linearCapacityBytes;
-    this.hostCopyBytes = hostOutputCopyBytes;
+    this.reserveWorker(0, linearCapacityBytes, hostOutputCopyBytes);
   }
 
   observe(actualCapacityBytes: number): void {
-    if (this.released) return;
-    if (actualCapacityBytes > this.linearCapacityBytes)
-      throw new OwnedVp8MemoryAdmissionError('Owned VP8 grew beyond reserved linear memory');
-    this.assertTotal(this.muxer.retainedBytes, this.linearCapacityBytes, this.hostCopyBytes);
+    this.observeWorker(0, actualCapacityBytes);
   }
 
   /** The old pending frame may coexist with emitted chunks and the new copy. */
   assertPresentationCopy(startUs: number): void {
     this.assertTotal(
       this.muxer.retainedBeforePresentationCopy(startUs),
-      this.linearCapacityBytes,
-      this.hostCopyBytes
+      this.totalLinearCapacityBytes,
+      this.totalHostCopyBytes
     );
   }
 
   presentationCopySettled(): void {
     // The mux now owns any new copy and reports it in retainedBytes.
-    this.hostCopyBytes = 0;
+    this.workerHostCopy.set(0, 0);
   }
 
   assertFinishPresentation(endUs: number): void {
@@ -171,14 +209,14 @@ export class OwnedVp8MemoryBroker implements OwnedVp8Accounting {
       throw new OwnedVp8OutputLimitError('Owned VP8 final output copies exceed the byte limit');
     // The output copy is distinct from the retained Blob source.
     this.assertTotal(bytes, 0, bytes);
-    this.hostCopyBytes = bytes;
+    this.workerHostCopy.set(0, bytes);
   }
 
   release(): void {
     if (this.released) return;
     this.released = true;
-    this.linearCapacityBytes = 0;
-    this.hostCopyBytes = 0;
+    this.workerLinear.clear();
+    this.workerHostCopy.clear();
   }
 
   /** Keep conversion-wide guards until finalization and any late copy settle. */

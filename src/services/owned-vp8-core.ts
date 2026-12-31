@@ -953,6 +953,51 @@ async function instantiateOwnedVp8(
   return encoder;
 }
 
+export async function instantiateOwnedVp8FromModule(
+  compiled: CompiledOwnedVp8Module,
+  options: OwnedVp8EncoderOptions
+): Promise<OwnedVp8Encoder> {
+  return instantiateOwnedVp8(compiled, options);
+}
+
+export async function loadCompiledOwnedVp8Module(
+  options: Pick<OwnedVp8EncoderOptions, 'accounting' | 'signal' | 'isCurrent'>
+): Promise<CompiledOwnedVp8Module> {
+  fixedWord(1, 'generation');
+  if (options.signal?.aborted || options.isCurrent?.() === false) throw cancelled(options.signal);
+  const assetUrl = new URL('../../crates/owned-vp8/owned-vp8.wasm', import.meta.url);
+  if (assetUrl.origin !== globalThis.location?.origin && assetUrl.protocol !== 'file:')
+    throw new OwnedVp8LoadError('Owned VP8 WASM asset is not same-origin');
+  while (ownedVp8ModuleState.loaderIdle)
+    await awaitAbortable(ownedVp8ModuleState.loaderIdle, options.signal);
+  if (options.signal?.aborted || options.isCurrent?.() === false) throw cancelled(options.signal);
+  const cached = ownedVp8ModuleState.cache;
+  if (cached) return cached;
+
+  const idle = Promise.withResolvers<void>();
+  ownedVp8ModuleState.loaderIdle = idle.promise;
+  const owner: ModuleLoadOwner = {
+    signal: options.signal,
+    isCurrent: options.isCurrent,
+    accounting: options.accounting,
+  };
+  const physicalLoad = loadOwnedVp8Module(assetUrl, owner);
+  try {
+    const compiled = await awaitAbortable(physicalLoad, options.signal);
+    ownedVp8ModuleState.cache = compiled;
+    return compiled;
+  } finally {
+    owner.accounting = undefined;
+    owner.isCurrent = undefined;
+    const releaseLoader = (): void => {
+      ownedVp8ModuleState.loadBytes = 0;
+      ownedVp8ModuleState.loaderIdle = undefined;
+      idle.resolve();
+    };
+    void physicalLoad.then(releaseLoader, releaseLoader);
+  }
+}
+
 export async function createOwnedVp8Encoder(
   options: OwnedVp8EncoderOptions
 ): Promise<OwnedVp8Encoder> {

@@ -41,6 +41,7 @@ const sourcePaths = [
   'crates/gif-scalar-quantizer/src/lib.rs',
   'crates/gif-scalar-quantizer/src/lzw.rs',
   'crates/gif-scalar-quantizer/src/mapper.rs',
+  'crates/gif-scalar-quantizer/src/motion.rs',
   'crates/gif-scalar-quantizer/src/palette.rs',
   'crates/gif-scalar-quantizer/wasm-provenance.json',
   'src/services/gif-scalar-quantizer.wasm',

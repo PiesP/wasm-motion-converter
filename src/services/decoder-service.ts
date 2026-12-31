@@ -67,6 +67,7 @@ import {
   MOTION_SIGNATURE_PEAK_BYTES,
   type MotionSignature,
 } from './frame-utils';
+import { prepareMotionSimd, releaseMotionSimd } from './motion-simd';
 import { OwnedVp8MemoryAdmissionError } from './owned-vp8-core';
 import { createPresentationSampler, type PresentationInterval } from './presentation-timing';
 import { WebpFrameMemoryLimitError } from './webp-parallel-memory-limit-error';
@@ -309,6 +310,7 @@ async function decode(
 
   // ── Smart frame skip state (continued) ──
   const isAdaptive = skipThreshold === -2;
+  let motionSimdPrepared = false;
   const sourceFps =
     Number.isFinite(demux.framerate) && demux.framerate > 0
       ? Math.max(1, Math.min(demux.framerate, FPS_CLAMP_MAX))
@@ -709,6 +711,10 @@ async function decode(
     encodedChunkReservations.clear();
     retainedEncodedChunkBytes = 0;
     outstandingEncodedChunks = 0;
+    if (motionSimdPrepared) {
+      motionSimdPrepared = false;
+      releaseMotionSimd();
+    }
     return primaryFailure ?? cleanupFailure;
   };
 
@@ -1648,6 +1654,9 @@ async function decode(
   try {
     if (motionMemoryBytes > 0 && frameMemoryBudget) {
       motionMemoryReservation = frameMemoryBudget.reserveAnalysis(motionMemoryBytes);
+    }
+    if (effectiveSmartSkip !== 'off') {
+      motionSimdPrepared = await prepareMotionSimd(signal);
     }
     decoder = new VideoDecoder(decoderInit);
     decoder.configure(activeConfig);

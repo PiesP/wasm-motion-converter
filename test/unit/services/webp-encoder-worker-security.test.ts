@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 interface WorkerScopeStub {
@@ -255,5 +257,181 @@ describe('WebP encoder worker message security', () => {
       id: 10,
       error: 'Invalid WebP encode request',
     });
+  });
+
+  it('rejects malformed vp8-init, vp8-encode, gif-init, and gif-encode tagged requests', async () => {
+    const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
+    vi.stubGlobal('self', workerScope);
+    await import('@services/webp-encoder-worker');
+
+    await workerScope.onmessage?.({
+      data: { type: 'vp8-init', id: 1, module: {}, initialPages: 1 },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith({
+      type: 'vp8-error',
+      id: 1,
+      error: 'Invalid VP8 init request',
+    });
+
+    const vp8Buf = new Uint8Array(64);
+    await workerScope.onmessage?.({
+      data: {
+        type: 'vp8-encode',
+        id: 2,
+        pixels: vp8Buf,
+        width: 16,
+        height: 16,
+        stride: 48,
+        layout: 4,
+        quality: 99,
+        outputLimit: 1024,
+        externalLiveBytes: 0,
+        retainedOutputBytes: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'vp8-error', id: 2, recycledBuffer: vp8Buf.buffer }),
+      [vp8Buf.buffer]
+    );
+
+    await workerScope.onmessage?.({
+      data: { type: 'gif-init', id: 3, module: null },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith({
+      type: 'gif-error',
+      id: 3,
+      error: 'Invalid GIF init request',
+    });
+
+    const gifBuf = new Uint8Array(16);
+    await workerScope.onmessage?.({
+      data: {
+        type: 'gif-encode',
+        id: 4,
+        rgbaData: gifBuf,
+        width: 2,
+        height: 2,
+        maxColors: 0,
+        ditherStrength: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'gif-error', id: 4, recycledBuffer: gifBuf.buffer }),
+      [gifBuf.buffer]
+    );
+  });
+
+  it('round-trips vp8 and gif tagged WASM worker commands cleanly', async () => {
+    const vp8Bytes = readFileSync(
+      new URL('../../../crates/owned-vp8/owned-vp8.wasm', import.meta.url)
+    );
+    const gifBytes = readFileSync(
+      new URL('../../../src/services/gif-scalar-quantizer.wasm', import.meta.url)
+    );
+    const vp8Module = new WebAssembly.Module(vp8Bytes);
+    const gifModule = new WebAssembly.Module(gifBytes);
+
+    const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
+    vi.stubGlobal('self', workerScope);
+    await import('@services/webp-encoder-worker');
+
+    await workerScope.onmessage?.({
+      data: { type: 'vp8-init', id: 10, module: vp8Module, initialPages: 19 },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'vp8-init-ok', id: 10 })
+    );
+
+    const rgb = new Uint8Array(16 * 16 * 3).fill(120);
+    await workerScope.onmessage?.({
+      data: {
+        type: 'vp8-encode',
+        id: 11,
+        pixels: rgb,
+        width: 16,
+        height: 16,
+        stride: 48,
+        layout: 4,
+        quality: 75,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: rgb.buffer.byteLength,
+        retainedOutputBytes: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    const vp8Msg = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(vp8Msg.type).toBe('vp8-encoded');
+    expect(vp8Msg.bitstream).toBeInstanceOf(Uint8Array);
+    expect(vp8Msg.recycledBuffer).toBe(rgb.buffer);
+
+    await workerScope.onmessage?.({
+      data: { type: 'vp8-retire' },
+      source: null,
+    } as unknown as MessageEvent);
+
+    await workerScope.onmessage?.({
+      data: { type: 'gif-init', id: 20, module: gifModule },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'gif-init-ok', id: 20 })
+    );
+
+    const rgba = new Uint8Array(8 * 8 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = (i * 5) & 255;
+      rgba[i + 1] = 100;
+      rgba[i + 2] = 200;
+      rgba[i + 3] = 255;
+    }
+    await workerScope.onmessage?.({
+      data: {
+        type: 'gif-encode',
+        id: 21,
+        rgbaData: rgba,
+        width: 8,
+        height: 8,
+        maxColors: 64,
+        ditherStrength: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    const gifMsg = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(gifMsg.type).toBe('gif-encoded');
+    expect(gifMsg.indexed).toBeInstanceOf(Uint8Array);
+    expect(gifMsg.compressed).toBeInstanceOf(Uint8Array);
+    expect(gifMsg.recycledBuffer).toBe(rgba.buffer);
+
+    await workerScope.onmessage?.({
+      data: { type: 'gif-global', palette: gifMsg.palette },
+      source: null,
+    } as unknown as MessageEvent);
+
+    const rgba2 = rgba.slice();
+    await workerScope.onmessage?.({
+      data: {
+        type: 'gif-encode',
+        id: 22,
+        rgbaData: rgba2,
+        width: 8,
+        height: 8,
+        maxColors: 64,
+        ditherStrength: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    const gifMsg2 = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(gifMsg2.type).toBe('gif-encoded');
+    expect(gifMsg2.useGlobalPalette).toBe(true);
+
+    await workerScope.onmessage?.({
+      data: { type: 'gif-retire' },
+      source: null,
+    } as unknown as MessageEvent);
   });
 });
