@@ -182,7 +182,7 @@ export function createStreamingWebpEncoder(
     while (resultBuffer.has(nextExpectedId)) {
       const r = resultBuffer.get(nextExpectedId)!;
       if (r.bitstream.length > 0) {
-        muxer.addPresentationFrame(r.bitstream, r.timing, r.iccProfile ?? null);
+        muxer.addPresentationFrame(r.bitstream, r.timing, r.iccProfile ?? null, true);
       }
       resultBuffer.delete(nextExpectedId);
       const task = outstandingTasks.get(nextExpectedId);

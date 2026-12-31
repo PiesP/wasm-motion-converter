@@ -40,6 +40,11 @@ pub(crate) fn encode_block(
 ) -> Result<bool, EncodeError> {
     let start = usize::from(plane == 0);
     let end = scan_end(values, start);
+    if end == start {
+        let base = (plane * 8 + BANDS[start]) * 33 + context * 11;
+        writer.write_coeff(base, DEFAULT_COEFF_PROBS[base], false)?;
+        return Ok(false);
+    }
     let mut previous_zero = false;
     for position in start..16 {
         let group = (plane * 8 + BANDS[position]) * 3 + context;
@@ -101,8 +106,10 @@ pub(crate) fn encode_block(
                     writer.write_coeff(base + branch, probs[branch], category & 1 != 0)?;
                 }
                 let offset = abs - value_base;
-                for (index, &probability) in extra.iter().enumerate() {
-                    writer.write(probability, offset & (1 << (extra.len() - index - 1)) != 0)?;
+                let mut shift = extra.len();
+                for &probability in extra {
+                    shift -= 1;
+                    writer.write(probability, (offset >> shift) & 1 != 0)?;
                 }
             }
         }
