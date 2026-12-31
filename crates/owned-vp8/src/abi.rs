@@ -36,6 +36,7 @@ struct State {
     job: Option<FrameEncoder>,
     cancelled: bool,
     retire_requested: bool,
+    last_batch_steps: u32,
 }
 
 impl State {
@@ -52,6 +53,7 @@ impl State {
             job: None,
             cancelled: false,
             retire_requested: false,
+            last_batch_steps: 0,
         }
     }
 
@@ -151,6 +153,7 @@ impl State {
         self.generation = request.generation;
         self.frame = request.frame;
         self.cancelled = false;
+        self.last_batch_steps = 0;
         self.plan = Some(plan);
         self.frozen_request = Some(request);
         self.phase = Phase::Planned;
@@ -193,6 +196,62 @@ impl State {
         } else {
             Ok(WORKING)
         }
+    }
+
+    fn reserve_all(&mut self, generation: u32, frame: u32) -> Result<u32, Status> {
+        self.current(generation, frame)?;
+        if self.cancelled {
+            return Err(Status::Cancelled);
+        }
+        if !matches!(self.phase, Phase::Planned | Phase::Reserving) {
+            return Err(Status::BusyLease);
+        }
+        let length = self.frozen_request.ok_or(Status::AbiMismatch)?.input_bytes as usize;
+        if self.phase == Phase::Planned {
+            if self.input.capacity() != length {
+                self.input = Vec::new();
+            }
+            self.input.clear();
+            self.input
+                .try_reserve_exact(length)
+                .map_err(|_| Status::MemoryAdmission)?;
+            let capacity =
+                u32::try_from(self.input.capacity()).map_err(|_| Status::MemoryAdmission)?;
+            self.plan = Some(
+                self.plan
+                    .ok_or(Status::AbiMismatch)?
+                    .with_input_capacity(capacity)?,
+            );
+            self.phase = Phase::Reserving;
+        }
+        self.input.resize(length, 0);
+        self.checked_capacity()?;
+        self.phase = Phase::InputLease;
+        Ok(Status::Ok as u32)
+    }
+
+    fn step_batch(&mut self, generation: u32, frame: u32, max_steps: u32) -> Result<u32, Status> {
+        let limit = max_steps.clamp(1, 256);
+        let mut executed: u32 = 0;
+        for _ in 0..limit {
+            let before = memory_capacity();
+            let status = match self.step(generation, frame) {
+                Ok(status) => {
+                    executed += 1;
+                    status
+                }
+                Err(error) => {
+                    self.last_batch_steps = executed;
+                    return Err(error);
+                }
+            };
+            if status != WORKING || memory_capacity() != before {
+                self.last_batch_steps = executed;
+                return Ok(status);
+            }
+        }
+        self.last_batch_steps = executed;
+        Ok(WORKING)
     }
 
     fn begin(&mut self, generation: u32, frame: u32) -> Result<u32, Status> {
@@ -308,6 +367,7 @@ impl State {
 
     fn retire(&mut self) -> u32 {
         self.retire_requested = true;
+        self.last_batch_steps = 0;
         if !matches!(self.phase, Phase::InputLease | Phase::OutputLease) {
             self.finish_frame();
         } else {
@@ -365,6 +425,18 @@ pub extern "C" fn vp8_v2_plan() -> u32 {
 #[no_mangle]
 pub extern "C" fn vp8_v2_reserve_step(generation: u32, frame: u32) -> u32 {
     access(|s| s.reserve_step(generation, frame))
+}
+#[no_mangle]
+pub extern "C" fn vp8_v2_reserve_all(generation: u32, frame: u32) -> u32 {
+    access(|s| s.reserve_all(generation, frame))
+}
+#[no_mangle]
+pub extern "C" fn vp8_v2_step_batch(generation: u32, frame: u32, max_steps: u32) -> u32 {
+    access(|s| s.step_batch(generation, frame, max_steps))
+}
+#[no_mangle]
+pub extern "C" fn vp8_v2_last_batch_steps() -> u32 {
+    STATE.lock().map_or(0, |s| s.last_batch_steps)
 }
 #[no_mangle]
 pub extern "C" fn vp8_v2_begin(generation: u32, frame: u32) -> u32 {
@@ -668,5 +740,81 @@ mod tests {
             }
         }
         panic!("nonopacity was not rejected");
+    }
+
+    #[test]
+    fn reserve_all_and_step_batch_match_single_step_output() {
+        let (width, height) = (32, 24);
+        let stride = width * 4;
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    [
+                        ((x * 7 + y * 5) & 255) as u8,
+                        ((x * 3 + y * 11) & 255) as u8,
+                        ((x ^ y) * 9) as u8,
+                        255,
+                    ]
+                })
+            })
+            .collect();
+        let req = [
+            2,
+            width,
+            height,
+            stride,
+            0,
+            75,
+            pixels.len() as u32,
+            1_048_576,
+            41,
+            1,
+            pixels.len() as u32,
+            0,
+        ];
+
+        let mut single = State::new();
+        single.request = req;
+        assert_eq!(single.plan(), Ok(0));
+        reserve(&mut single);
+        single.input.copy_from_slice(&pixels);
+        assert_eq!(single.begin(41, 1), Ok(WORKING));
+        let mut single_steps: u32 = 0;
+        loop {
+            single_steps += 1;
+            if single.step(41, 1).unwrap() == OUTPUT_READY {
+                break;
+            }
+        }
+        let expected = single.job.as_ref().unwrap().output().to_vec();
+        assert_eq!(single.release_output(41, 1), Ok(0));
+
+        let mut batched = State::new();
+        batched.request = req;
+        assert_eq!(batched.plan(), Ok(0));
+        assert_eq!(batched.reserve_all(41, 2), Err(Status::StaleTicket));
+        assert_eq!(batched.reserve_all(41, 1), Ok(0));
+        assert_eq!(batched.phase, Phase::InputLease);
+        batched.input.copy_from_slice(&pixels);
+        assert_eq!(batched.begin(41, 1), Ok(WORKING));
+        assert_eq!(batched.step_batch(41, 2, 64), Err(Status::StaleTicket));
+        assert_eq!(batched.last_batch_steps, 0);
+        let mut batches = 0;
+        let mut batched_steps: u32 = 0;
+        loop {
+            batches += 1;
+            let status = batched.step_batch(41, 1, 64).unwrap();
+            assert!(batched.last_batch_steps > 0);
+            batched_steps += batched.last_batch_steps;
+            if status == OUTPUT_READY {
+                break;
+            }
+            assert_eq!(status, WORKING);
+        }
+        assert!(batches < 100);
+        assert_eq!(batched_steps, single_steps);
+        assert_eq!(batched.job.as_ref().unwrap().output(), expected);
+        assert_eq!(batched.release_output(41, 1), Ok(0));
+        assert_eq!(batched.step_batch(41, 1, 64), Err(Status::BusyLease));
     }
 }

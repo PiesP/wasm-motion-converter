@@ -110,8 +110,11 @@ interface Vp8Exports {
   vp8_v2_response_ptr(): number;
   vp8_v2_plan(): number;
   vp8_v2_reserve_step(generation: number, frame: number): number;
+  vp8_v2_reserve_all?: ((generation: number, frame: number) => number) | undefined;
   vp8_v2_begin(generation: number, frame: number): number;
   vp8_v2_step(generation: number, frame: number): number;
+  vp8_v2_step_batch?: ((generation: number, frame: number, maxSteps: number) => number) | undefined;
+  vp8_v2_last_batch_steps?: (() => number) | undefined;
   vp8_v2_abort(generation: number, frame: number): number;
   vp8_v2_release_input(generation: number, frame: number): number;
   vp8_v2_release_output(generation: number, frame: number): number;
@@ -678,23 +681,31 @@ export class OwnedVp8Encoder {
       if (admission !== undefined) await admission;
 
       let record: ResponseRecord;
-      for (;;) {
+      if (typeof api.vp8_v2_reserve_all === 'function') {
         this.active();
-        const code = api.vp8_v2_reserve_step(this.generation, frame);
-        if (code === WORKING) {
-          const pending = this.checkWorking(api);
-          if (pending !== false) await pending;
-          const pendingYield = this.yieldIfDue(deadline, taskStats, false);
-          if (pendingYield !== undefined) await pendingYield;
-          continue;
-        }
-        record = this.status(code, [0, WORKING]);
-        if (record.status === 0) lease = 'input';
+        record = this.status(api.vp8_v2_reserve_all(this.generation, frame), [0]);
+        lease = 'input';
         admission = this.admit(record);
         if (admission !== undefined) await admission;
-        if (record.status === 0) break;
-        const pendingYield = this.yieldIfDue(deadline, taskStats, false);
-        if (pendingYield !== undefined) await pendingYield;
+      } else {
+        for (;;) {
+          this.active();
+          const code = api.vp8_v2_reserve_step(this.generation, frame);
+          if (code === WORKING) {
+            const pending = this.checkWorking(api);
+            if (pending !== false) await pending;
+            const pendingYield = this.yieldIfDue(deadline, taskStats, false);
+            if (pendingYield !== undefined) await pendingYield;
+            continue;
+          }
+          record = this.status(code, [0, WORKING]);
+          if (record.status === 0) lease = 'input';
+          admission = this.admit(record);
+          if (admission !== undefined) await admission;
+          if (record.status === 0) break;
+          const pendingYield = this.yieldIfDue(deadline, taskStats, false);
+          if (pendingYield !== undefined) await pendingYield;
+        }
       }
       checkSource();
       if (record.inputLength !== sourceLength || record.inputPointer === 0)
@@ -717,14 +728,20 @@ export class OwnedVp8Encoder {
       admission = this.admit(record);
       if (admission !== undefined) await admission;
 
+      const useStepBatch = typeof api.vp8_v2_step_batch === 'function';
       for (;;) {
         this.active();
-        const code = api.vp8_v2_step(this.generation, frame);
-        steps++;
+        const code = useStepBatch
+          ? api.vp8_v2_step_batch!(this.generation, frame, 64)
+          : api.vp8_v2_step(this.generation, frame);
+        steps +=
+          useStepBatch && typeof api.vp8_v2_last_batch_steps === 'function'
+            ? Math.max(1, api.vp8_v2_last_batch_steps())
+            : 1;
         if (code === WORKING) {
           const pending = this.checkWorking(api);
           if (pending !== false) await pending;
-          const pendingYield = this.yieldIfDue(deadline, taskStats, false);
+          const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
           if (pendingYield !== undefined) await pendingYield;
           continue;
         }
@@ -733,7 +750,7 @@ export class OwnedVp8Encoder {
         admission = this.admit(record); // The output plan is reserved before the following step.
         if (admission !== undefined) await admission;
         if (record.status === OUTPUT_READY) break;
-        const pendingYield = this.yieldIfDue(deadline, taskStats, false);
+        const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
         if (pendingYield !== undefined) await pendingYield;
       }
       if (

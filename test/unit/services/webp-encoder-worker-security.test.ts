@@ -192,4 +192,68 @@ describe('WebP encoder worker message security', () => {
     expect(imageDataInputs[0]?.data).toEqual(new Uint8ClampedArray([0, 0, 0, 255]));
     expect(imageDataInputs[0]?.data.buffer.byteLength).toBe(4);
   });
+
+  it('encodes a direct VideoFrame with rotation and closes it on both success and rejection', async () => {
+    const bitstream = new Uint8Array([0x06, 0, 0, 0x9d, 0x01, 0x2a, 2, 0, 1, 0]);
+    const webp = new Uint8Array(20 + bitstream.length);
+    webp.set([0x52, 0x49, 0x46, 0x46], 0);
+    webp.set([0x57, 0x45, 0x42, 0x50], 8);
+    webp.set([0x56, 0x50, 0x38, 0x20], 12);
+    const view = new DataView(webp.buffer);
+    view.setUint32(4, webp.length - 8, true);
+    view.setUint32(16, bitstream.length, true);
+    webp.set(bitstream, 20);
+
+    class MockVideoFrame {
+      closed = false;
+      close = vi.fn(() => {
+        this.closed = true;
+      });
+    }
+    const drawImage = vi.fn();
+    const rotate = vi.fn();
+    const translate = vi.fn();
+    const setTransform = vi.fn();
+    const getContext = vi.fn(() => ({ drawImage, rotate, translate, setTransform }));
+    const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
+    vi.stubGlobal('self', workerScope);
+    vi.stubGlobal('VideoFrame', MockVideoFrame);
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext = getContext;
+        async convertToBlob(): Promise<Blob> {
+          return new Blob([webp], { type: 'image/webp' });
+        }
+      }
+    );
+
+    await import('@services/webp-encoder-worker');
+    const goodFrame = new MockVideoFrame();
+    await workerScope.onmessage?.({
+      data: { id: 9, frame: goodFrame, width: 2, height: 1, quality: 0.8, rotation: 90 },
+      source: null,
+    } as unknown as MessageEvent);
+
+    expect(getContext).toHaveBeenCalledWith('2d', { alpha: false, willReadFrequently: false });
+    expect(translate).toHaveBeenCalledWith(2, 0);
+    expect(rotate).toHaveBeenCalledWith(Math.PI / 2);
+    expect(drawImage).toHaveBeenCalledWith(goodFrame, 0, 0, 1, 2);
+    expect(goodFrame.close).toHaveBeenCalled();
+    expect(workerScope.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 9, iccProfile: null }),
+      expect.any(Array)
+    );
+
+    const badFrame = new MockVideoFrame();
+    await workerScope.onmessage?.({
+      data: { id: 10, frame: badFrame, width: 100_000, height: 100_000, quality: 0.8 },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(badFrame.close).toHaveBeenCalledOnce();
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith({
+      id: 10,
+      error: 'Invalid WebP encode request',
+    });
+  });
 });
