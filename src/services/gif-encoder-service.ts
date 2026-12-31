@@ -757,6 +757,8 @@ export async function encodeGif(
               },
             }),
         pixelFormat: 'rgba',
+        directCanvasScale: true,
+        skipAlphaNormalization: true,
         profileOperation: opts.profileOperation,
         profileCopyPath: opts.profileCopyPath,
         onFrameDecoded: (nativeFrameCount, total) => {

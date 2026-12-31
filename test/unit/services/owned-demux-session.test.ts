@@ -740,3 +740,40 @@ it('charges the actual VP9 key probe after filling the extended metadata byte bu
     large.release();
   }
 });
+
+it('batches expanded descriptor queries and clears the cache on release', async () => {
+  const { session } = await fixtureSession('avc-baseline.mp4');
+  try {
+    const track = await session.analyze();
+    const internal = session as unknown as {
+      wasm: {
+        demux_packet: (index: number) => number;
+        demux_packet_batch: (first: number, count: number) => number;
+      };
+      expandedBatch: unknown[];
+    };
+    const originalWasm = internal.wasm;
+    const batchSpy = vi.fn((first: number, count: number) =>
+      originalWasm.demux_packet_batch(first, count)
+    );
+    const singleSpy = vi.fn((index: number) => originalWasm.demux_packet(index));
+    const wrapped = {
+      ...originalWasm,
+      demux_packet_batch: batchSpy,
+      demux_packet: singleSpy,
+    };
+    internal.wasm = wrapped;
+    for (let index = 0; index < track.packetCount; index++) {
+      const packet = await session.packetAsync(index);
+      const data = await session.readPacket(packet);
+      expect(data.byteLength).toBe(packet.byteLength);
+      expect(packet).toEqual(session.packet(index));
+    }
+    expect(batchSpy).toHaveBeenCalledTimes(Math.ceil(track.packetCount / 256));
+    expect(singleSpy).toHaveBeenCalledTimes(track.packetCount);
+    session.release();
+    expect(internal.expandedBatch).toHaveLength(0);
+  } finally {
+    session.release();
+  }
+});
