@@ -30,7 +30,9 @@ import {
   estimateSerialGifCanvasTargetBytes,
   type CpuPixelFormat,
 } from './frame-memory';
+import { tryComputeMotionSignatureWasm, type MotionSignature } from './motion-simd';
 import { OwnedVp8MemoryAdmissionError } from './owned-vp8-memory-admission-error';
+export type { MotionSignature };
 
 function isMemoryAdmissionError(error: unknown): boolean {
   return (
@@ -624,18 +626,6 @@ export const MOTION_SIGNATURE_PEAK_BYTES =
  * This is an approximation: different images can have equal tile statistics,
  * including rearrangements that preserve all first moments and color extrema.
  */
-export interface MotionSignature {
-  readonly width: number;
-  readonly height: number;
-  readonly means: Uint8Array;
-  readonly colorSums: Uint32Array;
-  readonly minima: Uint8Array;
-  readonly maxima: Uint8Array;
-  readonly counts: Uint32Array;
-  readonly horizontalMoments: Float64Array;
-  readonly verticalMoments: Float64Array;
-}
-
 export interface MotionComparison {
   /** Area-weighted mean of RGB tile differences, in the 0–255 range. */
   readonly globalDistance: number;
@@ -661,6 +651,9 @@ export function computeMotionSignature(
   ) {
     throw new RangeError('Invalid motion signature frame dimensions or pixels');
   }
+
+  const wasmSignature = tryComputeMotionSignatureWasm(pixelData, width, height, pixelStride);
+  if (wasmSignature) return wasmSignature;
 
   const sums = new Uint32Array(MOTION_TILE_COUNT * MOTION_CHANNELS);
   const counts = new Uint32Array(MOTION_TILE_COUNT);

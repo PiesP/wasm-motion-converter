@@ -28,6 +28,11 @@ import { OutputLimitError, resolveOutputLimits, selectedDurationMs } from './out
 import { createOwnedVp8Encoder } from './owned-vp8-core';
 import { OwnedVp8MemoryAdmissionError, OwnedVp8OutputLimitError } from './owned-vp8-errors';
 import { OwnedVp8MemoryBroker } from './owned-vp8-memory';
+import {
+  estimateOwnedVp8WorkerCount,
+  OwnedVp8WorkerPool,
+  type OwnedVp8OrderedResult,
+} from './owned-vp8-worker-pool';
 import { withPooledBuffer } from './pooled-buffer';
 import { StreamingWebpMuxer } from './streaming-webp-encoder';
 
@@ -56,16 +61,17 @@ export async function encodeWebpOwned(
   const startTime = performance.now();
 
   const muxer = new StreamingWebpMuxer(w, h, opts, opts.profileOperation, opts.playCount);
-  const frameMemoryBudget = new WebpFrameMemoryBudget({
+  const desiredParallelWorkers = estimateOwnedVp8WorkerCount(w, h, demux.totalFrames);
+  let frameMemoryBudget = new WebpFrameMemoryBudget({
     codedWidth: demux.config.codedWidth ?? srcW,
     codedHeight: demux.config.codedHeight ?? srcH,
     displayWidth: demux.config.displayAspectWidth ?? srcW,
     displayHeight: demux.config.displayAspectHeight ?? srcH,
     targetWidth: w,
     targetHeight: h,
-    workerCount: 1,
+    workerCount: desiredParallelWorkers,
     sourceHeadroomFrames: 1,
-    serialSoftware: true,
+    serialSoftware: desiredParallelWorkers < 2,
   });
   let broker: OwnedVp8MemoryBroker;
   try {
@@ -81,6 +87,7 @@ export async function encodeWebpOwned(
     throw error;
   }
   let encoder: Awaited<ReturnType<typeof createOwnedVp8Encoder>> | undefined;
+  let workerPool: OwnedVp8WorkerPool | null = null;
   let totalInputFrames = 0;
   let skippedByDecimation = 0;
   let encodeIdx = 0;
@@ -93,11 +100,68 @@ export async function encodeWebpOwned(
   // Additional sampling policy uses supplied conversion accounting when available.
   const decimationController = createDynamicDecimationController(opts.decimationMemoryCheck);
 
+  const recordOrderedWebpResult = (result: OwnedVp8OrderedResult): void => {
+    const encodingStart = opts.profileOperation ? performance.now() : null;
+    broker.assertPresentationCopy(result.timing.startUs);
+    muxer.addPresentationFrame(result.bitstream, result.timing);
+    broker.presentationCopySettled();
+    if (encodingStart !== null)
+      opts.profileOperation?.('webpEncoding', performance.now() - encodingStart);
+    ownedVp8Steps += result.stats.steps;
+    ownedVp8HostTaskYields += result.stats.hostTaskYields;
+    ownedVp8PeakActualLinearCapacityBytes = Math.max(
+      ownedVp8PeakActualLinearCapacityBytes,
+      result.stats.actualLinearCapacityBytes
+    );
+    ownedVp8PeakReservedLinearCapacityBytes = Math.max(
+      ownedVp8PeakReservedLinearCapacityBytes,
+      result.stats.reservedLinearCapacityBytes
+    );
+    encodeIdx++;
+    opts.onOutputSizeWarning?.(muxer.projectsOverBudget(clipMs));
+    opts.onFrameEncoded?.(encodeIdx, demux.totalFrames);
+  };
+
   try {
-    encoder = await createOwnedVp8Encoder({
-      accounting: broker,
-      ...(signal ? { signal } : {}),
-    });
+    if (desiredParallelWorkers >= 2) {
+      workerPool = await OwnedVp8WorkerPool.create({
+        width: w,
+        height: h,
+        workerCount: desiredParallelWorkers,
+        broker,
+        onOrderedFrame: recordOrderedWebpResult,
+        ...(signal ? { signal } : {}),
+      });
+      if (!workerPool) {
+        broker.dispose();
+        frameMemoryBudget.dispose();
+        frameMemoryBudget = new WebpFrameMemoryBudget({
+          codedWidth: demux.config.codedWidth ?? srcW,
+          codedHeight: demux.config.codedHeight ?? srcH,
+          displayWidth: demux.config.displayAspectWidth ?? srcW,
+          displayHeight: demux.config.displayAspectHeight ?? srcH,
+          targetWidth: w,
+          targetHeight: h,
+          workerCount: 1,
+          sourceHeadroomFrames: 1,
+          serialSoftware: true,
+        });
+        broker = new OwnedVp8MemoryBroker(
+          demux,
+          frameMemoryBudget,
+          muxer,
+          opts.assertOwnedVp8AdditionalMemoryBytes ?? (() => undefined),
+          outputLimits.maxOutputBytes
+        );
+      }
+    }
+    const activePool = workerPool;
+    if (!activePool) {
+      encoder = await createOwnedVp8Encoder({
+        accounting: broker,
+        ...(signal ? { signal } : {}),
+      });
+    }
     const activeEncoder = encoder;
     const {
       totalInputFrames: totalDecoded,
@@ -156,13 +220,32 @@ export async function encodeWebpOwned(
             return;
           }
 
+          if (activePool) {
+            const target = memoryHandoff?.take();
+            if (!target) {
+              globalBufferPool.release(rgbData);
+              throw new OwnedVp8MemoryAdmissionError('Owned VP8 target reservation is missing');
+            }
+            await activePool.submitFrame(rgbData, target, timing, {
+              width: w,
+              height: h,
+              stride: w * 3,
+              layout: 4,
+              quality,
+              outputLimit: outputLimits.maxOutputBytes,
+              externalLiveBytes: broker.frameLiveBytes,
+              retainedOutputBytes: muxer.retainedBytes,
+            });
+            return;
+          }
+
           return withPooledBuffer(rgbData, async () => {
             const target = memoryHandoff?.take();
             if (!target)
               throw new OwnedVp8MemoryAdmissionError('Owned VP8 target reservation is missing');
             try {
               const encodingStart = opts.profileOperation ? performance.now() : null;
-              const stats = await activeEncoder.encode(
+              const stats = await activeEncoder!.encode(
                 rgbData.subarray(0, w * h * 3),
                 {
                   width: w,
@@ -207,10 +290,16 @@ export async function encodeWebpOwned(
     totalInputFrames = totalDecoded;
     skippedByDecimation = totalSkipped;
 
+    if (activePool) {
+      await activePool.flush();
+      activePool.retire();
+      workerPool = null;
+    }
+
     // No decoder callback may still hold a borrowed VP8 lease after decodeFrames
     // completes. Release linear memory before Blob finalization; retain the
     // canvas reservation until final cleanup because its cache can remain live.
-    encoder.retire();
+    encoder?.retire();
 
     if (encodeIdx === 0) {
       throw new Error('No frames decoded for WebP encoding');
@@ -285,6 +374,7 @@ export async function encodeWebpOwned(
     throw error;
   } finally {
     try {
+      workerPool?.retire();
       encoder?.retire();
     } finally {
       broker.dispose();

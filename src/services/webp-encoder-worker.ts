@@ -19,6 +19,13 @@ import { isRecord } from '@piesp/browser-core/util';
 import type { VideoRotation } from '@t/conversion-types';
 import { MAX_FRAME_PIXEL_COUNT } from '@utils/constants';
 
+import { compactIndexedPalette, gifColorDepth, remapToGifGlobalPalette } from './gif-palette-utils';
+import { createGifScalarQuantizer, type GifScalarQuantizer } from './gif-scalar-wasm';
+import {
+  instantiateOwnedVp8FromModule,
+  type OwnedVp8Encoder,
+  type OwnedVp8Settings,
+} from './owned-vp8-core';
 import { takeCanvasWebpForTransfer } from './webp-bitstream';
 
 // ─── Worker Entry Point ────────────────────────────────────────────
@@ -232,6 +239,358 @@ async function handleDirectFrameEncode(
   }
 }
 
+// ─── Parallel WASM Worker State ───────────────────────────────────
+
+let vp8Encoder: OwnedVp8Encoder | null = null;
+let vp8LinearCapacityBytes = 0;
+
+let gifQuantizer: GifScalarQuantizer | null = null;
+let gifGlobalPalette: number[][] | null = null;
+let gifWasmCapacityBytes = 0;
+
+function isValidPaletteEntry(entry: unknown): entry is number[] {
+  return (
+    Array.isArray(entry) &&
+    entry.length === 3 &&
+    entry.every((c) => typeof c === 'number' && Number.isInteger(c) && c >= 0 && c <= 255)
+  );
+}
+
+function isValidGifPalette(value: unknown): value is number[][] {
+  return (
+    Array.isArray(value) &&
+    value.length >= 1 &&
+    value.length <= 256 &&
+    value.every(isValidPaletteEntry)
+  );
+}
+
+function isVp8Quality(value: unknown): value is 60 | 75 | 85 {
+  return value === 60 || value === 75 || value === 85;
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+async function handleTaggedRequest(request: Record<string, unknown>): Promise<boolean> {
+  const type = request.type;
+  if (typeof type !== 'string') return false;
+
+  if (type === 'vp8-init') {
+    const id = request.id;
+    const module = request.module;
+    const initialPages = request.initialPages;
+    if (
+      !isEncodeTaskId(id) ||
+      !(module instanceof WebAssembly.Module) ||
+      !isPositiveSafeInteger(initialPages) ||
+      initialPages > 128
+    ) {
+      if (isEncodeTaskId(id)) {
+        self.postMessage({ type: 'vp8-error', id, error: 'Invalid VP8 init request' });
+      }
+      return true;
+    }
+    try {
+      vp8Encoder?.retire();
+      vp8Encoder = null;
+      vp8LinearCapacityBytes = 0;
+      const compiled = { module, initialPages, sourceBytes: 0 };
+      vp8Encoder = await instantiateOwnedVp8FromModule(compiled, {
+        accounting: {
+          assertModuleLoad: () => undefined,
+          reserve: (linear) => {
+            vp8LinearCapacityBytes = linear;
+          },
+          observe: (actual) => {
+            vp8LinearCapacityBytes = Math.max(vp8LinearCapacityBytes, actual);
+          },
+          release: () => {
+            vp8LinearCapacityBytes = 0;
+          },
+        },
+      });
+      self.postMessage({
+        type: 'vp8-init-ok',
+        id,
+        linearCapacityBytes: vp8LinearCapacityBytes,
+      });
+    } catch (err) {
+      vp8Encoder?.retire();
+      vp8Encoder = null;
+      self.postMessage({ type: 'vp8-error', id, error: getErrorMessage(err) });
+    }
+    return true;
+  }
+
+  if (type === 'vp8-encode') {
+    const id = request.id;
+    const pixels = request.pixels;
+    const recycleBuffer =
+      pixels instanceof Uint8Array && pixels.buffer instanceof ArrayBuffer ? pixels.buffer : null;
+    if (
+      !isEncodeTaskId(id) ||
+      !(pixels instanceof Uint8Array) ||
+      !(pixels.buffer instanceof ArrayBuffer) ||
+      !isPositiveSafeInteger(request.width) ||
+      !isPositiveSafeInteger(request.height) ||
+      !isPositiveSafeInteger(request.stride) ||
+      !isNonNegativeSafeInteger(request.layout) ||
+      request.layout > 4 ||
+      !isVp8Quality(request.quality) ||
+      !isPositiveSafeInteger(request.outputLimit) ||
+      !isNonNegativeSafeInteger(request.externalLiveBytes) ||
+      !isNonNegativeSafeInteger(request.retainedOutputBytes)
+    ) {
+      if (isEncodeTaskId(id)) {
+        if (recycleBuffer) {
+          self.postMessage(
+            {
+              type: 'vp8-error',
+              id,
+              error: 'Invalid VP8 encode request',
+              recycledBuffer: recycleBuffer,
+            },
+            [recycleBuffer]
+          );
+        } else {
+          self.postMessage({ type: 'vp8-error', id, error: 'Invalid VP8 encode request' });
+        }
+      }
+      return true;
+    }
+    const width = request.width;
+    const height = request.height;
+    const stride = request.stride;
+    const layout = request.layout;
+    const minStride = width * (layout === 4 ? 3 : 4);
+    const pixelCount = width * height;
+    const inputBytes = stride * height;
+    if (
+      !Number.isSafeInteger(pixelCount) ||
+      pixelCount > MAX_FRAME_PIXEL_COUNT ||
+      stride < minStride ||
+      !Number.isSafeInteger(inputBytes) ||
+      pixels.byteLength < inputBytes
+    ) {
+      self.postMessage(
+        {
+          type: 'vp8-error',
+          id,
+          error: 'Invalid VP8 encode geometry',
+          recycledBuffer: pixels.buffer,
+        },
+        [pixels.buffer]
+      );
+      return true;
+    }
+    if (!vp8Encoder) {
+      self.postMessage(
+        {
+          type: 'vp8-error',
+          id,
+          error: 'VP8 encoder worker is not initialized',
+          recycledBuffer: pixels.buffer,
+        },
+        [pixels.buffer]
+      );
+      return true;
+    }
+    try {
+      const settings: OwnedVp8Settings = {
+        width,
+        height,
+        stride,
+        layout,
+        quality: request.quality,
+        outputLimit: request.outputLimit,
+        externalLiveBytes: request.externalLiveBytes,
+        retainedOutputBytes: request.retainedOutputBytes,
+      };
+      let copied: Uint8Array<ArrayBuffer> = new Uint8Array(0);
+      const stats = await vp8Encoder.encode(pixels.subarray(0, inputBytes), settings, (rawVp8) => {
+        copied = rawVp8.slice();
+      });
+      const transfer: Transferable[] = [copied.buffer];
+      if (pixels.buffer !== copied.buffer) transfer.push(pixels.buffer);
+      self.postMessage(
+        { type: 'vp8-encoded', id, bitstream: copied, stats, recycledBuffer: pixels.buffer },
+        transfer
+      );
+    } catch (err) {
+      self.postMessage(
+        { type: 'vp8-error', id, error: getErrorMessage(err), recycledBuffer: pixels.buffer },
+        [pixels.buffer]
+      );
+    }
+    return true;
+  }
+
+  if (type === 'vp8-retire') {
+    vp8Encoder?.retire();
+    vp8Encoder = null;
+    vp8LinearCapacityBytes = 0;
+    return true;
+  }
+
+  if (type === 'gif-init') {
+    const id = request.id;
+    const module = request.module;
+    if (!isEncodeTaskId(id) || !(module instanceof WebAssembly.Module)) {
+      if (isEncodeTaskId(id)) {
+        self.postMessage({ type: 'gif-error', id, error: 'Invalid GIF init request' });
+      }
+      return true;
+    }
+    try {
+      gifQuantizer = null;
+      gifGlobalPalette = null;
+      gifWasmCapacityBytes = 0;
+      gifQuantizer = await createGifScalarQuantizer(
+        () => undefined,
+        (bytes) => {
+          gifWasmCapacityBytes = bytes;
+        },
+        undefined,
+        undefined,
+        Promise.resolve(module)
+      );
+      self.postMessage({
+        type: 'gif-init-ok',
+        id,
+        wasmCapacity: gifWasmCapacityBytes,
+      });
+    } catch (err) {
+      gifQuantizer = null;
+      self.postMessage({ type: 'gif-error', id, error: getErrorMessage(err) });
+    }
+    return true;
+  }
+
+  if (type === 'gif-global') {
+    if (request.palette === null) {
+      gifGlobalPalette = null;
+    } else if (isValidGifPalette(request.palette)) {
+      gifGlobalPalette = request.palette;
+    }
+    return true;
+  }
+
+  if (type === 'gif-encode') {
+    const id = request.id;
+    const rgbaData = request.rgbaData;
+    const recycleBuffer =
+      rgbaData instanceof Uint8Array && rgbaData.buffer instanceof ArrayBuffer
+        ? rgbaData.buffer
+        : null;
+    if (
+      !isEncodeTaskId(id) ||
+      !(rgbaData instanceof Uint8Array) ||
+      !(rgbaData.buffer instanceof ArrayBuffer) ||
+      !isPositiveSafeInteger(request.width) ||
+      !isPositiveSafeInteger(request.height) ||
+      !isPositiveSafeInteger(request.maxColors) ||
+      request.maxColors > 256 ||
+      !isNonNegativeSafeInteger(request.ditherStrength) ||
+      request.ditherStrength > 255
+    ) {
+      if (isEncodeTaskId(id)) {
+        if (recycleBuffer) {
+          self.postMessage(
+            {
+              type: 'gif-error',
+              id,
+              error: 'Invalid GIF encode request',
+              recycledBuffer: recycleBuffer,
+            },
+            [recycleBuffer]
+          );
+        } else {
+          self.postMessage({ type: 'gif-error', id, error: 'Invalid GIF encode request' });
+        }
+      }
+      return true;
+    }
+    const width = request.width;
+    const height = request.height;
+    const pixelCount = width * height;
+    const exactBytes = pixelCount * RGBA_BYTES_PER_PIXEL;
+    if (
+      !Number.isSafeInteger(pixelCount) ||
+      pixelCount > MAX_FRAME_PIXEL_COUNT ||
+      !Number.isSafeInteger(exactBytes) ||
+      rgbaData.byteLength < exactBytes
+    ) {
+      self.postMessage(
+        {
+          type: 'gif-error',
+          id,
+          error: 'Invalid GIF encode geometry',
+          recycledBuffer: rgbaData.buffer,
+        },
+        [rgbaData.buffer]
+      );
+      return true;
+    }
+    if (!gifQuantizer) {
+      self.postMessage(
+        {
+          type: 'gif-error',
+          id,
+          error: 'GIF quantizer worker is not initialized',
+          recycledBuffer: rgbaData.buffer,
+        },
+        [rgbaData.buffer]
+      );
+      return true;
+    }
+    try {
+      const exactRgba = rgbaData.subarray(0, exactBytes);
+      gifQuantizer.prepare(exactRgba, width, height, request.ditherStrength);
+      const rawPalette = gifQuantizer.quantizePrepared(request.maxColors);
+      const indexed = gifQuantizer.mapPalette(exactRgba, rawPalette);
+      const compact = compactIndexedPalette(indexed, rawPalette);
+      const useGlobalPalette =
+        gifGlobalPalette !== null &&
+        remapToGifGlobalPalette(indexed, compact.palette, gifGlobalPalette);
+      const activePalette = useGlobalPalette ? gifGlobalPalette! : compact.palette;
+      const depth = gifColorDepth(activePalette.length);
+      const compressed = gifQuantizer.compress(indexed, depth).slice();
+      self.postMessage(
+        {
+          type: 'gif-encoded',
+          id,
+          indexed,
+          palette: compact.palette,
+          colorHash: compact.colorHash,
+          compressed,
+          depth,
+          useGlobalPalette,
+          wasmCapacity: gifWasmCapacityBytes,
+          recycledBuffer: rgbaData.buffer,
+        },
+        [indexed.buffer, compressed.buffer, rgbaData.buffer]
+      );
+    } catch (err) {
+      self.postMessage(
+        { type: 'gif-error', id, error: getErrorMessage(err), recycledBuffer: rgbaData.buffer },
+        [rgbaData.buffer]
+      );
+    }
+    return true;
+  }
+
+  if (type === 'gif-retire') {
+    gifQuantizer = null;
+    gifGlobalPalette = null;
+    gifWasmCapacityBytes = 0;
+    return true;
+  }
+
+  return false;
+}
+
 // ─── Message Handler ───────────────────────────────────────────────
 
 self.onmessage = async (event: MessageEvent) => {
@@ -243,6 +602,9 @@ self.onmessage = async (event: MessageEvent) => {
   }
 
   const request = event.data;
+  if (isRecord(request) && (await handleTaggedRequest(request))) {
+    return;
+  }
   if (isRecord(request) && 'frame' in request) {
     if (!isDirectFrameRequest(request)) {
       closeVideoFrameSafe(request.frame);

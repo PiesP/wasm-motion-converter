@@ -4,6 +4,11 @@
 import { readFileSync } from 'node:fs';
 
 import { globalBufferPool } from '@services/buffer-pool';
+import { WebpFrameMemoryBudget } from '@services/frame-memory';
+import { createOwnedVp8Encoder, instantiateOwnedVp8FromModule } from '@services/owned-vp8-core';
+import { OwnedVp8MemoryBroker } from '@services/owned-vp8-memory';
+import { OwnedVp8WorkerPool, type OwnedVp8OrderedResult } from '@services/owned-vp8-worker-pool';
+import { StreamingWebpMuxer } from '@services/streaming-webp-encoder';
 import { encodeWebpOwned } from '@services/webp-encoder-service';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -139,4 +144,244 @@ describe('owned VP8 product software route', () => {
       expect(options.onEncodingComplete).toHaveBeenCalledOnce();
     }
   );
+
+  it('reorders out-of-order parallel worker results to match serial WebP bytes and falls back on init error', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(Uint8Array.from(wasm).buffer, {
+          headers: { 'content-type': 'application/wasm' },
+        })
+      )
+    );
+    const width = 16;
+    const height = 16;
+    const frames = [0, 1, 2, 3].map((idx) => {
+      const buf = new Uint8Array(width * height * 3);
+      buf.fill(idx * 50 + 20);
+      return buf;
+    });
+
+    // Serial reference
+    const serialMuxer = new StreamingWebpMuxer(width, height);
+    const serialEncoder = await createOwnedVp8Encoder({
+      accounting: {
+        assertModuleLoad: () => undefined,
+        reserve: () => undefined,
+        release: () => undefined,
+      },
+    });
+    for (let i = 0; i < frames.length; i++) {
+      await serialEncoder.encode(
+        frames[i]!,
+        {
+          width,
+          height,
+          stride: width * 3,
+          layout: 4,
+          quality: 75,
+          outputLimit: 1024 * 1024,
+          externalLiveBytes: width * height * 3,
+          retainedOutputBytes: 0,
+        },
+        (raw) =>
+          serialMuxer.addPresentationFrame(raw, { startUs: i * 50_000, endUs: (i + 1) * 50_000 })
+      );
+    }
+    serialEncoder.retire();
+    serialMuxer.finishPresentation(frames.length * 50_000);
+    const serialBytes = await serialMuxer.finish();
+
+    // Parallel pool with out-of-order delivery
+    const parallelMuxer = new StreamingWebpMuxer(width, height);
+    const budget = new WebpFrameMemoryBudget({
+      codedWidth: width,
+      codedHeight: height,
+      displayWidth: width,
+      displayHeight: height,
+      targetWidth: width,
+      targetHeight: height,
+      workerCount: 2,
+      sourceHeadroomFrames: 1,
+      serialSoftware: false,
+    });
+    const demux = {
+      chunks: [],
+      config: { codec: 'vp09.00.10.08', codedWidth: width, codedHeight: height },
+      duration: 0.2,
+      framerate: 20,
+      sourceTotalMs: 200,
+      totalFrames: frames.length,
+      inputBufferBytes: 0,
+    };
+    const broker = new OwnedVp8MemoryBroker(demux, budget, parallelMuxer, () => undefined);
+    const ordered: OwnedVp8OrderedResult[] = [];
+    let workerSeq = 0;
+    const pool = await OwnedVp8WorkerPool.create({
+      width,
+      height,
+      workerCount: 2,
+      broker,
+      onOrderedFrame: (result) => {
+        ordered.push(result);
+        parallelMuxer.addPresentationFrame(result.bitstream, result.timing);
+      },
+      workerFactory: () => {
+        const myIndex = workerSeq++;
+        let enc: Awaited<ReturnType<typeof instantiateOwnedVp8FromModule>> | null = null;
+        const fakeWorker = {
+          onmessage: null as ((event: MessageEvent) => void) | null,
+          onerror: null as ((event: ErrorEvent) => void) | null,
+          terminate: vi.fn(() => enc?.retire()),
+          postMessage(msg: Record<string, unknown>) {
+            if (msg.type === 'vp8-init') {
+              void instantiateOwnedVp8FromModule(
+                {
+                  module: msg.module as WebAssembly.Module,
+                  initialPages: msg.initialPages as number,
+                  sourceBytes: 0,
+                },
+                {
+                  accounting: {
+                    assertModuleLoad: () => undefined,
+                    reserve: () => undefined,
+                    release: () => undefined,
+                  },
+                }
+              ).then((e) => {
+                enc = e;
+                fakeWorker.onmessage?.({
+                  data: { type: 'vp8-init-ok', id: msg.id, linearCapacityBytes: 2 * 1024 * 1024 },
+                } as MessageEvent);
+              });
+            } else if (msg.type === 'vp8-encode') {
+              const pixels = msg.pixels as Uint8Array;
+              const delayMs = myIndex === 0 ? 15 : 0; // force out-of-order completion
+              void enc!.encode(
+                pixels.subarray(0, width * height * 3),
+                {
+                  width,
+                  height,
+                  stride: width * 3,
+                  layout: 4,
+                  quality: 75,
+                  outputLimit: 1024 * 1024,
+                  externalLiveBytes: pixels.buffer.byteLength,
+                  retainedOutputBytes: 0,
+                },
+                (raw) => {
+                  const copy = raw.slice();
+                  setTimeout(() => {
+                    fakeWorker.onmessage?.({
+                      data: {
+                        type: 'vp8-encoded',
+                        id: msg.id,
+                        bitstream: copy,
+                        stats: {
+                          frame: 1,
+                          sourceCopyBytes: width * height * 3,
+                          finalizedVp8Bytes: copy.byteLength,
+                          hostOutputCopyReservedBytes: copy.byteLength,
+                          actualLinearCapacityBytes: 2 * 1024 * 1024,
+                          reservedLinearCapacityBytes: 2 * 1024 * 1024,
+                          aggregateAdmittedBytes: 2 * 1024 * 1024,
+                          steps: 10,
+                          hostTaskYields: 0,
+                        },
+                        recycledBuffer: pixels.buffer,
+                      },
+                    } as MessageEvent);
+                  }, delayMs);
+                }
+              );
+            } else if (msg.type === 'vp8-retire') {
+              enc?.retire();
+              enc = null;
+            }
+          },
+        };
+        return fakeWorker as unknown as Worker;
+      },
+    });
+    expect(pool).not.toBeNull();
+    try {
+      for (let i = 0; i < frames.length; i++) {
+        const pooled = globalBufferPool.acquire(width * height * 3);
+        pooled.set(frames[i]!, 0);
+        const target = await budget.acquireTarget();
+        await pool!.submitFrame(
+          pooled,
+          target,
+          { startUs: i * 50_000, endUs: (i + 1) * 50_000 },
+          {
+            width,
+            height,
+            stride: width * 3,
+            layout: 4,
+            quality: 75,
+            outputLimit: 1024 * 1024,
+            externalLiveBytes: pooled.buffer.byteLength,
+            retainedOutputBytes: 0,
+          }
+        );
+      }
+      await pool!.flush();
+      pool!.retire();
+      parallelMuxer.finishPresentation(frames.length * 50_000);
+      const parallelBytes = await parallelMuxer.finish();
+      expect(ordered.map((r) => r.timing.startUs)).toEqual([0, 50_000, 100_000, 150_000]);
+      expect(parallelBytes).toEqual(serialBytes);
+    } finally {
+      pool?.retire();
+      broker.dispose();
+      budget.dispose();
+    }
+
+    // Fallback returns null when worker init errors
+    const fallbackBudget = new WebpFrameMemoryBudget({
+      codedWidth: width,
+      codedHeight: height,
+      displayWidth: width,
+      displayHeight: height,
+      targetWidth: width,
+      targetHeight: height,
+      workerCount: 2,
+      sourceHeadroomFrames: 1,
+      serialSoftware: false,
+    });
+    const fallbackBroker = new OwnedVp8MemoryBroker(
+      demux,
+      fallbackBudget,
+      new StreamingWebpMuxer(width, height),
+      () => undefined
+    );
+    try {
+      const failed = await OwnedVp8WorkerPool.create({
+        width,
+        height,
+        workerCount: 2,
+        broker: fallbackBroker,
+        onOrderedFrame: () => undefined,
+        workerFactory: () => {
+          const fakeWorker = {
+            onmessage: null as ((event: MessageEvent) => void) | null,
+            onerror: null as ((event: ErrorEvent) => void) | null,
+            terminate: vi.fn(),
+            postMessage(msg: Record<string, unknown>) {
+              if (msg.type === 'vp8-init') {
+                fakeWorker.onmessage?.({
+                  data: { type: 'vp8-error', id: msg.id, error: 'boom' },
+                } as MessageEvent);
+              }
+            },
+          };
+          return fakeWorker as unknown as Worker;
+        },
+      });
+      expect(failed).toBeNull();
+    } finally {
+      fallbackBroker.dispose();
+      fallbackBudget.dispose();
+    }
+  });
 });

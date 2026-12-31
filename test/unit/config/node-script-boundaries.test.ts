@@ -314,6 +314,7 @@ describe('direct Node script boundaries', () => {
       `${gif}/src/lib.rs`,
       `${gif}/src/lzw.rs`,
       `${gif}/src/mapper.rs`,
+      `${gif}/src/motion.rs`,
       `${gif}/src/palette.rs`,
       'src/services/gif-scalar-quantizer.wasm',
       'public/notices/gif-source.json',
