@@ -288,6 +288,7 @@ fn allocated(size: usize) -> Result<Vec<u8>, EncodeError> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn clamp(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
@@ -377,8 +378,7 @@ fn reconstructed_patch(coefficients: &[i16; 16], predictor: &[u8; 16], steps: St
         let dc = ((i32::from(coefficients[0]) * steps.dc + 4) >> 3) as i16;
         return transform::add_dc_patch(predictor, dc);
     }
-    let inverse = transform::inverse(&ac_quant::dequantize_block(coefficients, steps));
-    transform::add_residual_patch(predictor, &inverse)
+    transform::inverse_add_patch(&ac_quant::dequantize_block(coefficients, steps), predictor)
 }
 
 fn patch_error(source: &[u8], stride: usize, x: usize, y: usize, patch: &[u8; 16]) -> u64 {
@@ -482,6 +482,23 @@ fn prediction_patch<const N: usize, const LEN: usize>(
     result
 }
 
+#[inline]
+fn all_zero_16(values: &[i16; 16]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{v128_any_true, v128_load, v128_or};
+        // SAFETY: [i16; 16] is 32 contiguous bytes; wasm32 v128_load allows unaligned loads.
+        unsafe {
+            let ptr = values.as_ptr().cast();
+            !v128_any_true(v128_or(v128_load(ptr), v128_load(ptr.add(1))))
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        values.iter().all(|&c| c == 0)
+    }
+}
+
 fn edge<const N: usize>(
     reconstructed: &[u8],
     stride: usize,
@@ -491,13 +508,14 @@ fn edge<const N: usize>(
     let mut top = [127; N];
     let mut left = [129; N];
     if y > 0 {
-        for (i, value) in top.iter_mut().enumerate() {
-            *value = reconstructed[(y - 1) * stride + x + i];
-        }
+        let start = (y - 1) * stride + x;
+        top.copy_from_slice(&reconstructed[start..start + N]);
     }
     if x > 0 {
-        for (i, value) in left.iter_mut().enumerate() {
-            *value = reconstructed[(y + i) * stride + x - 1];
+        let mut offset = y * stride + x - 1;
+        for value in left.iter_mut() {
+            *value = reconstructed[offset];
+            offset += stride;
         }
     }
     let corner = if x == 0 && y == 0 {
@@ -836,13 +854,12 @@ impl CoeffContexts {
     }
 }
 impl Macroblock {
+    #[inline]
     fn skip(&self) -> bool {
-        self.y
-            .iter()
-            .chain(&self.u)
-            .chain(&self.v)
-            .all(|v| v.iter().all(|&c| c == 0))
-            && self.y2.iter().all(|&c| c == 0)
+        all_zero_16(&self.y2)
+            && self.y.iter().all(all_zero_16)
+            && self.u.iter().all(all_zero_16)
+            && self.v.iter().all(all_zero_16)
     }
 }
 
@@ -1142,10 +1159,7 @@ fn estimated_block_rate(
     let mut token = RateCounter::default();
     write_macroblock(
         &mut header,
-        &mut ModelSink {
-            inner: &mut token,
-            model: Some(model),
-        },
+        &mut ModelSink::new(&mut token, Some(model)),
         contexts,
         above_modes,
         left_modes,
@@ -1405,16 +1419,16 @@ fn reconstruct_i16(
     for by in 0..4 {
         for bx in 0..4 {
             let index = by * 4 + bx;
-            let mut dequantized = ac_quant::dequantize_block(&block.y[index], y_steps);
-            dequantized[0] = i32::from(dc[index]);
-            let inverse = transform::inverse(&dequantized);
-            for row in 0..4 {
-                for col in 0..4 {
-                    let local = (by * 4 + row) * 16 + bx * 4 + col;
-                    tile[local] =
-                        clamp(i32::from(predicted[local]) + i32::from(inverse[row * 4 + col]));
-                }
-            }
+            let pred = prediction_patch::<16, 256>(predicted, bx, by);
+            let coeffs = &block.y[index];
+            let patch = if coeffs[1..] == [0; 15] {
+                transform::add_dc_patch(&pred, ((i32::from(dc[index]) + 4) >> 3) as i16)
+            } else {
+                let mut dequantized = ac_quant::dequantize_block(coeffs, y_steps);
+                dequantized[0] = i32::from(dc[index]);
+                transform::inverse_add_patch(&dequantized, &pred)
+            };
+            store_patch::<16, 256>(&mut tile, bx, by, &patch);
         }
     }
     LumaCandidate {
@@ -1439,8 +1453,13 @@ fn i4_edge(
     let mut left = [129u8; 4];
     if by == 0 {
         if my > 0 {
-            for i in 0..8 {
-                top[i] = global[(y - 1) * stride + (x + i).min(stride - 1)];
+            let start = (y - 1) * stride + x;
+            if x + 8 <= stride {
+                top.copy_from_slice(&global[start..start + 8]);
+            } else {
+                for i in 0..8 {
+                    top[i] = global[(y - 1) * stride + (x + i).min(stride - 1)];
+                }
             }
         }
     } else {
@@ -1494,6 +1513,7 @@ struct I4ModeChoice {
     mode: u8,
     mode_cost: u64,
     token_rate: u64,
+    distortion: u64,
     score: u64,
 }
 
@@ -1740,6 +1760,7 @@ fn make_i4_with_pruning<const PRUNE: bool>(
                         mode,
                         mode_cost,
                         token_rate,
+                        distortion,
                         score,
                     });
                 }
@@ -1748,7 +1769,7 @@ fn make_i4_with_pruning<const PRUNE: bool>(
             let mut coeff = best.coefficients;
             let mut patch = best.patch;
             let mut score = best.score;
-            let mut distortion = transform::patch_ssd(&pixels, &patch);
+            let mut distortion = best.distortion;
             if i4_ac_tail_rdo {
                 let context = usize::from(local_above[bx]) + usize::from(local_left[by]);
                 let choice = choose_i4_selected_ac_neighbor(
@@ -1774,7 +1795,7 @@ fn make_i4_with_pruning<const PRUNE: bool>(
             block.y[index] = coeff;
             block.b_modes[index] = best.mode;
             store_patch::<16, 256>(&mut tile, bx, by, &patch);
-            let nonzero = coeff.iter().any(|&c| c != 0);
+            let nonzero = !all_zero_16(&coeff);
             local_above[bx] = nonzero;
             local_left[by] = nonzero;
         }
@@ -1937,9 +1958,9 @@ fn make_uv(
                 let coefficients = match matrix {
                     Some(matrix) => {
                         // Feedback continues using its original DC decision.
-                        let dc =
-                            diffuse_dc_error.then(|| ac_quant::quantize(transformed[0], steps.dc));
-                        matrix.quantize_block(&transformed, dc)
+                        let dc = diffuse_dc_error
+                            .then(|| ac_quant::quantize_fast(transformed[0], steps.dc));
+                        matrix.quantize_transform_block(&transformed, dc)
                     }
                     None => ac_quant::quantize_block(&transformed, steps),
                 };
@@ -1971,7 +1992,7 @@ fn make_uv(
                 }
                 coeffs[index][by * 2 + bx] = coeff;
                 store_patch::<8, 64>(&mut tiles[index], bx, by, &patch);
-                let nonzero = coeff.iter().any(|&coefficient| coefficient != 0);
+                let nonzero = !all_zero_16(&coeff);
                 local_above[bx] = nonzero;
                 local_left[by] = nonzero;
             }
@@ -2263,17 +2284,24 @@ fn refine_selected_uv(
                         let Some(level) = adjacent_level(old, step, direction) else {
                             continue;
                         };
-                        if plane == 0 {
-                            block.u[index][coefficient_index] = level;
+                        let trial_skip = if level != 0 {
+                            false
+                        } else if old == 0 {
+                            baseline_skip
                         } else {
-                            block.v[index][coefficient_index] = level;
-                        }
-                        let trial_skip = block.skip();
-                        if plane == 0 {
-                            block.u[index][coefficient_index] = old;
-                        } else {
-                            block.v[index][coefficient_index] = old;
-                        }
+                            if plane == 0 {
+                                block.u[index][coefficient_index] = level;
+                            } else {
+                                block.v[index][coefficient_index] = level;
+                            }
+                            let skip = block.skip();
+                            if plane == 0 {
+                                block.u[index][coefficient_index] = old;
+                            } else {
+                                block.v[index][coefficient_index] = old;
+                            }
+                            skip
+                        };
                         let mut trial_coefficients = coefficients;
                         trial_coefficients[coefficient_index] = level;
                         let patch = reconstructed_patch(&trial_coefficients, &predictor, steps);
@@ -3844,23 +3872,24 @@ fn analyze_one(
     } else {
         lambda
     };
-    let luma = if luma_policy == 0 {
-        let mut options = Vec::with_capacity(5);
-        for mode in 0..4 {
-            options.push(make_i16(
+    let mut luma_buf: [core::mem::MaybeUninit<LumaCandidate>; 5] =
+        [const { core::mem::MaybeUninit::uninit() }; 5];
+    let luma_len: usize = if luma_policy == 0 {
+        for (mode, slot) in luma_buf.iter_mut().enumerate().take(4) {
+            slot.write(make_i16(
                 source_y,
                 reconstructed_y,
                 padded_w,
                 x,
                 y,
-                mode,
+                mode as u8,
                 y_steps,
                 y2_steps,
                 i16_zero_bin,
                 matrices,
             ));
         }
-        options.push(make_i4(
+        luma_buf[4].write(make_i4(
             source_y,
             reconstructed_y,
             padded_w,
@@ -3875,26 +3904,25 @@ fn analyze_one(
             mixed_y1_ac,
             matrices.map(|matrix| &matrix.y1),
         ));
-        options
+        5
     } else if luma_policy == 1 {
-        (0..4)
-            .map(|mode| {
-                make_i16(
-                    source_y,
-                    reconstructed_y,
-                    padded_w,
-                    x,
-                    y,
-                    mode,
-                    y_steps,
-                    y2_steps,
-                    i16_zero_bin,
-                    matrices,
-                )
-            })
-            .collect()
+        for (mode, slot) in luma_buf.iter_mut().enumerate().take(4) {
+            slot.write(make_i16(
+                source_y,
+                reconstructed_y,
+                padded_w,
+                x,
+                y,
+                mode as u8,
+                y_steps,
+                y2_steps,
+                i16_zero_bin,
+                matrices,
+            ));
+        }
+        4
     } else {
-        vec![make_i4(
+        luma_buf[0].write(make_i4(
             source_y,
             reconstructed_y,
             padded_w,
@@ -3908,8 +3936,13 @@ fn analyze_one(
             mixed_y1_ac,
             mixed_y1_ac,
             matrices.map(|matrix| &matrix.y1),
-        )]
+        ));
+        1
     };
+    // SAFETY: indices `0..luma_len` were initialized in every branch above,
+    // and LumaCandidate is plain Copy/trivial-drop data (no heap ownership).
+    let luma: &[LumaCandidate] =
+        unsafe { core::slice::from_raw_parts(luma_buf.as_ptr().cast(), luma_len) };
     let uv_policy = UvRatePolicy::for_source_class(quality, source_class);
     let uv_width = visible_width.div_ceil(2);
     let uv_height = visible_height.div_ceil(2);
@@ -3959,37 +3992,35 @@ fn analyze_one(
         } else {
             UvDcFeedback::Disabled
         };
-    let uv: Vec<_> = (0..4)
-        .map(|mode| {
-            make_uv(
-                source_u,
-                source_v,
-                reconstructed_u,
-                reconstructed_v,
-                uv_w,
-                mx * 8,
-                my * 8,
-                mode,
-                uv_steps,
-                uv_policy.map(|policy| UvRdo {
-                    contexts: coeff_contexts,
-                    mx,
-                    lambda,
-                    visible_width: uv_width,
-                    visible_height: uv_height,
-                    policy,
-                }),
-                dc_feedback,
-                matrices.map(|matrix| &matrix.uv),
-            )
-        })
-        .collect();
+    let uv: [_; 4] = core::array::from_fn(|mode| {
+        make_uv(
+            source_u,
+            source_v,
+            reconstructed_u,
+            reconstructed_v,
+            uv_w,
+            mx * 8,
+            my * 8,
+            mode as u8,
+            uv_steps,
+            uv_policy.map(|policy| UvRdo {
+                contexts: coeff_contexts,
+                mx,
+                lambda,
+                visible_width: uv_width,
+                visible_height: uv_height,
+                policy,
+            }),
+            dc_feedback,
+            matrices.map(|matrix| &matrix.uv),
+        )
+    });
     let mut best: Option<(u64, usize, usize)> = None;
     let mut best_i16 = None;
     let mut luma_costs = [None; 5];
     let activity_filter_edge = if segments.uses_activity_filter() {
         best_i16_filter_edge(
-            &luma,
+            luma,
             source_y,
             padded_w,
             x,
@@ -4439,22 +4470,34 @@ impl BoolSink for StatsSink<'_> {
 
 struct ModelSink<'a, S> {
     inner: &'a mut S,
-    model: Option<&'a Model>,
+    probs: &'a [u8; 1056],
+}
+
+impl<'a, S: BoolSink> ModelSink<'a, S> {
+    #[inline]
+    fn new(inner: &'a mut S, model: Option<&'a Model>) -> Self {
+        Self {
+            inner,
+            probs: model.map_or(&crate::default_coeff_probs::DEFAULT_COEFF_PROBS, |m| {
+                m.probabilities()
+            }),
+        }
+    }
 }
 
 impl<S: BoolSink> BoolSink for ModelSink<'_, S> {
+    #[inline(always)]
     fn write(&mut self, probability: u8, bit: bool) -> Result<(), EncodeError> {
         self.inner.write(probability, bit)
     }
-    fn write_coeff(&mut self, index: usize, probability: u8, bit: bool) -> Result<(), EncodeError> {
-        debug_assert_eq!(
-            probability,
-            crate::default_coeff_probs::DEFAULT_COEFF_PROBS[index]
-        );
-        self.inner.write(
-            self.model.map_or(probability, |m| m.probabilities()[index]),
-            bit,
-        )
+    #[inline(always)]
+    fn write_coeff(
+        &mut self,
+        index: usize,
+        _probability: u8,
+        bit: bool,
+    ) -> Result<(), EncodeError> {
+        self.inner.write(self.probs[index], bit)
     }
 }
 
@@ -4746,10 +4789,7 @@ fn code_partitions(
             let block = &blocks[my * blocks_x + mx];
             write_macroblock(
                 header,
-                &mut ModelSink {
-                    inner: token,
-                    model,
-                },
+                &mut ModelSink::new(token, model),
                 &mut contexts,
                 &mut above_modes,
                 &mut left_modes,
@@ -6743,10 +6783,10 @@ impl FrameEncoder {
         if counting {
             write_macroblock(
                 &mut self.count_header,
-                &mut ModelSink {
-                    inner: &mut self.count_token,
-                    model: self.model_count_pass.then_some(&self.model),
-                },
+                &mut ModelSink::new(
+                    &mut self.count_token,
+                    self.model_count_pass.then_some(&self.model),
+                ),
                 &mut self.contexts,
                 &mut self.above_modes,
                 &mut self.left_modes,
@@ -6759,10 +6799,10 @@ impl FrameEncoder {
         } else {
             write_macroblock(
                 &mut self.pending_header,
-                &mut ModelSink {
-                    inner: &mut self.pending_token,
-                    model: self.use_model.then_some(&self.model),
-                },
+                &mut ModelSink::new(
+                    &mut self.pending_token,
+                    self.use_model.then_some(&self.model),
+                ),
                 &mut self.contexts,
                 &mut self.above_modes,
                 &mut self.left_modes,
@@ -6926,19 +6966,15 @@ impl FrameEncoder {
         symbols: &mut usize,
         carry_bytes: &mut usize,
     ) -> Result<(), Status> {
-        while *symbols > 0 {
-            let Some((probability, bit)) = ops.next() else {
-                break;
-            };
-            if !writer
-                .write_step(probability, bit, carry_bytes)
-                .map_err(encode_status)?
-            {
-                break;
-            }
-            ops.advance();
-            *symbols -= 1;
+        let slice = ops.pending_slice();
+        if slice.is_empty() || *symbols == 0 {
+            return Ok(());
         }
+        let consumed = writer
+            .write_batch(slice, *symbols, carry_bytes)
+            .map_err(encode_status)?;
+        ops.advance_by(consumed);
+        *symbols -= consumed;
         Ok(())
     }
 
@@ -13778,10 +13814,7 @@ mod tests {
             .unwrap();
         CoeffContexts::new(1)
             .encode_coefficients(
-                &mut ModelSink {
-                    inner: &mut modeled,
-                    model: Some(&Model::new()),
-                },
+                &mut ModelSink::new(&mut modeled, Some(&Model::new())),
                 &block,
                 0,
             )

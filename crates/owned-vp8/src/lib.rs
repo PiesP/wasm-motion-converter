@@ -149,6 +149,102 @@ impl BoolWriter {
         Ok(true)
     }
 
+    /// Fast resumable batch arithmetic coding when no prior symbol/shift/carry is pending.
+    /// Returns the number of ops consumed (<= `max_symbols`). If a carry exceeds
+    /// `carry_byte_budget`, persists exact resumable state and stops cleanly.
+    fn write_batch(
+        &mut self,
+        ops: &[crate::rate::BoolOp],
+        max_symbols: usize,
+        carry_byte_budget: &mut usize,
+    ) -> Result<usize, EncodeError> {
+        if self.finish_started {
+            return Err(EncodeError::InvalidInput);
+        }
+        let count = ops.len().min(max_symbols);
+        let mut i = 0;
+        if self.symbol_pending || self.shift_pending || self.carry_cursor.is_some() {
+            while i < count {
+                let op = ops[i];
+                if !self.write_step(op.probability, op.bit, carry_byte_budget)? {
+                    return Ok(i);
+                }
+                i += 1;
+            }
+            return Ok(i);
+        }
+        let mut range = self.range;
+        let mut bottom = self.bottom;
+        let mut bit_count = self.bit_count;
+        let limit = self.limit;
+        while i < count {
+            let op = ops[i];
+            let probability_of_zero = op.probability;
+            let bit = op.bit;
+            let split = 1 + (((range - 1) * u32::from(probability_of_zero)) >> 8);
+            if bit {
+                bottom = bottom.wrapping_add(split);
+                range -= split;
+            } else {
+                range = split;
+            }
+            while range < 128 {
+                range <<= 1;
+                if bottom & (1 << 31) != 0 {
+                    let mut cursor = self.bytes.len();
+                    loop {
+                        if *carry_byte_budget == 0 {
+                            self.range = range;
+                            self.bottom = bottom;
+                            self.bit_count = bit_count;
+                            self.symbol_pending = true;
+                            self.shift_pending = true;
+                            self.carry_cursor = Some(cursor);
+                            return Ok(i);
+                        }
+                        assert!(cursor > 0, "VP8 arithmetic carry before partition start");
+                        let index = cursor - 1;
+                        *carry_byte_budget -= 1;
+                        if self.bytes[index] == 255 {
+                            self.bytes[index] = 0;
+                            cursor = index;
+                        } else {
+                            self.bytes[index] += 1;
+                            break;
+                        }
+                    }
+                }
+                bottom <<= 1;
+                bit_count -= 1;
+                if bit_count == 0 {
+                    if self.bytes.len() >= limit {
+                        self.range = range;
+                        self.bottom = bottom;
+                        self.bit_count = bit_count;
+                        return Err(EncodeError::OutputLimit);
+                    }
+                    if self.bytes.len() == self.bytes.capacity() {
+                        if let Err(err) = self.bytes.try_reserve(1) {
+                            let _ = err;
+                            self.range = range;
+                            self.bottom = bottom;
+                            self.bit_count = bit_count;
+                            return Err(EncodeError::OutputLimit);
+                        }
+                    }
+                    self.bytes.push((bottom >> 24) as u8);
+                    bottom &= (1 << 24) - 1;
+                    bit_count = 8;
+                }
+            }
+            i += 1;
+        }
+        self.range = range;
+        self.bottom = bottom;
+        self.bit_count = bit_count;
+        Ok(i)
+    }
+
     fn write(&mut self, probability_of_zero: u8, bit: bool) -> Result<(), EncodeError> {
         let mut budget = usize::MAX;
         while !self.write_step(probability_of_zero, bit, &mut budget)? {
@@ -551,6 +647,58 @@ mod tests {
                 expected,
                 "length={length}"
             );
+        }
+    }
+
+    #[test]
+    fn write_batch_matches_write_step_across_carry_budgets_and_chunks() {
+        let mut seed = 0x9e37_79b9u32;
+        let ops: Vec<crate::rate::BoolOp> = (0..4000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Force long 0xFF byte runs periodically to trigger multi-byte carry propagation.
+                let probability = if i % 256 < 64 {
+                    1
+                } else {
+                    [0, 1, 64, 128, 254, 255, (seed >> 16) as u8][i % 7]
+                };
+                let bit = if i % 256 < 64 {
+                    true
+                } else {
+                    seed & 0x8000_0000 != 0
+                };
+                crate::rate::BoolOp { probability, bit }
+            })
+            .collect();
+        let mut reference = BoolWriter::new();
+        for &op in &ops {
+            reference.write(op.probability, op.bit).unwrap();
+        }
+        let expected = reference.finish().unwrap();
+
+        for carry_limit in [1usize, 2, 4] {
+            for chunk in [7usize, 31, 1024] {
+                let mut batched = BoolWriter::new();
+                let mut offset = 0;
+                while offset < ops.len() {
+                    let mut budget = carry_limit;
+                    let consumed = batched
+                        .write_batch(&ops[offset..], chunk, &mut budget)
+                        .unwrap();
+                    offset += consumed;
+                }
+                loop {
+                    let mut budget = carry_limit;
+                    if batched.finish_step(&mut budget).unwrap() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    batched.take_finished().unwrap(),
+                    expected,
+                    "carry_limit={carry_limit} chunk={chunk}"
+                );
+            }
         }
     }
     #[test]

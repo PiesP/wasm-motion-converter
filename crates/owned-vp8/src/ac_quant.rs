@@ -79,10 +79,142 @@ pub(crate) fn dequantize(value: i16, step: i32) -> i32 {
     i32::from(value) * step
 }
 
+const MAX_FAST_STEP: usize = 300;
+const MAX_FAST_DIVIDEND: u64 = 4096 + (MAX_FAST_STEP as u64) / 2;
+
+/// Compute `(multiplier, shift)` such that `((n * multiplier) >> shift) == n / step`
+/// for all `n` in `0..=MAX_FAST_DIVIDEND`.
+const fn make_recip(step: u32) -> (u32, u32) {
+    let mut s = 16u32;
+    loop {
+        let m = (1u64 << s).div_ceil(step as u64);
+        let rem = m * step as u64 - (1u64 << s);
+        if rem * MAX_FAST_DIVIDEND < (1u64 << s) {
+            return (m as u32, s);
+        }
+        s += 1;
+    }
+}
+
+const FAST_RECIP: [(u32, u8, u16); MAX_FAST_STEP + 1] = {
+    let mut table = [(0u32, 0u8, 0u16); MAX_FAST_STEP + 1];
+    let mut step = 1usize;
+    while step <= MAX_FAST_STEP {
+        let (m, s) = make_recip(step as u32);
+        let limit = 32_767u32 / step as u32;
+        let limit = if limit < 2047 { limit } else { 2047 };
+        table[step] = (m, s as u8, limit as u16);
+        step += 1;
+    }
+    table
+};
+
+/// Fast exact division `(mag + step/2) / step` clamped to `min(2047, 32767 / step)`.
+/// Falls back to scalar `quantize` outside `|value| <= 4096` or `step` outside `1..=300`.
+#[inline]
+pub(crate) fn quantize_fast(value: i32, step: i32) -> i16 {
+    debug_assert!(step > 0);
+    let mag = value.unsigned_abs();
+    if mag <= 4096 && step > 0 && step as usize <= MAX_FAST_STEP {
+        let (m, s, limit) = FAST_RECIP[step as usize];
+        let n = mag + (step as u32 >> 1);
+        let q = ((u64::from(n) * u64::from(m)) >> s) as u32;
+        let q = q.min(u32::from(limit)) as i16;
+        return if value < 0 { -q } else { q };
+    }
+    quantize(value, step)
+}
+
 pub(crate) fn quantize_block(coefficients: &[i32; 16], steps: Steps) -> [i16; 16] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if steps.dc > 0
+            && steps.ac > 0
+            && (steps.dc as usize) <= MAX_FAST_STEP
+            && (steps.ac as usize) <= MAX_FAST_STEP
+        {
+            use core::arch::wasm32::{
+                i16x8_extract_lane, i16x8_narrow_i32x4, i32x4, i32x4_abs, i32x4_add, i32x4_lt,
+                i32x4_min, i32x4_neg, i32x4_splat, i64x2_extmul_high_u32x4, i64x2_extmul_low_u32x4,
+                i64x2_shr, u32x4_gt, u32x4_shuffle, v128, v128_any_true, v128_bitselect, v128_or,
+            };
+            let v0 = i32x4(
+                coefficients[0],
+                coefficients[1],
+                coefficients[2],
+                coefficients[3],
+            );
+            let v1 = i32x4(
+                coefficients[4],
+                coefficients[5],
+                coefficients[6],
+                coefficients[7],
+            );
+            let v2 = i32x4(
+                coefficients[8],
+                coefficients[9],
+                coefficients[10],
+                coefficients[11],
+            );
+            let v3 = i32x4(
+                coefficients[12],
+                coefficients[13],
+                coefficients[14],
+                coefficients[15],
+            );
+            let a0 = i32x4_abs(v0);
+            let a1 = i32x4_abs(v1);
+            let a2 = i32x4_abs(v2);
+            let a3 = i32x4_abs(v3);
+            let any_oob = v128_or(v128_or(a0, a1), v128_or(a2, a3));
+            if !v128_any_true(u32x4_gt(any_oob, i32x4_splat(4096))) {
+                let (m_ac, s_ac, lim_ac) = FAST_RECIP[steps.ac as usize];
+                let half_ac = i32x4_splat((steps.ac as u32 >> 1) as i32);
+                let recip_ac = i32x4_splat(m_ac as i32);
+                let limit_ac = i32x4_splat(i32::from(lim_ac));
+                let zero = i32x4_splat(0);
+                let s_ac = u32::from(s_ac);
+                let quant_quad = |val: v128, abs_val: v128| {
+                    let n = i32x4_add(abs_val, half_ac);
+                    let lo = i64x2_shr(i64x2_extmul_low_u32x4(n, recip_ac), s_ac);
+                    let hi = i64x2_shr(i64x2_extmul_high_u32x4(n, recip_ac), s_ac);
+                    let q = u32x4_shuffle::<0, 2, 4, 6>(lo, hi);
+                    let lvl = i32x4_min(q, limit_ac);
+                    v128_bitselect(i32x4_neg(lvl), lvl, i32x4_lt(val, zero))
+                };
+                let q0 = quant_quad(v0, a0);
+                let q1 = quant_quad(v1, a1);
+                let q2 = quant_quad(v2, a2);
+                let q3 = quant_quad(v3, a3);
+                let lo = i16x8_narrow_i32x4(q0, q1);
+                let hi = i16x8_narrow_i32x4(q2, q3);
+                let mut output = [
+                    i16x8_extract_lane::<0>(lo),
+                    i16x8_extract_lane::<1>(lo),
+                    i16x8_extract_lane::<2>(lo),
+                    i16x8_extract_lane::<3>(lo),
+                    i16x8_extract_lane::<4>(lo),
+                    i16x8_extract_lane::<5>(lo),
+                    i16x8_extract_lane::<6>(lo),
+                    i16x8_extract_lane::<7>(lo),
+                    i16x8_extract_lane::<0>(hi),
+                    i16x8_extract_lane::<1>(hi),
+                    i16x8_extract_lane::<2>(hi),
+                    i16x8_extract_lane::<3>(hi),
+                    i16x8_extract_lane::<4>(hi),
+                    i16x8_extract_lane::<5>(hi),
+                    i16x8_extract_lane::<6>(hi),
+                    i16x8_extract_lane::<7>(hi),
+                ];
+                output[0] = quantize_fast(coefficients[0], steps.dc);
+                return output;
+            }
+        }
+    }
     let mut output = [0; 16];
-    for (index, &coefficient) in coefficients.iter().enumerate() {
-        output[index] = quantize(coefficient, if index == 0 { steps.dc } else { steps.ac });
+    output[0] = quantize_fast(coefficients[0], steps.dc);
+    for index in 1..16 {
+        output[index] = quantize_fast(coefficients[index], steps.ac);
     }
     output
 }
@@ -310,6 +442,23 @@ mod tests {
             -level
         } else {
             level
+        }
+    }
+
+    #[test]
+    fn quantize_fast_matches_exact_division_over_all_steps() {
+        for step in 1..=MAX_FAST_STEP as i32 {
+            for value in -4096..=4096 {
+                assert_eq!(
+                    quantize_fast(value, step),
+                    quantize(value, step),
+                    "step={step} value={value}"
+                );
+            }
+            // Also check boundary outside fast domain
+            for value in [-4097, 4097, i32::MIN + 1, i32::MAX] {
+                assert_eq!(quantize_fast(value, step), quantize(value, step));
+            }
         }
     }
 
