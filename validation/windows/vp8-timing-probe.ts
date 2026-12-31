@@ -155,10 +155,20 @@ export function installVp8TimingProbe() {
                 }
                 return status;
               }
-            : key === 'vp8_v2_step' && typeof value === 'function'
+            : (key === 'vp8_v2_step' || key === 'vp8_v2_step_batch') && typeof value === 'function'
               ? (...parameters: unknown[]) => {
                   const status = Reflect.apply(value, exports, parameters) as number;
-                  if (current.epoch !== null) current.stepCalls++;
+                  if (current.epoch !== null) {
+                    const executed =
+                      key === 'vp8_v2_step_batch' &&
+                      typeof exports.vp8_v2_last_batch_steps === 'function'
+                        ? Math.max(
+                            1,
+                            Reflect.apply(exports.vp8_v2_last_batch_steps, exports, []) as number
+                          )
+                        : 1;
+                    current.stepCalls += executed;
+                  }
                   return status;
                 }
               : key === 'vp8_v2_retire' && typeof value === 'function'

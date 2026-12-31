@@ -1119,11 +1119,19 @@ export function instrumentOwnedInstance() {
                 }
                 return status;
               }
-            : key === 'vp8_v2_step' && typeof value === 'function'
+            : (key === 'vp8_v2_step' || key === 'vp8_v2_step_batch') && typeof value === 'function'
               ? (...parameters: unknown[]) => {
-                  state.stepCalls++;
-                  record.stepCalls++;
                   const status = Reflect.apply(value, exported, parameters) as number;
+                  const executed =
+                    key === 'vp8_v2_step_batch' &&
+                    typeof exported.vp8_v2_last_batch_steps === 'function'
+                      ? Math.max(
+                          1,
+                          Reflect.apply(exported.vp8_v2_last_batch_steps, exported, []) as number
+                        )
+                      : 1;
+                  state.stepCalls += executed;
+                  record.stepCalls += executed;
                   record.peakCapacityBytes = Math.max(
                     record.peakCapacityBytes,
                     (exported.memory as WebAssembly.Memory).buffer.byteLength

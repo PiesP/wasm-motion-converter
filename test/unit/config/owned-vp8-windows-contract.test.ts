@@ -726,6 +726,33 @@ describe('owned VP8 Windows product contract', () => {
     });
   });
 
+  it('counts inner executed steps when vp8_v2_step_batch is called', () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    class FakeInstance {
+      exports = {
+        memory,
+        vp8_v2_begin: () => 10,
+        vp8_v2_step: () => 10,
+        vp8_v2_step_batch: () => 11,
+        vp8_v2_last_batch_steps: () => 17,
+      };
+    }
+    vi.stubGlobal('WebAssembly', { Instance: FakeInstance });
+    instrumentOwnedInstance();
+    const instance = new WebAssembly.Instance({} as WebAssembly.Module);
+    const exported = instance.exports as {
+      vp8_v2_begin: () => number;
+      vp8_v2_step_batch: () => number;
+    };
+    expect(exported.vp8_v2_begin()).toBe(10);
+    expect(exported.vp8_v2_step_batch()).toBe(11);
+    expect(Reflect.get(globalThis, '__wmcVp8AbiProbe')).toMatchObject({
+      instances: 1,
+      successfulBeginCalls: 1,
+      stepCalls: 17,
+    });
+  });
+
   it('injects one RuntimeError only after a real step and tracks retirement before a fresh instance', () => {
     const step = vi.fn(() => 10);
     const retire = vi.fn(() => 0);
