@@ -128,6 +128,14 @@ export interface DecodeOptions {
     handoff: FrameMemoryHandoff | undefined,
     presentation: PresentationInterval
   ) => Promise<void>;
+  /** An awaited consumer that takes direct ownership of a selected VideoFrame (e.g. parallel WebP Worker transfer). */
+  onSelectedVideoFrame?: (
+    frame: VideoFrame,
+    durationMs: number,
+    frameNum: number,
+    handoff: FrameMemoryHandoff | undefined,
+    presentation: PresentationInterval
+  ) => Promise<void>;
   width: number;
   height: number;
   /** Source/target FPS ratio for presentation-time selection. */
@@ -273,6 +281,7 @@ async function decode(
     profileCopyPath,
     onFrameAvailable,
     onSelectedGifFrame,
+    onSelectedVideoFrame,
     smartFrameSkip: effectiveSmartSkip = 'off',
     processingFailureSignal,
     stagedCopyLookahead = false,
@@ -1153,6 +1162,29 @@ async function decode(
               discardStagedOutputs ||
               hasProcessingFailure()
             ) {
+              return;
+            }
+
+            if (onSelectedVideoFrame && pressureBeforeCopy && !isAdaptive) {
+              await previousProcessing;
+              enteredOrderedProcessing = true;
+              if (signal?.aborted || discardStagedOutputs || hasProcessingFailure()) return;
+              keptFrameCount++;
+              let delivery: Promise<void>;
+              try {
+                sourceFrameClosed = true;
+                releaseSourceReservation();
+                delivery = onSelectedVideoFrame(
+                  frame,
+                  frameDuration,
+                  frameNum,
+                  targetMemoryHandoff,
+                  presentation
+                );
+              } finally {
+                releaseStagedCopy();
+              }
+              await delivery;
               return;
             }
 

@@ -28,7 +28,7 @@
     "crates/owned-vp8/LICENSE.rfc6386": "39e2241f021af7892bd7d0a13c60a9c61839908eb199fde6f1660a7916cb1cf0",
     "crates/owned-vp8/PATENTS.rfc6386": "fce5d220eab70047a235e4bf6f564c8305f2a66a4f375c436853eafa717aae78",
     "crates/owned-vp8/README.md": "ee7542d1902389f1f8c28a56f54f315eb207ce85984b1c28b72629aac1d91c06",
-    "crates/owned-vp8/src/abi.rs": "79b9c11bba23c0337c6016c4f6c869a28ef6b3d6c990c3c3fbaec2c042ea84f2",
+    "crates/owned-vp8/src/abi.rs": "7e08678ba9bff66fe7b6f7609ac1251dcefeef4c84ba178ee45f40cb1158815f",
     "crates/owned-vp8/src/ac_quant.rs": "f4bd9e1e877ca0d2a4f55404bb927ee3bd9be6ac63fd9c8b6a24826fe978213d",
     "crates/owned-vp8/src/activity.rs": "567c7c46892aac133cdca2c1da7a8063dc3f104005a9ee1ccb792f33d34da82c",
     "crates/owned-vp8/src/bmode_probs.rs": "a5ad7859e6d73b2cc5d983326e3aaa9258abd69da068d9e6da70b026cc4b38ef",
@@ -51,13 +51,13 @@
     "crates/owned-vp8/src/segmentation.rs": "d100694a2e5ed4a4413c8f8b6da7d2861d7daac9cfb4bc9e7e9c2db4b8c19ee9",
     "crates/owned-vp8/src/textured.rs": "671fa8d48022eba00508ab16702a93bb58791967b96b6239735addd09211d28c",
     "crates/owned-vp8/src/transform.rs": "81b5b8ed436cbab52ab27f975f52cde8396539872ed9b50d897d449f2cc73a4f",
-    "scripts/build/build-owned-vp8-wasm.ts": "88e52077360da87e94062a6b5c61d79e8680afe93acb967da3006f620d56db66",
+    "scripts/build/build-owned-vp8-wasm.ts": "688d9f215ed484abb643e1b42088987d77cdaae695f93c3c3e7b727030c255d3",
     "scripts/build/build-gif-scalar-wasm.ts": "83920c77b98f7e163655621013ab5a01e5713f2ef6f0d492262ce1c8ee414f0c"
   },
   "artifact": {
-    "sha256": "0af29a9d084ce5de3663d8ce4abecb8a810aa840e0e64f88d150f54d0cafdc5c",
-    "rawBytes": 310306,
-    "gzipBytes": 111896,
+    "sha256": "36b0babbf796e949a7eaf7486e3e3d3d84dbea033eac73fdc82144192933d4d0",
+    "rawBytes": 311047,
+    "gzipBytes": 113013,
     "gzipMethod": "gzip level 9, mtime 0",
     "initialLinearBytes": 1114112,
     "maxLinearBytes": 201326592

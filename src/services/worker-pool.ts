@@ -18,6 +18,7 @@
 
 import { getErrorMessage } from '@piesp/browser-core/error';
 import { isRecord } from '@piesp/browser-core/util';
+import type { VideoRotation } from '@t/conversion-types';
 import { WEBP_WORKER_MAX_COUNT, WORKER_TIMEOUT_MS } from '@utils/constants';
 import { logger } from '@utils/logger';
 
@@ -32,7 +33,7 @@ import encoderWorkerAsset from './webp-encoder-worker.ts?worker&url';
 
 let encoderWorkerPolicy: ScriptURLPolicy | undefined;
 
-function createEncoderWorker(): Worker {
+export function createEncoderWorker(): Worker {
   const url = new URL(encoderWorkerAsset, import.meta.url);
   const factory = getNativeScriptURLPolicyFactory();
   if (!factory) return createModuleWorker(url);
@@ -56,6 +57,33 @@ export interface EncodeTask {
   width: number;
   height: number;
   quality: number;
+  frame?: undefined;
+}
+
+export interface DirectFrameEncodeTask {
+  id: number;
+  frame: VideoFrame;
+  width: number;
+  height: number;
+  quality: number;
+  rotation?: VideoRotation | undefined;
+  rgbaData?: undefined;
+}
+
+export type PoolEncodeTask = EncodeTask | DirectFrameEncodeTask;
+
+function releaseTaskInput(task: PoolEncodeTask): void {
+  if (task.frame !== undefined) {
+    try {
+      task.frame.close();
+    } catch {
+      // Already closed or detached.
+    }
+    return;
+  }
+  if (task.rgbaData.byteLength > 0) {
+    globalBufferPool.release(task.rgbaData);
+  }
 }
 
 export interface EncodeTaskResult {
@@ -65,7 +93,7 @@ export interface EncodeTaskResult {
 }
 
 interface PendingTask {
-  task: EncodeTask;
+  task: PoolEncodeTask;
   resolve: (result: EncodeTaskResult) => void;
   reject: (error: Error) => void;
   submittedAt: number;
@@ -317,16 +345,16 @@ export class WebpWorkerPool {
    * Each task settles independently. The parallel encoder restores submission
    * order before handing results to the muxer.
    */
-  async encode(task: EncodeTask): Promise<EncodeTaskResult> {
+  async encode(task: PoolEncodeTask): Promise<EncodeTaskResult> {
     if (this.terminated) {
-      globalBufferPool.release(task.rgbaData);
+      releaseTaskInput(task);
       return Promise.reject(new Error('Worker pool has been terminated'));
     }
 
     // If no workers were created (all init attempts failed), reject immediately
     // rather than queuing tasks that will never complete (M5 fix).
     if (this.workers.length === 0) {
-      globalBufferPool.release(task.rgbaData);
+      releaseTaskInput(task);
       return Promise.reject(new Error('Worker pool has no active workers'));
     }
 
@@ -373,21 +401,22 @@ export class WebpWorkerPool {
 
     this.taskTimeouts.set(worker, timeoutHandle);
 
-    // Transfer the entire backing buffer before registering the active task.
-    const { rgbaData } = pending.task;
-    const transferredBuffer = rgbaData.buffer;
+    // Transfer the entire backing buffer or VideoFrame before registering the active task.
+    const { task } = pending;
+    const transferredBuffer = task.frame !== undefined ? undefined : task.rgbaData.buffer;
     try {
-      worker.postMessage(pending.task, [rgbaData.buffer]);
+      if (task.frame !== undefined) {
+        worker.postMessage(task, [task.frame]);
+      } else {
+        worker.postMessage(task, [task.rgbaData.buffer]);
+      }
     } catch (err) {
       // postMessage threw synchronously — clean up and reject
       clearTimeout(timeoutHandle);
       this.taskTimeouts.delete(worker);
-      // The pool owns task buffers once encode() is called. If transfer failed
-      // before detaching the buffer, return it so a failed submission cannot
-      // strand a frame allocation.
-      if (rgbaData.byteLength > 0) {
-        globalBufferPool.release(rgbaData);
-      }
+      // The pool owns task inputs once encode() is called. If transfer failed
+      // before detaching the input, release/close it so it cannot strand.
+      releaseTaskInput(task);
       pending.reject(new Error(getErrorMessage(err)));
       this.releaseWorker(worker);
       return;
@@ -445,7 +474,7 @@ export class WebpWorkerPool {
 
   private rejectQueuedTasks(error: Error): void {
     for (const pending of this.queue) {
-      globalBufferPool.release(pending.task.rgbaData);
+      releaseTaskInput(pending.task);
       pending.reject(error);
     }
     this.queue.length = 0;
@@ -463,7 +492,7 @@ export class WebpWorkerPool {
 
     // Reject all pending tasks
     for (const pending of this.queue) {
-      globalBufferPool.release(pending.task.rgbaData);
+      releaseTaskInput(pending.task);
       pending.reject(new Error('Worker pool terminated'));
     }
     for (const pending of this.activeTasks.values()) {

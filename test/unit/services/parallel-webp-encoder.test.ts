@@ -481,4 +481,40 @@ describe('createStreamingWebpEncoder', () => {
     budget.dispose();
     expect(budget.usage.totalBytes).toBe(0);
   });
+
+  it('transfers direct VideoFrame tasks in order and closes frames when aborted', async () => {
+    const encoder = createStreamingWebpEncoder(createWorkerPool(), 16, 16, 'medium', 2);
+    const frame0 = { close: vi.fn() } as unknown as VideoFrame;
+    await encoder.submitVideoFrame(frame0, timingAt(0), 90);
+    expect(mocks.tasks.get(0)).toMatchObject({
+      id: 0,
+      frame: frame0,
+      width: 16,
+      height: 16,
+      rotation: 90,
+    });
+    mocks.pending.get(0)?.resolve({ id: 0, bitstream: workerBitstream(1) });
+    const output = await encoder.finish(100_000);
+    expect(output.byteLength).toBeGreaterThan(0);
+    expect(frame0.close).not.toHaveBeenCalled();
+
+    const controller = new AbortController();
+    controller.abort(new DOMException('Cancelled', 'AbortError'));
+    const abortedEncoder = createStreamingWebpEncoder(
+      createWorkerPool(),
+      16,
+      16,
+      'medium',
+      1,
+      undefined,
+      undefined,
+      controller.signal
+    );
+    const frame1 = { close: vi.fn() } as unknown as VideoFrame;
+    await expect(abortedEncoder.submitVideoFrame(frame1, timingAt(0))).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(frame1.close).toHaveBeenCalledOnce();
+    abortedEncoder.dispose();
+  });
 });

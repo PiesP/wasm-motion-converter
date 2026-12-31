@@ -571,6 +571,32 @@ async function _runPipelineInner(
                 frameMemoryBudget,
                 processingFailureSignal: streamingEncoder.failureSignal,
                 onFrameDecoded: decodeProgressCb,
+                ...((request.smartFrameSkip ?? 'off') === 'off' && typeof VideoFrame !== 'undefined'
+                  ? {
+                      onSelectedVideoFrame: async (
+                        frame: VideoFrame,
+                        _frameDurationMs: number,
+                        frameNum: number,
+                        memoryHandoff,
+                        timing
+                      ) => {
+                        if (signal?.aborted) {
+                          frame.close();
+                          throw new DOMException('Cancelled', 'AbortError');
+                        }
+                        if (decimationController.shouldSkip(frameNum)) {
+                          frame.close();
+                          return;
+                        }
+                        await streamingEncoder.submitVideoFrame(
+                          frame,
+                          timing,
+                          demuxResult.rotation ?? 0,
+                          memoryHandoff
+                        );
+                      },
+                    }
+                  : {}),
                 onFrameAvailable: async (
                   rgbaData: Uint8Array,
                   _frameDurationMs: number,
