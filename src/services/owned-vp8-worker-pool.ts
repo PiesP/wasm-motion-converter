@@ -116,9 +116,9 @@ export class OwnedVp8WorkerPool {
         accounting: options.broker,
         ...(options.signal ? { signal: options.signal } : {}),
       });
-    } catch {
+    } catch (err) {
       for (let i = 0; i < count; i++) options.broker.releaseWorker(i);
-      return null;
+      throw err;
     }
 
     const factory = options.workerFactory ?? createEncoderWorker;

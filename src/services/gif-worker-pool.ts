@@ -111,7 +111,10 @@ export class GifWorkerPool {
     let module: WebAssembly.Module;
     try {
       module = await (options.precompiledModule ?? compileGifScalarModule(options.signal));
-    } catch {
+    } catch (err) {
+      if (options.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
+      }
       return null;
     }
     if (options.signal?.aborted) return null;
