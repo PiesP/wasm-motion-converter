@@ -582,12 +582,8 @@ test.describe('conversion Worker fallback boundary', () => {
 
       const output = await runContractConversion(page, fallbackContract);
       const attempts = await page.evaluate(() => globalThis.__wmcWorkerConstructionAttempts);
-      if (bootstrapCase.disableNativeWebp) {
-        // A rejected native capability probe selects WASM before creating a pool.
-        expect(attempts).toBe(0);
-      } else {
-        expect(attempts).toBeGreaterThan(0);
-      }
+      // All routes attempt a Worker pool first and fall back cleanly when unavailable.
+      expect(attempts).toBeGreaterThan(0);
       if (bootstrapCase.warning) {
         expect(warnings.some((message) => message.includes(bootstrapCase.warning!))).toBe(true);
       }

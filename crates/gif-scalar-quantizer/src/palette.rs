@@ -29,6 +29,9 @@ pub struct PaletteScratch {
     leaves: [Leaf; MAX_COLORS],
 }
 
+pub(crate) const MOTION_SCRATCH_BYTES: usize = core::mem::size_of::<[[u64; 2]; PREFIX_LEN]>();
+pub(crate) const MOTION_SCRATCH_ALIGN: usize = core::mem::align_of::<u64>();
+
 impl PaletteScratch {
     // The palette has been copied out before LZW starts. The next
     // histogram clears sums and clears high whenever it will read it.
@@ -39,6 +42,10 @@ impl PaletteScratch {
         // every bit pattern and this borrow exclusively owns the sum array.
         let (_, entries, _) = unsafe { self.prefix.sums.as_flattened_mut().align_to_mut::<u16>() };
         (slots, entries)
+    }
+
+    pub(crate) fn motion_output_ptr(&mut self) -> *mut u8 {
+        self.prefix.sums.as_mut_ptr().cast::<u8>()
     }
 
     pub const EMPTY: Self = Self {

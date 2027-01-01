@@ -43,9 +43,9 @@ impl BoolSink for BoolWriter {
 pub(crate) const MAX_BUFFERED_OPS: usize = 8192;
 
 #[derive(Clone, Copy)]
-struct BoolOp {
-    probability: u8,
-    bit: bool,
+pub(crate) struct BoolOp {
+    pub(crate) probability: u8,
+    pub(crate) bit: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<BoolOp>() == 2);
@@ -69,12 +69,22 @@ impl OpBuffer {
         self.cursor < self.ops.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn next(&self) -> Option<(u8, bool)> {
         self.ops.get(self.cursor).map(|op| (op.probability, op.bit))
     }
 
+    #[cfg(test)]
     pub(crate) fn advance(&mut self) {
-        self.cursor += 1;
+        self.advance_by(1);
+    }
+
+    pub(crate) fn pending_slice(&self) -> &[BoolOp] {
+        &self.ops[self.cursor..]
+    }
+
+    pub(crate) fn advance_by(&mut self, count: usize) {
+        self.cursor += count;
         if self.cursor == self.ops.len() {
             self.ops.clear();
             self.cursor = 0;
@@ -157,16 +167,14 @@ impl CountingBoolSink {
 }
 
 impl BoolSink for CountingBoolSink {
+    #[inline(always)]
     fn write(&mut self, probability_of_zero: u8, bit: bool) -> Result<(), EncodeError> {
         let split = 1 + (((self.range - 1) * u32::from(probability_of_zero)) >> 8);
         let range = if bit { self.range - split } else { split };
         // Both partitions are nonempty. Normalize directly into 128..=255.
         let shifts = (range as u8).leading_zeros();
         self.range = range << shifts;
-        self.shifts = self
-            .shifts
-            .checked_add(u64::from(shifts))
-            .ok_or(EncodeError::OutputLimit)?;
+        self.shifts += u64::from(shifts);
         Ok(())
     }
 }

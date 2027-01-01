@@ -880,4 +880,68 @@ describe('owned VP8 conversion-owned host adapter', () => {
       core.OwnedVp8TrapError
     );
   });
+
+  it('uses vp8_v2_reserve_all and vp8_v2_step_batch when exported', async () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 3_072 });
+    const response = new DataView(memory.buffer, 128, 96);
+    const put = (index: number, value: number): void => response.setUint32(index * 4, value, true);
+    const outPtr = 2048;
+    const sampleVp8 = Uint8Array.of(0x30, 0x00, 0x00, 0x9d, 0x01, 0x2a, 16, 0, 16, 0, 0xaa, 0xbb);
+    new Uint8Array(memory.buffer, outPtr, sampleVp8.length).set(sampleVp8);
+    const publish = (status: number, phase: number, len = 0): number => {
+      put(0, 2);
+      put(1, status);
+      put(2, phase);
+      put(3, 1);
+      put(4, 1);
+      put(5, status === 0 && phase === 3 ? 256 : 0);
+      put(6, status === 0 && phase === 3 ? 16 * 16 * 4 : 0);
+      put(7, status === 11 ? outPtr : 0);
+      put(8, status === 11 ? len : 0);
+      put(9, 65_536);
+      put(10, 65_536);
+      put(11, 0);
+      put(18, len);
+      put(19, len);
+      return status;
+    };
+    const reserveStep = vi.fn(() => publish(0, 3));
+    const singleStep = vi.fn(() => publish(11, 5, sampleVp8.length));
+    const reserveAll = vi.fn(() => publish(0, 3));
+    let batchCalls = 0;
+    const stepBatch = vi.fn(() => {
+      batchCalls++;
+      return batchCalls === 1 ? publish(10, 4) : publish(11, 5, sampleVp8.length);
+    });
+    const fakeExports = {
+      memory,
+      vp8_v2_abi_version: () => 2,
+      vp8_v2_request_ptr: () => 64,
+      vp8_v2_response_ptr: () => 128,
+      vp8_v2_plan: () => publish(0, 1),
+      vp8_v2_reserve_step: reserveStep,
+      vp8_v2_reserve_all: reserveAll,
+      vp8_v2_begin: () => publish(10, 4),
+      vp8_v2_step: singleStep,
+      vp8_v2_step_batch: stepBatch,
+      vp8_v2_last_batch_steps: () => 5,
+      vp8_v2_abort: () => publish(9, 0),
+      vp8_v2_release_input: () => publish(0, 0),
+      vp8_v2_release_output: () => publish(0, 0),
+      vp8_v2_retire: () => publish(0, 6),
+    };
+    const instance = { exports: fakeExports } as unknown as WebAssembly.Instance;
+    const encoder = new core.OwnedVp8Encoder(instance, { accounting: accounting() }, 65_536);
+    const seen: Uint8Array[] = [];
+    const stats = await encoder.encode(pixels(), settings(), (bytes) => {
+      seen.push(bytes.slice());
+    });
+    expect(reserveAll).toHaveBeenCalledOnce();
+    expect(reserveStep).not.toHaveBeenCalled();
+    expect(stepBatch).toHaveBeenCalledTimes(2);
+    expect(stepBatch).toHaveBeenCalledWith(1, 1, 64);
+    expect(singleStep).not.toHaveBeenCalled();
+    expect(stats.steps).toBe(10);
+    expect(seen).toEqual([sampleVp8]);
+  });
 });

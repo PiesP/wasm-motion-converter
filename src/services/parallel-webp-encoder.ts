@@ -18,7 +18,7 @@
  * a queue limit and the shared live-frame byte budget.
  */
 
-import type { ProgressCallback } from '@t/conversion-types';
+import type { ProgressCallback, VideoRotation } from '@t/conversion-types';
 import { getCanvasWebpQuality } from '@utils/constants';
 import { logger } from '@utils/logger';
 
@@ -34,7 +34,7 @@ import type { OutputLimitOverrides } from './output-limits';
 import type { PresentationInterval } from './presentation-timing';
 import { StreamingWebpMuxer } from './streaming-webp-encoder';
 import { WebpFrameMemoryLimitError } from './webp-parallel-memory-limit-error';
-import type { EncodeTask, EncodeTaskResult, WebpWorkerPool } from './worker-pool';
+import type { EncodeTaskResult, PoolEncodeTask, WebpWorkerPool } from './worker-pool';
 
 interface FrameEncodeResult {
   bitstream: Uint8Array;
@@ -46,6 +46,12 @@ export interface StreamingWebpEncoder {
   submit: (
     rgbaData: Uint8Array,
     timing: PresentationInterval,
+    memoryHandoff?: FrameMemoryHandoff
+  ) => Promise<void>;
+  submitVideoFrame: (
+    frame: VideoFrame,
+    timing: PresentationInterval,
+    rotation?: VideoRotation,
     memoryHandoff?: FrameMemoryHandoff
   ) => Promise<void>;
   finish: (presentationEndUs: number) => Promise<Uint8Array>;
@@ -182,7 +188,7 @@ export function createStreamingWebpEncoder(
     while (resultBuffer.has(nextExpectedId)) {
       const r = resultBuffer.get(nextExpectedId)!;
       if (r.bitstream.length > 0) {
-        muxer.addPresentationFrame(r.bitstream, r.timing, r.iccProfile ?? null);
+        muxer.addPresentationFrame(r.bitstream, r.timing, r.iccProfile ?? null, true);
       }
       resultBuffer.delete(nextExpectedId);
       const task = outstandingTasks.get(nextExpectedId);
@@ -216,14 +222,16 @@ export function createStreamingWebpEncoder(
     return normalized;
   }
 
-  const submit = async (
-    rgbaData: Uint8Array,
+  const submitTask = async (
+    input:
+      | { kind: 'rgba'; rgbaData: Uint8Array }
+      | { kind: 'frame'; frame: VideoFrame; rotation?: VideoRotation | undefined },
     timing: PresentationInterval,
     memoryHandoff?: FrameMemoryHandoff
   ): Promise<void> => {
     const queueStart = profileOperation ? performance.now() : null;
     let reservation: FrameMemoryReservation | null = null;
-    let poolOwnsPixels = false;
+    let poolOwnsInput = false;
     let admissionAcquired = false;
     try {
       await acquireAdmission();
@@ -244,13 +252,23 @@ export function createStreamingWebpEncoder(
       if (signal?.aborted) signal.throwIfAborted();
 
       const id = submittedCount++;
-      const task: EncodeTask = {
-        id,
-        rgbaData,
-        width,
-        height,
-        quality: qualityF,
-      };
+      const task: PoolEncodeTask =
+        input.kind === 'frame'
+          ? {
+              id,
+              frame: input.frame,
+              width,
+              height,
+              quality: qualityF,
+              ...(input.rotation !== undefined ? { rotation: input.rotation } : {}),
+            }
+          : {
+              id,
+              rgbaData: input.rgbaData,
+              width,
+              height,
+              quality: qualityF,
+            };
       outstandingTasks.set(id, { reservation, state: 'active' });
       if (queueStart !== null)
         profileOperation?.('encoderQueueWait', performance.now() - queueStart);
@@ -320,15 +338,38 @@ export function createStreamingWebpEncoder(
         });
 
       inFlight.add(promise);
-      poolOwnsPixels = true;
+      poolOwnsInput = true;
     } catch (error) {
       reservation?.release();
-      if (!poolOwnsPixels && rgbaData.byteLength > 0) globalBufferPool.release(rgbaData);
+      if (!poolOwnsInput) {
+        if (input.kind === 'frame') {
+          try {
+            input.frame.close();
+          } catch {
+            // Already closed or detached.
+          }
+        } else if (input.rgbaData.byteLength > 0) {
+          globalBufferPool.release(input.rgbaData);
+        }
+      }
       throw error;
     } finally {
       if (admissionAcquired) releaseAdmission();
     }
   };
+
+  const submit = async (
+    rgbaData: Uint8Array,
+    timing: PresentationInterval,
+    memoryHandoff?: FrameMemoryHandoff
+  ): Promise<void> => submitTask({ kind: 'rgba', rgbaData }, timing, memoryHandoff);
+
+  const submitVideoFrame = async (
+    frame: VideoFrame,
+    timing: PresentationInterval,
+    rotation?: VideoRotation,
+    memoryHandoff?: FrameMemoryHandoff
+  ): Promise<void> => submitTask({ kind: 'frame', frame, rotation }, timing, memoryHandoff);
 
   const finishInput = async (presentationEndUs: number): Promise<void> => {
     await awaitWithCancellation(Promise.allSettled([...inFlight]));
@@ -375,6 +416,7 @@ export function createStreamingWebpEncoder(
 
   return {
     submit,
+    submitVideoFrame,
     finish,
     finishBlob,
     failureSignal: failureController.signal,

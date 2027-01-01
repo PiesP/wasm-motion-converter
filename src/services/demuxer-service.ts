@@ -235,6 +235,7 @@ export async function demuxVideo(
       let sourceDurationUs = 0;
       let peakChunkBytes = 0;
       let completed = false;
+      let yieldDeadline = performance.now() + 4;
       try {
         // Keep decode order through the end of the source. A future reference
         // frame may be needed for a visible B-frame before trimEnd.
@@ -284,7 +285,10 @@ export async function demuxVideo(
           totalFrames++;
           sourceDurationUs += Math.max(0, chunk.duration ?? 0);
           yield chunk;
-          if (totalFrames % 50 === 0) await yieldToMain();
+          if (performance.now() >= yieldDeadline) {
+            await yieldToMain();
+            yieldDeadline = performance.now() + 4;
+          }
         }
         completed = true;
       } catch (error) {

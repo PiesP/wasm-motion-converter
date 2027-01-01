@@ -478,4 +478,53 @@ describe('StreamingWebpMuxer', () => {
       expect(muxer.frames).toBe(2);
     });
   });
+
+  describe('takeOwnership and word-wise equality', () => {
+    it('matches borrowed output for full-buffer, subarray, and odd-length frames', async () => {
+      const f0 = dummyBitstream(101, 1);
+      const f1Backing = new Uint8Array(120);
+      f1Backing.set(dummyBitstream(100, 2), 3); // unaligned subarray view
+      const f1 = f1Backing.subarray(3, 103);
+      const f2 = dummyBitstream(99, 3);
+
+      const borrowed = new StreamingWebpMuxer(16, 16);
+      borrowed.addPresentationFrame(f0, { startUs: 0, endUs: 100_000 });
+      borrowed.addPresentationFrame(f1, { startUs: 100_000, endUs: 200_000 });
+      borrowed.addPresentationFrame(f2, { startUs: 200_000, endUs: 300_000 });
+      borrowed.finishPresentation(300_000);
+      const expected = await borrowed.finish();
+
+      const owned = new StreamingWebpMuxer(16, 16);
+      owned.addPresentationFrame(f0, { startUs: 0, endUs: 100_000 }, null, true);
+      owned.addPresentationFrame(f1, { startUs: 100_000, endUs: 200_000 }, null, true);
+      // Mutate subarray backing after addPresentationFrame: must have been copied safely.
+      f1Backing[13] = 0xff;
+      owned.addPresentationFrame(f2, { startUs: 200_000, endUs: 300_000 }, null, true);
+      owned.finishPresentation(300_000);
+      const actual = await owned.finish();
+
+      expect(actual).toEqual(expected);
+    });
+
+    it('coalesces duplicate frames across aligned and unaligned views', async () => {
+      const aligned = dummyBitstream(67, 9);
+      const backing = new Uint8Array(80);
+      backing.set(aligned, 1); // byteOffset = 1 (unaligned)
+      const unalignedDup = backing.subarray(1, 68);
+      const distinct = dummyBitstream(67, 10);
+
+      const muxer = new StreamingWebpMuxer(16, 16);
+      muxer.addPresentationFrame(aligned, { startUs: 0, endUs: 100_000 }, null, true);
+      muxer.addPresentationFrame(unalignedDup, { startUs: 100_000, endUs: 200_000 }, null, true);
+      muxer.addPresentationFrame(distinct, { startUs: 200_000, endUs: 300_000 }, null, true);
+      muxer.finishPresentation(300_000);
+
+      expect(muxer.frames).toBe(2);
+      const output = await muxer.finish();
+      const view = new DataView(output.buffer, output.byteOffset, output.byteLength);
+      const firstDuration = output[64]! | (output[65]! << 8) | (output[66]! << 16);
+      expect(firstDuration).toBe(200);
+      expect(view.getUint32(44 + 28, true)).toBe(67);
+    });
+  });
 });

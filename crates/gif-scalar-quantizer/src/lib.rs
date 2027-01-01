@@ -7,14 +7,16 @@ use core::ptr::addr_of;
 
 mod lzw;
 mod mapper;
+mod motion;
 mod palette;
 
 use lzw::{encode_lzw, LzwError};
 
 use mapper::{map_compact_in_place, map_in_place, CELL_COUNT};
+pub use motion::{compute_motion, motion_output_ptr};
 use palette::{build_palette, PaletteMethod, PaletteScratch};
 
-const PAGE_BYTES: usize = 65_536;
+pub(crate) const PAGE_BYTES: usize = 65_536;
 const MAX_RETAINED_GENERATION: u32 = (i32::MAX as u32) >> 2;
 const BAYER_8X8: [i16; 64] = [
     0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60,
@@ -103,12 +105,17 @@ extern "C" {
 }
 
 #[inline]
-fn input_start() -> usize {
+pub(crate) fn input_start() -> usize {
     // Keep the shipped ABI 3 arena floor. A smaller static image can otherwise
     // admit retained indexes across a page boundary and leave too little room
     // for the main-thread output copy. Larger images still own all their data.
     const ABI3_INPUT_FLOOR: usize = 3_130_768;
     (addr_of!(__heap_base) as usize).max(ABI3_INPUT_FLOOR)
+}
+
+#[inline]
+pub(crate) fn motion_scratch_ptr() -> *mut u8 {
+    unsafe { (*STATE.0.get()).scratch.motion_output_ptr() }
 }
 
 #[no_mangle]

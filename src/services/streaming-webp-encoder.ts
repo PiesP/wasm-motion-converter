@@ -19,6 +19,27 @@ import { OutputLimitError, projectsOverOutputBudget, resolveOutputLimits } from 
 import type { PresentationInterval } from './presentation-timing';
 import { validateVp8Frame } from './webp-bitstream';
 
+const ZERO_PAD_BYTE = new Uint8Array(1);
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  const len = a.length;
+  if (len !== b.length) return false;
+  let i = 0;
+  if (len >= 4 && (a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const words = len >>> 2;
+    const wa = new Uint32Array(a.buffer, a.byteOffset, words);
+    const wb = new Uint32Array(b.buffer, b.byteOffset, words);
+    for (let w = 0; w < words; w++) {
+      if (wa[w] !== wb[w]) return false;
+    }
+    i = words << 2;
+  }
+  for (; i < len; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Streaming animated WebP muxer.
  *
@@ -38,7 +59,7 @@ export class StreamingWebpMuxer {
   // Ordinary image viewers replace holds <=10ms with 100ms. Coalesce dense
   // presentations against absolute PTS instead of stretching every frame.
   private static readonly MIN_PRESENTATION_HOLD_MS = 11;
-  private pending: { bitstream: Uint8Array; startUs: number } | null = null;
+  private pending: { bitstream: Uint8Array<ArrayBuffer>; startUs: number } | null = null;
   private lastPresentationStartUs: number | null = null;
   private static readonly VP8_FOURCC = SHARED_VP8_FOURCC;
   private static readonly VP8X_FOURCC = VP8X_FOURCC;
@@ -83,12 +104,7 @@ export class StreamingWebpMuxer {
     if (this.iccProfile === undefined) return;
     const previous = this.iccProfile;
     if (previous === null && profile === null) return;
-    if (
-      !previous ||
-      !profile ||
-      previous.length !== profile.length ||
-      !profile.every((byte, index) => byte === previous[index])
-    )
+    if (!previous || !profile || !bytesEqual(previous, profile))
       throw new Error('WebP frames have inconsistent ICC profiles');
   }
 
@@ -212,12 +228,20 @@ export class StreamingWebpMuxer {
     }
   }
 
-  /** Copy the borrowed codec view now; finalize its hold at the next source PTS. */
+  /** Copy the borrowed codec view now (or adopt an owned full ArrayBuffer); finalize its hold at the next source PTS. */
   addPresentationFrame(
     bitstream: Uint8Array,
     timing: PresentationInterval,
-    iccProfile: Uint8Array | null = null
+    iccProfile: Uint8Array | null = null,
+    takeOwnership = false
   ): void {
+    const owned = (): Uint8Array<ArrayBuffer> =>
+      takeOwnership &&
+      bitstream.buffer instanceof ArrayBuffer &&
+      bitstream.byteOffset === 0 &&
+      bitstream.byteLength === bitstream.buffer.byteLength
+        ? (bitstream as Uint8Array<ArrayBuffer>)
+        : new Uint8Array(bitstream);
     if (
       !Number.isSafeInteger(timing.startUs) ||
       timing.startUs < 0 ||
@@ -237,24 +261,20 @@ export class StreamingWebpMuxer {
       if (timing.startUs <= previous.startUs)
         throw new RangeError('WebP presentations are out of order');
       // Exact compressed-frame equality is safe only after validating codec and canvas size.
-      if (
-        bitstream.length === previous.bitstream.length &&
-        bitstream.every((byte, index) => byte === previous.bitstream[index])
-      )
-        return;
+      if (bytesEqual(bitstream, previous.bitstream)) return;
       const durationMs = Math.round(timing.startUs / 1000) - Math.round(previous.startUs / 1000);
       if (durationMs < StreamingWebpMuxer.MIN_PRESENTATION_HOLD_MS) {
         // Collapse a too-short earlier scene into the newer scene, keeping the
         // absolute boundary and the latest (including terminal) source image.
         this.reservePending(bitstream, previous.bitstream.length, iccProfile);
-        this.pending = { bitstream: new Uint8Array(bitstream), startUs: previous.startUs };
+        this.pending = { bitstream: owned(), startUs: previous.startUs };
         return;
       }
       this.emitPending(durationMs);
     }
     this.reservePending(bitstream, previous?.bitstream.length ?? 0, iccProfile);
     this.retainProfile(iccProfile);
-    this.pending = { bitstream: new Uint8Array(bitstream), startUs: timing.startUs };
+    this.pending = { bitstream: owned(), startUs: timing.startUs };
   }
 
   /** Round absolute boundaries once, rather than rounding each source duration. */
@@ -368,7 +388,7 @@ export class StreamingWebpMuxer {
   }
 
   /** Write one hold after emitPending checks the full set of continuations. */
-  private appendFrameChunk(bitstream: Uint8Array, durationMs: number): void {
+  private appendFrameChunk(bitstream: Uint8Array<ArrayBuffer>, durationMs: number): void {
     const muxStart = this.profileOperation ? performance.now() : null;
     // RIFF spec requires all chunks to be even-length. When the VP8
     // bitstream is odd-length, a 0x00 pad byte must follow the data.
@@ -380,8 +400,11 @@ export class StreamingWebpMuxer {
 
     this.writeHeader();
 
-    const chunk = new Uint8Array(anmfTotalSize);
-    const view = new DataView(chunk.buffer);
+    // Reuse the owned bitstream buffer without copying it; allocate only the 32-byte header.
+    const header = new Uint8Array(
+      StreamingWebpMuxer.ANMF_HEADER + StreamingWebpMuxer.VP8_CHUNK_OVERHEAD
+    );
+    const view = new DataView(header.buffer);
     let off = 0;
 
     // ANMF header
@@ -391,33 +414,30 @@ export class StreamingWebpMuxer {
     off += 4;
 
     // Frame X, Y (always 0)
-    off = StreamingWebpMuxer.writeUint24(chunk, off, 0);
-    off = StreamingWebpMuxer.writeUint24(chunk, off, 0);
+    off = StreamingWebpMuxer.writeUint24(header, off, 0);
+    off = StreamingWebpMuxer.writeUint24(header, off, 0);
 
     // Frame Width, Height (value - 1 per WebP spec; minimum 1px → value 0)
     // Clamp to ≥1 before subtracting 1 to prevent underflow for 0-dimension edge case.
-    off = StreamingWebpMuxer.writeUint24(chunk, off, Math.max(0, this.width - 1));
-    off = StreamingWebpMuxer.writeUint24(chunk, off, Math.max(0, this.height - 1));
+    off = StreamingWebpMuxer.writeUint24(header, off, Math.max(0, this.width - 1));
+    off = StreamingWebpMuxer.writeUint24(header, off, Math.max(0, this.height - 1));
 
     // Completed presentation holds are split before the 24-bit duration limit.
-    off = StreamingWebpMuxer.writeUint24(chunk, off, durationMs);
+    off = StreamingWebpMuxer.writeUint24(header, off, durationMs);
 
     // Frame Flags
-    chunk[off++] = 0x00;
+    header[off++] = 0x00;
 
-    // VP8 sub-chunk (FourCC + size + data + optional pad byte)
+    // VP8 sub-chunk header (FourCC + size; RIFF sizes exclude alignment padding)
     view.setUint32(off, StreamingWebpMuxer.VP8_FOURCC, false);
     off += 4;
-    // RIFF chunk sizes exclude the optional alignment padding byte.
     view.setUint32(off, bitstream.length, true);
-    off += 4;
-    chunk.set(bitstream, off);
-    if (needsPadding) {
-      chunk[off + bitstream.length] = 0x00;
-    }
 
-    this.chunks.push(chunk);
-    this.currentOffset += chunk.length;
+    this.chunks.push(header, bitstream);
+    if (needsPadding) {
+      this.chunks.push(ZERO_PAD_BYTE);
+    }
+    this.currentOffset += anmfTotalSize;
     this.totalFrameBytes += paddedBitstreamLen;
     this.frameCount++;
     this.emittedMs += durationMs;

@@ -30,7 +30,9 @@ import {
   estimateSerialGifCanvasTargetBytes,
   type CpuPixelFormat,
 } from './frame-memory';
+import { tryComputeMotionSignatureWasm, type MotionSignature } from './motion-simd';
 import { OwnedVp8MemoryAdmissionError } from './owned-vp8-memory-admission-error';
+export type { MotionSignature };
 
 function isMemoryAdmissionError(error: unknown): boolean {
   return (
@@ -193,13 +195,19 @@ const NATIVE_COPY_STRATEGIES: readonly Exclude<FrameCopyStrategy, 'canvas'>[] = 
   'BGRX',
 ];
 
+export interface CopyFrameOptions {
+  directCanvasScale?: boolean | undefined;
+  skipAlphaNormalization?: boolean | undefined;
+}
+
 export async function copyFrameToPixels(
   frame: VideoFrame,
   width: number,
   height: number,
   ctx: FrameProcessingContext,
   pixelFormat: CpuPixelFormat,
-  rotation: VideoRotation = 0
+  rotation: VideoRotation = 0,
+  options?: CopyFrameOptions
 ): Promise<Uint8Array> {
   const srcW = frame.codedWidth ?? frame.displayWidth;
   const srcH = frame.codedHeight ?? frame.displayHeight;
@@ -210,7 +218,14 @@ export async function copyFrameToPixels(
     const cachedStrategy = ctx.copyPath;
     if (cachedStrategy) {
       try {
-        return await copyFrameNative(frame, width, height, cachedStrategy, pixelFormat);
+        return await copyFrameNative(
+          frame,
+          width,
+          height,
+          cachedStrategy,
+          pixelFormat,
+          options?.skipAlphaNormalization
+        );
       } catch (error) {
         if (isMemoryAdmissionError(error)) throw error;
         ctx.copyPath = null;
@@ -220,7 +235,14 @@ export async function copyFrameToPixels(
     for (const strategy of NATIVE_COPY_STRATEGIES) {
       if (strategy === cachedStrategy) continue;
       try {
-        const result = await copyFrameNative(frame, width, height, strategy, pixelFormat);
+        const result = await copyFrameNative(
+          frame,
+          width,
+          height,
+          strategy,
+          pixelFormat,
+          options?.skipAlphaNormalization
+        );
         ctx.copyPath = strategy;
         return result;
       } catch (error) {
@@ -229,7 +251,7 @@ export async function copyFrameToPixels(
       }
     }
   }
-  const pixels = await copyFrameCanvas(frame, width, height, pixelFormat, rotation);
+  const pixels = await copyFrameCanvas(frame, width, height, pixelFormat, rotation, options);
   ctx.copyPath = 'canvas';
   return pixels;
 }
@@ -239,7 +261,8 @@ async function copyFrameNative(
   width: number,
   height: number,
   strategy: Exclude<FrameCopyStrategy, 'canvas'>,
-  pixelFormat: CpuPixelFormat
+  pixelFormat: CpuPixelFormat,
+  skipAlphaNormalization = false
 ): Promise<Uint8Array> {
   const validBytes = width * height * 4;
   const size = frame.allocationSize({
@@ -259,7 +282,7 @@ async function copyFrameNative(
       format: strategy,
     });
     if (pixelFormat === 'rgba') {
-      normalizeOpaqueRgba(buffer, width, height, strategy);
+      normalizeOpaqueRgba(buffer, width, height, strategy, skipAlphaNormalization);
       return buffer;
     }
     const rgb = convertRGBAToRGB(buffer, width, height, strategy);
@@ -277,10 +300,12 @@ function normalizeOpaqueRgba(
   buffer: Uint8Array,
   width: number,
   height: number,
-  strategy: Exclude<FrameCopyStrategy, 'canvas'>
+  strategy: Exclude<FrameCopyStrategy, 'canvas'>,
+  skipAlphaNormalization = false
 ): void {
-  const pixels = width * height;
   const swapsRedAndBlue = strategy === 'BGRA' || strategy === 'BGRX';
+  if (skipAlphaNormalization && !swapsRedAndBlue) return;
+  const pixels = width * height;
   if (
     IS_LITTLE_ENDIAN &&
     pixels > 0 &&
@@ -289,10 +314,11 @@ function normalizeOpaqueRgba(
   ) {
     const words = new Uint32Array(buffer.buffer, buffer.byteOffset, pixels);
     if (swapsRedAndBlue) {
+      const alphaMask = skipAlphaNormalization ? 0 : 0xff00_0000;
       for (let index = 0; index < pixels; index++) {
         const value = words[index]!;
         words[index] =
-          0xff00_0000 |
+          (skipAlphaNormalization ? value & 0xff00_0000 : alphaMask) |
           (value & 0x0000_ff00) |
           ((value & 0x0000_00ff) << 16) |
           ((value >>> 16) & 0x0000_00ff);
@@ -311,7 +337,7 @@ function normalizeOpaqueRgba(
       buffer[offset] = buffer[offset + 2]!;
       buffer[offset + 2] = blue;
     }
-    buffer[offset + 3] = 255;
+    if (!skipAlphaNormalization) buffer[offset + 3] = 255;
   }
 }
 
@@ -356,21 +382,29 @@ async function copyFrameCanvas(
   width: number,
   height: number,
   pixelFormat: CpuPixelFormat,
-  rotation: VideoRotation
+  rotation: VideoRotation,
+  options?: CopyFrameOptions
 ): Promise<Uint8Array> {
   const { ctx } = getOrCreateCanvas(width, height);
+  const skipAlpha = options?.skipAlphaNormalization === true;
 
   // Clear canvas before drawing (reuses same canvas across frames)
   if (rotation !== 0) ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, width, height);
 
-  // Try GPU-accelerated scaling via createImageBitmap first.
-  // Falls back to canvas drawImage on failure (e.g., exotic codecs, old browsers).
+  // Try GPU-accelerated scaling via createImageBitmap first, unless the caller
+  // requests direct Canvas scaling (faster on Chromium software readback paths).
   if (rotation === 0) {
     if (frame.displayWidth === width && frame.displayHeight === height) {
       ctx.drawImage(frame, 0, 0);
       const imageData = ctx.getImageData(0, 0, width, height);
-      return convertImageData(imageData, width, height, pixelFormat);
+      return convertImageData(imageData, width, height, pixelFormat, skipAlpha);
+    }
+
+    if (options?.directCanvasScale === true) {
+      ctx.drawImage(frame, 0, 0, width, height);
+      const imageData = ctx.getImageData(0, 0, width, height);
+      return convertImageData(imageData, width, height, pixelFormat, skipAlpha);
     }
 
     try {
@@ -385,7 +419,7 @@ async function copyFrameCanvas(
         bitmap.close();
       }
       const imageData = ctx.getImageData(0, 0, width, height);
-      return convertImageData(imageData, width, height, pixelFormat);
+      return convertImageData(imageData, width, height, pixelFormat, skipAlpha);
     } catch (error) {
       if (isMemoryAdmissionError(error)) throw error;
       // Fallback: canvas drawImage with source→dest rect scaling
@@ -413,14 +447,15 @@ async function copyFrameCanvas(
   }
 
   const imageData = ctx.getImageData(0, 0, width, height);
-  return convertImageData(imageData, width, height, pixelFormat);
+  return convertImageData(imageData, width, height, pixelFormat, skipAlpha);
 }
 
 function convertImageData(
   imageData: ImageData,
   width: number,
   height: number,
-  pixelFormat: CpuPixelFormat
+  pixelFormat: CpuPixelFormat,
+  skipAlphaNormalization = false
 ): Uint8Array {
   const validBytes = width * height * 4;
   if (imageData.data.byteLength < validBytes) {
@@ -434,6 +469,7 @@ function convertImageData(
     validBytes
   );
   if (pixelFormat === 'rgb') return convertRGBAToRGB(rgba, width, height, 'RGBA');
+  if (skipAlphaNormalization) return rgba;
   if (IS_LITTLE_ENDIAN && validBytes > 0 && rgba.byteOffset % Uint32Array.BYTES_PER_ELEMENT === 0) {
     const words = new Uint32Array(rgba.buffer, rgba.byteOffset, validBytes >>> 2);
     for (let index = 0; index < words.length; index++) words[index] = words[index]! | 0xff00_0000;
@@ -590,18 +626,6 @@ export const MOTION_SIGNATURE_PEAK_BYTES =
  * This is an approximation: different images can have equal tile statistics,
  * including rearrangements that preserve all first moments and color extrema.
  */
-export interface MotionSignature {
-  readonly width: number;
-  readonly height: number;
-  readonly means: Uint8Array;
-  readonly colorSums: Uint32Array;
-  readonly minima: Uint8Array;
-  readonly maxima: Uint8Array;
-  readonly counts: Uint32Array;
-  readonly horizontalMoments: Float64Array;
-  readonly verticalMoments: Float64Array;
-}
-
 export interface MotionComparison {
   /** Area-weighted mean of RGB tile differences, in the 0–255 range. */
   readonly globalDistance: number;
@@ -627,6 +651,9 @@ export function computeMotionSignature(
   ) {
     throw new RangeError('Invalid motion signature frame dimensions or pixels');
   }
+
+  const wasmSignature = tryComputeMotionSignatureWasm(pixelData, width, height, pixelStride);
+  if (wasmSignature) return wasmSignature;
 
   const sums = new Uint32Array(MOTION_TILE_COUNT * MOTION_CHANNELS);
   const counts = new Uint32Array(MOTION_TILE_COUNT);

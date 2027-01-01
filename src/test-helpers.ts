@@ -509,6 +509,8 @@ const cancelOwnedVp8AfterStep = async (
     vp8_v2_abi_version(): number;
     vp8_v2_response_ptr(): number;
     vp8_v2_step(generation: number, frame: number): number;
+    vp8_v2_step_batch?(generation: number, frame: number, maxSteps: number): number;
+    vp8_v2_last_batch_steps?(): number;
   };
   const abiVersion = api.vp8_v2_abi_version();
   const controller = new AbortController();
@@ -557,9 +559,11 @@ const cancelOwnedVp8AfterStep = async (
     return { stage, done, total };
   };
   // WASM export properties are immutable; copy values before wrapping one real call.
+  let lastStepUsedBatch = false;
   const wrappedExports = {
     ...instance.exports,
     vp8_v2_step(generation: number, frame: number): number {
+      lastStepUsedBatch = false;
       const before = cancelTask === undefined ? readResponse(generation, frame) : undefined;
       const status = api.vp8_v2_step(generation, frame);
       realSteps++;
@@ -583,6 +587,24 @@ const cancelOwnedVp8AfterStep = async (
         });
       }
       return status;
+    },
+    vp8_v2_step_batch(generation: number, frame: number, maxSteps: number): number {
+      if (cancelTask === undefined) {
+        lastStepUsedBatch = false;
+        return wrappedExports.vp8_v2_step(generation, frame);
+      }
+      lastStepUsedBatch = true;
+      const status = api.vp8_v2_step_batch!(generation, frame, maxSteps);
+      realSteps +=
+        typeof api.vp8_v2_last_batch_steps === 'function'
+          ? Math.max(1, api.vp8_v2_last_batch_steps())
+          : 1;
+      return status;
+    },
+    vp8_v2_last_batch_steps(): number {
+      return lastStepUsedBatch && typeof api.vp8_v2_last_batch_steps === 'function'
+        ? api.vp8_v2_last_batch_steps()
+        : 1;
     },
   };
   const wrappedInstance = new Proxy(instance, {

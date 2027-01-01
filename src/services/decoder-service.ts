@@ -67,6 +67,7 @@ import {
   MOTION_SIGNATURE_PEAK_BYTES,
   type MotionSignature,
 } from './frame-utils';
+import { prepareMotionSimd, releaseMotionSimd } from './motion-simd';
 import { OwnedVp8MemoryAdmissionError } from './owned-vp8-core';
 import { createPresentationSampler, type PresentationInterval } from './presentation-timing';
 import { WebpFrameMemoryLimitError } from './webp-parallel-memory-limit-error';
@@ -128,6 +129,14 @@ export interface DecodeOptions {
     handoff: FrameMemoryHandoff | undefined,
     presentation: PresentationInterval
   ) => Promise<void>;
+  /** An awaited consumer that takes direct ownership of a selected VideoFrame (e.g. parallel WebP Worker transfer). */
+  onSelectedVideoFrame?: (
+    frame: VideoFrame,
+    durationMs: number,
+    frameNum: number,
+    handoff: FrameMemoryHandoff | undefined,
+    presentation: PresentationInterval
+  ) => Promise<void>;
   width: number;
   height: number;
   /** Source/target FPS ratio for presentation-time selection. */
@@ -178,6 +187,10 @@ export interface DecodeOptions {
   processingFailureSignal?: AbortSignal | undefined;
   /** Allow one ordered CPU pixel copy to overlap a slow downstream delivery. */
   stagedCopyLookahead?: boolean | undefined;
+  /** Bypass createImageBitmap when scaling through OffscreenCanvas. */
+  directCanvasScale?: boolean | undefined;
+  /** Skip forcing alpha to 255 for consumers that ignore the alpha channel (e.g. GIF). */
+  skipAlphaNormalization?: boolean | undefined;
   /** GIF admitted a serial half-scale decode and two bounded native source owners. */
   paddedGifSource?:
     | {
@@ -269,9 +282,12 @@ async function decode(
     profileCopyPath,
     onFrameAvailable,
     onSelectedGifFrame,
+    onSelectedVideoFrame,
     smartFrameSkip: effectiveSmartSkip = 'off',
     processingFailureSignal,
     stagedCopyLookahead = false,
+    directCanvasScale = false,
+    skipAlphaNormalization = false,
     paddedGifSource,
     frameMemoryBudget,
     maxInputChunks,
@@ -294,6 +310,7 @@ async function decode(
 
   // ── Smart frame skip state (continued) ──
   const isAdaptive = skipThreshold === -2;
+  let motionSimdPrepared = false;
   const sourceFps =
     Number.isFinite(demux.framerate) && demux.framerate > 0
       ? Math.max(1, Math.min(demux.framerate, FPS_CLAMP_MAX))
@@ -694,6 +711,10 @@ async function decode(
     encodedChunkReservations.clear();
     retainedEncodedChunkBytes = 0;
     outstandingEncodedChunks = 0;
+    if (motionSimdPrepared) {
+      motionSimdPrepared = false;
+      releaseMotionSimd();
+    }
     return primaryFailure ?? cleanupFailure;
   };
 
@@ -1150,6 +1171,29 @@ async function decode(
               return;
             }
 
+            if (onSelectedVideoFrame && pressureBeforeCopy && !isAdaptive) {
+              await previousProcessing;
+              enteredOrderedProcessing = true;
+              if (signal?.aborted || discardStagedOutputs || hasProcessingFailure()) return;
+              keptFrameCount++;
+              let delivery: Promise<void>;
+              try {
+                sourceFrameClosed = true;
+                releaseSourceReservation();
+                delivery = onSelectedVideoFrame(
+                  frame,
+                  frameDuration,
+                  frameNum,
+                  targetMemoryHandoff,
+                  presentation
+                );
+              } finally {
+                releaseStagedCopy();
+              }
+              await delivery;
+              return;
+            }
+
             if (
               onSelectedGifFrame &&
               pressureBeforeCopy &&
@@ -1168,7 +1212,10 @@ async function decode(
                   const start = profileOperation ? performance.now() : null;
                   let pixels: Uint8Array | undefined;
                   try {
-                    pixels = await copyFrameToPixels(frame, width, height, frameCtx, 'rgba');
+                    pixels = await copyFrameToPixels(frame, width, height, frameCtx, 'rgba', 0, {
+                      directCanvasScale,
+                      skipAlphaNormalization,
+                    });
                     return pixels;
                   } finally {
                     try {
@@ -1204,7 +1251,8 @@ async function decode(
                 height,
                 frameCtx,
                 pixelFormat,
-                demux.rotation ?? 0
+                demux.rotation ?? 0,
+                { directCanvasScale, skipAlphaNormalization }
               );
             } finally {
               if (pixelCopyStart !== null) {
@@ -1606,6 +1654,9 @@ async function decode(
   try {
     if (motionMemoryBytes > 0 && frameMemoryBudget) {
       motionMemoryReservation = frameMemoryBudget.reserveAnalysis(motionMemoryBytes);
+    }
+    if (effectiveSmartSkip !== 'off') {
+      motionSimdPrepared = await prepareMotionSimd(signal);
     }
     decoder = new VideoDecoder(decoderInit);
     decoder.configure(activeConfig);

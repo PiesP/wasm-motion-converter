@@ -28,7 +28,14 @@ import { createDynamicDecimationController } from './dynamic-decimation-controll
 import type { BaseEncoderOptions } from './encoder-common';
 import { planHalfScaleGifSource } from './frame-utils';
 import { OwnedGifWriter } from './gif-owned-writer';
+import {
+  compactIndexedPalette,
+  gifColorDepth,
+  remapToGifGlobalPalette,
+  sameExpandedGifPixels,
+} from './gif-palette-utils';
 import { createGifScalarQuantizer } from './gif-scalar-wasm';
+import { GifWorkerPool, type GifEncodedWorkerResult } from './gif-worker-pool';
 import {
   OutputLimitError,
   projectsOverOutputBudget,
@@ -78,90 +85,6 @@ function gifTimeCs(presentationUs: number): number {
     throw new RangeError('GIF presentation time exceeds integer range');
   }
   return Math.round(presentationUs / 10_000);
-}
-
-function packedGifColor(color: number[]): number {
-  return ((color[0]! & 255) << 16) | ((color[1]! & 255) << 8) | (color[2]! & 255);
-}
-
-function gifColorDepth(colorCount: number): number {
-  return Math.max(2, Math.ceil(Math.log2(Math.max(2, colorCount))));
-}
-
-/** Preserve each expanded RGB pixel while dropping unused and duplicate entries. */
-function compactIndexedPalette(
-  index: Uint8Array,
-  palette: number[][]
-): {
-  palette: number[][];
-  colorHash: number;
-} {
-  if (palette.length < 1 || palette.length > 256) {
-    throw new RangeError('GIF palette must contain between 1 and 256 colors');
-  }
-  const oldToNew = new Int16Array(palette.length);
-  oldToNew.fill(-1);
-  const colorToNew = new Map<number, number>();
-  const compact: number[][] = [];
-  let colorHash = 0x811c9dc5;
-  for (let pixel = 0; pixel < index.length; pixel++) {
-    const oldIndex = index[pixel]!;
-    const color = palette[oldIndex];
-    if (!color || color.length < 3) throw new RangeError('GIF palette index is invalid');
-    const packed = packedGifColor(color);
-    let newIndex = oldToNew[oldIndex]!;
-    if (newIndex < 0) {
-      newIndex = colorToNew.get(packed) ?? -1;
-      if (newIndex < 0) {
-        newIndex = compact.length;
-        compact.push(color);
-        colorToNew.set(packed, newIndex);
-      }
-      oldToNew[oldIndex] = newIndex;
-    }
-    index[pixel] = newIndex;
-    colorHash = Math.imul(colorHash ^ packed, 0x01000193);
-  }
-  return { palette: compact, colorHash };
-}
-
-/** A hash only filters candidates; every expanded RGB pixel is proven equal. */
-function sameExpandedGifPixels(
-  firstIndex: Uint8Array,
-  firstPalette: number[][],
-  firstHash: number,
-  nextIndex: Uint8Array,
-  nextPalette: number[][],
-  nextHash: number
-): boolean {
-  if (firstHash !== nextHash || firstIndex.length !== nextIndex.length) return false;
-  for (let pixel = 0; pixel < firstIndex.length; pixel++) {
-    if (
-      packedGifColor(firstPalette[firstIndex[pixel]!]!) !==
-      packedGifColor(nextPalette[nextIndex[pixel]!]!)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** Reuse the first emitted frame's global table only at the same LZW depth. */
-function remapToGifGlobalPalette(
-  index: Uint8Array,
-  palette: number[][],
-  globalPalette: number[][]
-): boolean {
-  if (gifColorDepth(globalPalette.length) !== gifColorDepth(palette.length)) return false;
-  const remap = new Uint8Array(palette.length);
-  for (let local = 0; local < palette.length; local++) {
-    const color = packedGifColor(palette[local]!);
-    const global = globalPalette.findIndex((entry) => packedGifColor(entry) === color);
-    if (global < 0) return false;
-    remap[local] = global;
-  }
-  for (let pixel = 0; pixel < index.length; pixel++) index[pixel] = remap[index[pixel]!]!;
-  return true;
 }
 
 /**
@@ -308,7 +231,8 @@ export async function encodeGif(
   );
   // A refused prospective reservation keeps the entire conversion on the
   // existing JS-index route. A failed actual growth remains terminal.
-  const retained = quantizePalette.enableRetained?.(pixelCount) ?? false;
+  let parallelPool: GifWorkerPool | null = null;
+  let retained = false;
 
   let lastPalette: number[][] | null = null;
   let globalPalette: number[][] | null = null;
@@ -337,8 +261,14 @@ export async function encodeGif(
     indexedBytes: number;
     startUs: number;
     startCs: number;
+    compressed?: Uint8Array | undefined;
+    depth?: number | undefined;
+    useGlobalPalette?: boolean | undefined;
   };
   let deferredPredecessor: PendingFrame | null = null;
+  let pendingCompressed: Uint8Array | undefined;
+  let pendingDepth: number | undefined;
+  let pendingUseGlobalPalette: boolean | undefined;
 
   // Dynamic decimation controller — monitors JS heap and skips frames under pressure
   const decimationController = createDynamicDecimationController(opts.decimationMemoryCheck);
@@ -353,7 +283,9 @@ export async function encodeGif(
     indexed: Uint8Array | number,
     delay: number,
     palette: number[][] | null,
-    useGlobalPalette: boolean
+    useGlobalPalette: boolean,
+    precompressed?: Uint8Array,
+    precompressedDepth?: number
   ): void {
     if (
       !Number.isInteger(delay) ||
@@ -364,7 +296,14 @@ export async function encodeGif(
     }
     assertCanWriteOutputFrame();
     const writeStart = opts.profileOperation ? performance.now() : null;
-    if (retained) {
+    if (precompressed && precompressedDepth !== undefined) {
+      encoder.writeCompressedFrame(precompressed, pixelCount, w, h, {
+        ...(useGlobalPalette ? {} : palette ? { palette } : {}),
+        colorDepth: precompressedDepth,
+        delay,
+      });
+      if (!globalPalette && palette) globalPalette = palette;
+    } else if (retained) {
       if (typeof indexed !== 'number') throw new RangeError('Invalid retained GIF frame');
       const paletteLength = quantizePalette.retainedPaletteLength(indexed);
       const localPalette = useGlobalPalette ? undefined : quantizePalette.retainedPalette(indexed);
@@ -434,16 +373,26 @@ export async function encodeGif(
     // This is a representable source interval, established before comparing
     // indexed colors. Duplicate/palette optimization must preserve its timing.
     const establishesGlobalPalette = outputFrames === 0;
-    let useGlobalPalette = retained
-      ? retainedGlobalLength !== 0 && quantizePalette.remapRetainedGlobal(lastIndexedData as number)
-      : globalPalette !== null &&
-        remapToGifGlobalPalette(lastIndexedData as Uint8Array, lastPalette!, globalPalette);
+    let useGlobalPalette = pendingCompressed
+      ? Boolean(pendingUseGlobalPalette)
+      : retained
+        ? retainedGlobalLength !== 0 &&
+          quantizePalette.remapRetainedGlobal(lastIndexedData as number)
+        : globalPalette !== null &&
+          remapToGifGlobalPalette(lastIndexedData as Uint8Array, lastPalette!, globalPalette);
     let remainingCs = endCs - pendingStartCs!;
     while (remainingCs > 0) {
       if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
       let chunkCs = Math.min(remainingCs, GIF_MAX_FRAME_DELAY_CS);
       if (remainingCs - chunkCs === 1) chunkCs--;
-      writeIndexedFrame(lastIndexedData, chunkCs * 10, lastPalette, useGlobalPalette);
+      writeIndexedFrame(
+        lastIndexedData,
+        chunkCs * 10,
+        lastPalette,
+        useGlobalPalette,
+        pendingCompressed,
+        pendingDepth
+      );
       if (sink && encoder.hasSealedSegments) await encoder.drainSegments(persistChunk);
       outputTotalDelay += chunkCs;
       // Only the first source image establishes the global table. A later
@@ -461,6 +410,9 @@ export async function encodeGif(
     lastColorHash = 0;
     pendingStartUs = null;
     pendingStartCs = null;
+    pendingCompressed = undefined;
+    pendingDepth = undefined;
+    pendingUseGlobalPalette = undefined;
   }
 
   async function flushDeferredPredecessor(): Promise<void> {
@@ -472,6 +424,9 @@ export async function encodeGif(
       indexedBytes: lastIndexedBytes,
       startUs: pendingStartUs!,
       startCs: pendingStartCs!,
+      compressed: pendingCompressed,
+      depth: pendingDepth,
+      useGlobalPalette: pendingUseGlobalPalette,
     };
     const predecessor = deferredPredecessor;
     deferredPredecessor = null;
@@ -481,6 +436,9 @@ export async function encodeGif(
     lastIndexedBytes = predecessor.indexedBytes;
     pendingStartUs = predecessor.startUs;
     pendingStartCs = predecessor.startCs;
+    pendingCompressed = predecessor.compressed;
+    pendingDepth = predecessor.depth;
+    pendingUseGlobalPalette = predecessor.useGlobalPalette;
     try {
       await flushPending(successor.startCs);
     } finally {
@@ -490,6 +448,9 @@ export async function encodeGif(
       lastIndexedBytes = successor.indexedBytes;
       pendingStartUs = successor.startUs;
       pendingStartCs = successor.startCs;
+      pendingCompressed = successor.compressed;
+      pendingDepth = successor.depth;
+      pendingUseGlobalPalette = successor.useGlobalPalette;
     }
   }
 
@@ -712,7 +673,163 @@ export async function encodeGif(
     encodeIdx++;
   };
 
+  const consumeOrderedWorkerResult = async (result: GifEncodedWorkerResult): Promise<void> => {
+    const { presentation, frameNum } = result;
+    totalInputFrames = frameNum;
+    const frameStartCs = gifTimeCs(presentation.startUs);
+    if (pendingStartCs !== null && frameStartCs - pendingStartCs < GIF_MIN_FRAME_DELAY_CS) {
+      return;
+    }
+    if (deferredPredecessor) await flushDeferredPredecessor();
+    const projectedEndCs = Math.max(
+      gifTimeCs(presentation.endUs),
+      frameStartCs + GIF_MIN_FRAME_DELAY_CS
+    );
+    const deferPredecessor =
+      lastIndexedData !== null &&
+      firstPendingStartUs !== null &&
+      (outputTotalDelay + projectedEndCs - pendingStartCs!) * 10 -
+        (presentation.endUs - firstPendingStartUs) / 1000 >
+        20;
+    if (!lastIndexedData) assertCanWriteOutputFrame();
+
+    const comparePalette = result.useGlobalPalette
+      ? (parallelPool?.currentGlobalPalette ?? globalPalette ?? result.palette)
+      : result.palette;
+    const lastComparePalette =
+      pendingUseGlobalPalette && (parallelPool?.currentGlobalPalette ?? globalPalette)
+        ? (parallelPool?.currentGlobalPalette ?? globalPalette!)
+        : lastPalette;
+
+    const indexedBytes =
+      result.indexed.buffer instanceof ArrayBuffer
+        ? result.indexed.buffer.byteLength
+        : result.indexed.byteLength;
+    const precedingIndexedBytes = liveIndexedBytes;
+    liveIndexedBytes += indexedBytes;
+    if (
+      lastIndexedData instanceof Uint8Array &&
+      lastComparePalette &&
+      sameExpandedGifPixels(
+        lastIndexedData,
+        lastComparePalette,
+        lastColorHash,
+        result.indexed,
+        comparePalette,
+        result.colorHash
+      )
+    ) {
+      liveIndexedBytes = precedingIndexedBytes;
+    } else {
+      if (lastIndexedData && deferPredecessor) {
+        deferredPredecessor = {
+          indexed: lastIndexedData,
+          palette: lastPalette,
+          colorHash: lastColorHash,
+          indexedBytes: lastIndexedBytes,
+          startUs: pendingStartUs!,
+          startCs: pendingStartCs!,
+          compressed: pendingCompressed,
+          depth: pendingDepth,
+          useGlobalPalette: pendingUseGlobalPalette,
+        };
+      } else if (lastIndexedData) {
+        await flushPending(frameStartCs);
+      }
+      lastIndexedData = result.indexed;
+      lastPalette = result.palette;
+      lastColorHash = result.colorHash;
+      lastIndexedBytes = indexedBytes;
+      pendingStartUs = presentation.startUs;
+      pendingStartCs = frameStartCs;
+      pendingCompressed = result.compressed;
+      pendingDepth = result.depth;
+      pendingUseGlobalPalette = result.useGlobalPalette;
+      firstPendingStartUs ??= presentation.startUs;
+    }
+    wasmCapacity = Math.max(wasmCapacity, result.wasmCapacity);
+
+    opts.onOutputSizeWarning?.(
+      projectsOverOutputBudget(
+        persistedBytes + encoder.outputBytes,
+        outputFrames,
+        outputTotalDelay * 10,
+        clipMs,
+        sink ? (opts.maxOutputBytes ?? Infinity) : outputLimits.maxOutputBytes
+      )
+    );
+    if (opts.onFrameEncoded) {
+      opts.onFrameEncoded(encodeIdx + 1, estimatedTotalFrames);
+    }
+    encodeIdx++;
+  };
+
   try {
+    if (typeof Worker !== 'undefined' && !sourcePlan && estimatedFrames >= 4) {
+      parallelPool = await GifWorkerPool.create({
+        width: w,
+        height: h,
+        estimatedFrames,
+        assertMemory: (additionalBytes) =>
+          assertGifWorkingMemory(encoder.retainedBytes, liveIndexedBytes + additionalBytes),
+        precompiledModule: opts.precompiledModule,
+        onOrderedResult: consumeOrderedWorkerResult,
+        signal,
+      });
+    }
+    if (!parallelPool) {
+      retained = quantizePalette.enableRetained?.(pixelCount) ?? false;
+    }
+    const activeParallelPool = parallelPool;
+    const parallelConsume = activeParallelPool
+      ? async (
+          source: Uint8Array | BorrowedGifFrame,
+          _frameDurationMs: number,
+          frameNum: number,
+          _memoryHandoff: unknown,
+          presentation: PresentationInterval
+        ): Promise<void> => {
+          if (signal?.aborted) {
+            if (source instanceof Uint8Array) globalBufferPool.release(source);
+            else source.release();
+            throw new DOMException('Cancelled', 'AbortError');
+          }
+          const shouldSkip = decimationController.shouldSkip(frameNum);
+          if (shouldSkip) {
+            if (source instanceof Uint8Array) globalBufferPool.release(source);
+            else source.release();
+            return;
+          }
+          if (!(source instanceof Uint8Array)) {
+            const fallback = await source.readFallback();
+            source.release();
+            if (!fallback || fallback.byteLength < exactRgbaBytes) {
+              if (fallback) globalBufferPool.release(fallback);
+              throw new RangeError('Decoded RGBA buffer is too small for the GIF geometry');
+            }
+            await activeParallelPool.submitFrame(
+              fallback,
+              w,
+              h,
+              maxColors,
+              ditherStrength,
+              frameNum,
+              presentation
+            );
+            return;
+          }
+          await activeParallelPool.submitFrame(
+            source,
+            w,
+            h,
+            maxColors,
+            ditherStrength,
+            frameNum,
+            presentation
+          );
+        }
+      : consume;
+
     const reservedSource = sourcePlan;
     // Decode frames with a streaming callback and retain at most two pending indices.
     const {
@@ -757,6 +874,8 @@ export async function encodeGif(
               },
             }),
         pixelFormat: 'rgba',
+        directCanvasScale: true,
+        skipAlphaNormalization: true,
         profileOperation: opts.profileOperation,
         profileCopyPath: opts.profileCopyPath,
         onFrameDecoded: (nativeFrameCount, total) => {
@@ -764,13 +883,18 @@ export async function encodeGif(
           // Forward the decoder's bounded, selection-independent observations.
           opts.onFrameDecoded?.(nativeFrameCount, total);
         },
-        onFrameAvailable: consume,
-        ...(retained && typeof quantizePalette.prepareNative === 'function'
+        onFrameAvailable: parallelConsume,
+        ...(!activeParallelPool && retained && typeof quantizePalette.prepareNative === 'function'
           ? { onSelectedGifFrame: consume }
           : {}),
       },
       signal
     );
+    if (activeParallelPool) {
+      await activeParallelPool.flush();
+      activeParallelPool.retire();
+      parallelPool = null;
+    }
     // The resize canvas remains cached in this realm until pipeline cleanup.
     if (paddedDecodeBytes > 0) paddedDecodeBytes = exactRgbaBytes;
     sourceTotalMs = decodedSourceTotalMs;
@@ -814,6 +938,9 @@ export async function encodeGif(
           lastIndexedBytes = terminalPredecessor.indexedBytes;
           pendingStartUs = terminalPredecessor.startUs;
           pendingStartCs = terminalPredecessor.startCs;
+          pendingCompressed = terminalPredecessor.compressed;
+          pendingDepth = terminalPredecessor.depth;
+          pendingUseGlobalPalette = terminalPredecessor.useGlobalPalette;
           deferredPredecessor = null;
           await flushPending(gifTimeCs(presentationEndUs));
         } else {
@@ -906,6 +1033,7 @@ export async function encodeGif(
 
     return result;
   } finally {
+    parallelPool?.retire();
     lastIndexedData = null;
     liveIndexedBytes = 0;
     comparisonWorkingBytes = 0;

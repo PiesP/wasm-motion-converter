@@ -28,7 +28,7 @@ const root = resolve(import.meta.dirname, '../..');
 const crate = join(root, 'crates/gif-scalar-quantizer');
 const output = join(root, 'src/services/gif-scalar-quantizer.wasm');
 const provenance = join(crate, 'wasm-provenance.json');
-const rustSources = ['lib.rs', 'lzw.rs', 'mapper.rs', 'palette.rs'] as const;
+const rustSources = ['lib.rs', 'lzw.rs', 'mapper.rs', 'motion.rs', 'palette.rs'] as const;
 const sourcePaths = [
   'LICENSE',
   'scripts/build/gifenc-LICENSE.txt',
@@ -137,6 +137,8 @@ function inspectWasm(bytes: Buffer): { sha256: string; rawBytes: number; gzipByt
     ['capture_global_palette', 'function'],
     ['remap_retained_global', 'function'],
     ['lzw_encode_retained', 'function'],
+    ['motion_output_ptr', 'function'],
+    ['compute_motion', 'function'],
   ] as const) {
     if (exports.get(name) !== kind) throw new Error(`GIF scalar WASM missing ${kind} ${name}`);
   }

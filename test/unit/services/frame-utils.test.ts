@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2025-2026 PiesP
 
+import { readFileSync } from 'node:fs';
+
 import { globalBufferPool } from '@services/buffer-pool';
 import {
   clearCanvasCache,
@@ -12,6 +14,7 @@ import {
   resolveConversionDimensions,
   resolveVideoDimensions,
 } from '@services/frame-utils';
+import { installMotionSimdModuleForTest, resetMotionSimdForTest } from '@services/motion-simd';
 import { OwnedVp8MemoryAdmissionError } from '@services/owned-vp8-core';
 import { OwnedVp8MemoryAdmissionError as LeafAdmissionError } from '@services/owned-vp8-memory-admission-error';
 import { FRAME_PIPELINE_MEMORY_BUDGET_BYTES, MAX_FRAME_PIXEL_COUNT } from '@utils/constants';
@@ -736,5 +739,117 @@ describe('convertRGBAToRGB', () => {
     // The zero-byte source satisfies the zero-byte bound; acquire(0) returns
     // a zero-byte buffer rather than a minimum one-byte bucket.
     expect(() => convertRGBAToRGB(rgba, 0, 0, 'RGBA')).not.toThrow();
+  });
+});
+
+describe('GIF copyFrameToPixels fast paths', () => {
+  it('draws scaled frames directly without createImageBitmap and preserves alpha when requested', async () => {
+    const imageData = new Uint8ClampedArray([11, 22, 33, 7, 44, 55, 66, 9]);
+    const context2d = {
+      clearRect: vi.fn(),
+      drawImage: vi.fn(),
+      getImageData: vi.fn(() => ({ data: imageData })),
+    };
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext(): typeof context2d {
+          return context2d;
+        }
+      }
+    );
+    const createBitmap = vi.fn(async () => ({ close: vi.fn() }));
+    vi.stubGlobal('createImageBitmap', createBitmap);
+    const frame = {
+      codedWidth: 4,
+      codedHeight: 4,
+      displayWidth: 4,
+      displayHeight: 4,
+    } as unknown as VideoFrame;
+
+    const rgba = await copyFrameToPixels(frame, 2, 1, { copyPath: null }, 'rgba', 0, {
+      directCanvasScale: true,
+      skipAlphaNormalization: true,
+    });
+
+    expect(createBitmap).not.toHaveBeenCalled();
+    expect(context2d.drawImage).toHaveBeenCalledWith(frame, 0, 0, 2, 1);
+    expect([...rgba]).toEqual([11, 22, 33, 7, 44, 55, 66, 9]);
+  });
+
+  it('skips alpha rewrite on RGBX while still swapping channels on BGRA', async () => {
+    const rgbxFrame = {
+      allocationSize: () => 4,
+      codedHeight: 1,
+      codedWidth: 1,
+      displayHeight: 1,
+      displayWidth: 1,
+      copyTo: async (dest: AllowSharedBufferSource) => {
+        new Uint8Array(ArrayBuffer.isView(dest) ? dest.buffer : dest).set([10, 20, 30, 5]);
+        return [{ offset: 0, stride: 4 }];
+      },
+    } as unknown as VideoFrame;
+    const rgbx = await copyFrameToPixels(rgbxFrame, 1, 1, { copyPath: 'RGBX' }, 'rgba', 0, {
+      skipAlphaNormalization: true,
+    });
+    expect([...rgbx.subarray(0, 4)]).toEqual([10, 20, 30, 5]);
+    globalBufferPool.release(rgbx);
+
+    const bgraFrame = {
+      allocationSize: () => 4,
+      codedHeight: 1,
+      codedWidth: 1,
+      displayHeight: 1,
+      displayWidth: 1,
+      copyTo: async (dest: AllowSharedBufferSource) => {
+        new Uint8Array(ArrayBuffer.isView(dest) ? dest.buffer : dest).set([30, 20, 10, 5]);
+        return [{ offset: 0, stride: 4 }];
+      },
+    } as unknown as VideoFrame;
+    const bgra = await copyFrameToPixels(bgraFrame, 1, 1, { copyPath: 'BGRA' }, 'rgba', 0, {
+      skipAlphaNormalization: true,
+    });
+    expect([...bgra.subarray(0, 4)]).toEqual([10, 20, 30, 5]);
+    globalBufferPool.release(bgra);
+  });
+
+  it('matches JS computeMotionSignature exactly with WASM SIMD128 across sizes, strides, and reuse', () => {
+    const gifWasmBytes = readFileSync(
+      new URL('../../../src/services/gif-scalar-quantizer.wasm', import.meta.url)
+    );
+    const gifWasmModule = new WebAssembly.Module(gifWasmBytes);
+    const cases: Array<{ width: number; height: number; stride: 3 | 4 }> = [
+      { width: 320, height: 240, stride: 4 },
+      { width: 64, height: 48, stride: 4 },
+      { width: 15, height: 17, stride: 4 },
+      { width: 8, height: 8, stride: 4 },
+      { width: 64, height: 48, stride: 3 },
+      { width: 8, height: 8, stride: 3 },
+    ];
+    try {
+      for (const { width, height, stride } of cases) {
+        const pixels = new Uint8Array(width * height * stride);
+        for (let i = 0; i < pixels.length; i++) {
+          pixels[i] = (i * 37 + (i >> 3) * 19 + 13) & 255;
+        }
+        installMotionSimdModuleForTest(null);
+        const jsSig = computeMotionSignature(pixels, width, height, stride);
+
+        installMotionSimdModuleForTest(gifWasmModule);
+        const wasmSig = computeMotionSignature(pixels, width, height, stride);
+
+        expect(wasmSig.width).toBe(jsSig.width);
+        expect(wasmSig.height).toBe(jsSig.height);
+        expect(wasmSig.counts).toEqual(jsSig.counts);
+        expect(wasmSig.colorSums).toEqual(jsSig.colorSums);
+        expect(wasmSig.means).toEqual(jsSig.means);
+        expect(wasmSig.minima).toEqual(jsSig.minima);
+        expect(wasmSig.maxima).toEqual(jsSig.maxima);
+        expect(wasmSig.horizontalMoments).toEqual(jsSig.horizontalMoments);
+        expect(wasmSig.verticalMoments).toEqual(jsSig.verticalMoments);
+      }
+    } finally {
+      resetMotionSimdForTest();
+    }
   });
 });
