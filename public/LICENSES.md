@@ -19,7 +19,7 @@ The sections below identify the shipped code and the separate development oracle
 
     MIT License
 
-    Copyright (c) 2025-2026 PiesP
+    Copyright (c) 2025-2027 PiesP
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal
