@@ -12,7 +12,7 @@
   ],
   "rustflags": "-C link-arg=--export-memory -C target-feature=+simd128,-relaxed-simd",
   "sourceSha256": {
-    "LICENSE": "d4e05c4836d683da7ebd7fc4bf542d811f3896b3244d6a01ca10de1c207567b7",
+    "LICENSE": "d7b2902ba2cde88ecc4a53b0f8041fd2e280f96897bfdfbb362751cc58b99115",
     "scripts/build/gifenc-LICENSE.txt": "47bc590c39d8ccccfc544875a9faebf44bafa828ef20315b396b5d0629f0cfd6",
     "scripts/build/gifenc-pnn-NOTICES.txt": "86d8c6f2ec8f5141a20cc8a1adeee1f4f8ba6f4189847e43236f75d434a7d1bd",
     "crates/gif-scalar-quantizer/Cargo.toml": "df2836de9d79c65386d28cc5b854cb54bd4e2b96785bf1919c8424015671218d",
@@ -27,7 +27,7 @@
     "crates/gif-scalar-quantizer/src/palette.rs": "d335f3edbdf63b9c8ed6f44881b24e834ceabfc226ec610d712d205346ea8038",
     "scripts/build/build-gif-scalar-wasm.ts": "6a68ab5bbaad8376b17d0d2d4f2203e937d94798b0e455ee93b072472aa8372d"
   },
-  "matchingSourceSha256": "ccc1fc793a1049b1de1203912cf6e9d9b2cb2cf3569a752a31b62e3e8a539ab9",
+  "matchingSourceSha256": "4e57f09c415d16ed2ef0ce82e3be054df1d95a7efaca8181092b1a10c069e6cc",
   "artifact": {
     "sha256": "0df2b4b2e13d33d98c6c648966b7ce03b83e7388e82fac78bc5c409020b85047",
     "rawBytes": 46207,
