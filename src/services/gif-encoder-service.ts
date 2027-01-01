@@ -1002,6 +1002,7 @@ export async function encodeGif(
       gifRetainedMappedFrames: retainedMappedFrames,
       gifRetainedImageDataWrites: retained ? outputFrames : 0,
       gifRetainedWasmCapacityBytes: retained ? wasmCapacity : 0,
+      ...(activeParallelPool ? { gifPooledWasmCapacityBytes: wasmCapacity } : {}),
     });
 
     logger.info('encoders', 'GIF encoding complete', {

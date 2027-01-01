@@ -3,6 +3,9 @@ overrides:
   vitest@*: 'catalog:'
   # GHSA-wp8c-jm64-5g84. Remove when the Solid JSX plugin accepts patched parse5.
   "babel-plugin-jsx-dom-expressions@0.40.14>parse5": "catalog:"
+  # CVE-2026-162250..162253 (GHSA-8862-65x6-997w, GHSA-25qv-j4h4-x525, GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234).
+  # Remove when miniflare updates past exact ws@8.23.1.
+  "miniflare@5.20261217.1>ws": "8.23.4"
   # Current Rolldown/Oxc callers do not need this optional fallback; revisit on toolchain updates.
   "@voidzero-dev/vite-plus-core@8.4.5000>esbuild": "-"
 

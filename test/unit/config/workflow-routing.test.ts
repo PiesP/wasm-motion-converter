@@ -994,7 +994,7 @@ describe('Workflow change routing', () => {
         id: routing_runtime
         if: \${{ steps.routing_checkout.outcome == 'success' }}
         continue-on-error: true
-        uses: PiesP/browser-core/automation/actions/setup-project@ad03538c7d1acb701ccb9a8019e99e2408fb2072
+        uses: PiesP/browser-core/automation/actions/setup-project@9d2cf4215fdec2f8938e47b967a66e9e42478703
         with:
           install-dependencies: 'false'
 

@@ -386,6 +386,9 @@ export async function runWorkerPipeline(
         ...(counts.gifRetainedWasmCapacityBytes !== undefined
           ? { gifRetainedWasmCapacityBytes: counts.gifRetainedWasmCapacityBytes }
           : {}),
+        ...(counts.gifPooledWasmCapacityBytes !== undefined
+          ? { gifPooledWasmCapacityBytes: counts.gifPooledWasmCapacityBytes }
+          : {}),
         ...(counts.ownedVp8Frames !== undefined ? { ownedVp8Frames: counts.ownedVp8Frames } : {}),
         ...(counts.ownedVp8Steps !== undefined ? { ownedVp8Steps: counts.ownedVp8Steps } : {}),
         ...(counts.ownedVp8HostTaskYields !== undefined
