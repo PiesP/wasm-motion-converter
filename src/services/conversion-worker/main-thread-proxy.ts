@@ -298,6 +298,7 @@ export async function runPipelineViaWorker(
             gifRetainedMappedFrames: response.gifRetainedMappedFrames,
             gifRetainedImageDataWrites: response.gifRetainedImageDataWrites,
             gifRetainedWasmCapacityBytes: response.gifRetainedWasmCapacityBytes,
+            gifPooledWasmCapacityBytes: response.gifPooledWasmCapacityBytes,
             currentFrame: response.currentFrame,
             totalFrames: response.totalFrames,
             outputFrames: response.outputFrames,

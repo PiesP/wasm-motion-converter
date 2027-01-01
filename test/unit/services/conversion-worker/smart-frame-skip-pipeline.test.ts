@@ -261,6 +261,35 @@ describe('worker pipeline smart frame skip forwarding', () => {
     });
   });
 
+  it('reports pooled GIF capacity with completed encoding progress', async () => {
+    mocks.encodeGif.mockImplementationOnce(async (_demux, options) => {
+      options.onEncodingComplete({
+        decodedFrames: 30,
+        encodedFrames: 8,
+        emittedFrames: 8,
+        gifRetainedMappedFrames: 0,
+        gifRetainedImageDataWrites: 0,
+        gifRetainedWasmCapacityBytes: 0,
+        gifPooledWasmCapacityBytes: 131_072,
+      });
+      return new Blob([Uint8Array.of(1, 2, 3)], { type: 'image/gif' });
+    });
+
+    const postMessage = vi.fn();
+    await runWorkerPipeline(new ArrayBuffer(8), baseOptions, postMessage, 'pooled-request');
+    const progress = postMessage.mock.calls
+      .map(([message]) => message)
+      .filter((message) => message.type === 'progress');
+    expect(progress.at(-1)).toMatchObject({
+      type: 'progress',
+      phase: 'assembling',
+      requestId: 'pooled-request',
+      encodedFrames: 8,
+      gifRetainedWasmCapacityBytes: 0,
+      gifPooledWasmCapacityBytes: 131_072,
+    });
+  });
+
   it('preserves container rotation through worker metadata and output dimensions', async () => {
     mocks.demuxVideo.mockResolvedValueOnce({
       ...demuxResult,

@@ -49,8 +49,14 @@ pass. Failed calibration takes precedence even for identical binaries.
   WASM bytes for the matching asset. VP8 deliberately disables Canvas WebP
   export to exercise the software path. Smart skipping is off, scale is 1,
   quality is medium for GIF and low for WebP. Native download and parsing
-  follow the timer. Instrumented warmups confirm the retained GIF and software
-  VP8 routes. Capacity is WASM linear memory, not total browser or GPU memory.
+  follow the timer. Instrumented warmups require execution evidence for both
+  arms. Worker evidence is matched to a completed conversion request. GIF
+  reports linear memory capacity from the retained path or completed pooled
+  encoding. Software VP8 reports encoded frames, ABI2 steps and peak linear
+  memory capacity. For a page-owned encoder pool, the probe observes
+  successful frame replies from its workers after the conversion click.
+  For serial VP8 on the page, it observes ABI2 begin and step calls directly. Capacity measures WASM linear memory. It
+  excludes other browser and GPU memory.
 
 ## Reading the summary
 

@@ -70,6 +70,7 @@ export type WorkerResponse =
       gifRetainedMappedFrames?: number;
       gifRetainedImageDataWrites?: number;
       gifRetainedWasmCapacityBytes?: number;
+      gifPooledWasmCapacityBytes?: number;
       currentFrame?: number;
       /** Source or output planning denominator; VFR media may differ. */
       totalFrames?: number;

@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import { compare, delay, schedule, type Report } from '../../../validation/performance/analysis';
+import { workerExecutionCapacity } from '../../../validation/performance/browser';
 
 function fixture(replica: number): Report {
   const sample = {
@@ -55,6 +56,58 @@ function fixture(replica: number): Report {
   };
 }
 describe('hosted codec evidence', () => {
+  it('requires completed GIF WASM capacity for either retained or pooled execution', () => {
+    const requestId = 'request';
+    const worker = {
+      completes: [{ requestId }],
+      retainedRoute: { requestId, gifRetainedWasmCapacityBytes: 65_536 },
+      encodingProgress: {
+        requestId,
+        encodedFrames: 2,
+        gifPooledWasmCapacityBytes: 131_072,
+      },
+    };
+    expect(workerExecutionCapacity('gif', worker)).toBe(65_536);
+    const pooled = { ...worker, retainedRoute: null };
+    expect(workerExecutionCapacity('gif', pooled)).toBe(131_072);
+    expect(workerExecutionCapacity('gif', { ...pooled, completes: [] })).toBe(0);
+    for (const invalid of [
+      { requestId: 'different' },
+      { encodedFrames: 0 },
+      { gifPooledWasmCapacityBytes: 512 * 1024 * 1024 + 1 },
+    ]) {
+      expect(
+        workerExecutionCapacity('gif', {
+          ...pooled,
+          encodingProgress: { ...pooled.encodingProgress, ...invalid },
+        })
+      ).toBe(0);
+    }
+  });
+
+  it('requires completed owned VP8 frames and steps in addition to WASM capacity', () => {
+    const requestId = 'request';
+    const worker = {
+      completes: [{ requestId }],
+      retainedRoute: null,
+      encodingProgress: {
+        requestId,
+        ownedVp8Frames: 2,
+        ownedVp8Steps: 4,
+        ownedVp8PeakActualLinearCapacityBytes: 196_608,
+      },
+    };
+    expect(workerExecutionCapacity('vp8', worker)).toBe(196_608);
+    for (const missing of [{ ownedVp8Frames: 0 }, { ownedVp8Steps: 0 }]) {
+      expect(
+        workerExecutionCapacity('vp8', {
+          ...worker,
+          encodingProgress: { ...worker.encodingProgress, ...missing },
+        })
+      ).toBe(0);
+    }
+  });
+
   it('requires independent, complete and byte-matched repetitions', () => {
     const a = fixture(1),
       b = fixture(2);

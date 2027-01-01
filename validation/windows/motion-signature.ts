@@ -272,6 +272,7 @@ type WorkerEvent = {
   url: string;
   starts: { requestId: string; options: Record<string, unknown> }[];
   completes: { requestId: string; outputBytes: number; profile: unknown | null }[];
+  encodingProgress: Record<string, unknown> | null;
   retainedRoute: {
     requestId: string;
     gifRetainedMappedFrames: number;
@@ -291,6 +292,7 @@ type MotionObserver = {
   stopClickMs: number | null;
   idleAfterStopMs: number | null;
   workers: WorkerEvent[];
+  ownedVp8PoolCapacity: number;
   workerConstructionFailures: { url: string; name: string }[];
   onConversionWorkerMessage: ((message: unknown) => void) | null;
   reset: () => void;
@@ -327,7 +329,10 @@ export function assertNoUnexpectedDiagnostics(diagnostic: MotionDiagnostic) {
 }
 
 /** Installed before the application; keeps all measurement events in one page clock. */
-export function installMotionObserver(options?: { forceConversionWorkerFailure?: boolean }) {
+export function installMotionObserver(options?: {
+  forceConversionWorkerFailure?: boolean;
+  ownedVp8PoolCapacityLimit?: number;
+}) {
   const observerOptions = options;
   const observed: MotionObserver = {
     clickMs: null,
@@ -338,6 +343,7 @@ export function installMotionObserver(options?: { forceConversionWorkerFailure?:
     stopClickMs: null,
     idleAfterStopMs: null,
     workers: [],
+    ownedVp8PoolCapacity: 0,
     workerConstructionFailures: [],
     onConversionWorkerMessage: null,
     reset() {
@@ -402,15 +408,50 @@ export function installMotionObserver(options?: { forceConversionWorkerFailure?:
             url: url.href,
             starts: [],
             completes: [],
+            encodingProgress: null,
             retainedRoute: null,
             errors: [],
             terminationCalls: 0,
           }
         : null;
       if (this.entry) observed.workers.push(this.entry);
+      const capacityLimit = observerOptions?.ownedVp8PoolCapacityLimit;
+      if (
+        capacityLimit !== undefined &&
+        url.origin === location.origin &&
+        /^\/assets\/webp-encoder-worker-[\w-]+\.js$/.test(url.pathname)
+      ) {
+        this.addEventListener('message', ({ data }: MessageEvent) => {
+          const capacity = data?.stats?.actualLinearCapacityBytes;
+          const steps = data?.stats?.steps;
+          if (
+            observed.clickMs !== null &&
+            data?.type === 'vp8-encoded' &&
+            data.bitstream instanceof Uint8Array &&
+            data.bitstream.byteLength > 0 &&
+            Number.isSafeInteger(steps) &&
+            steps > 0 &&
+            Number.isSafeInteger(capacity) &&
+            capacity > 0 &&
+            capacity <= capacityLimit
+          ) {
+            observed.ownedVp8PoolCapacity = Math.max(observed.ownedVp8PoolCapacity, capacity);
+          }
+        });
+      }
       this.addEventListener('message', ({ data }: MessageEvent<unknown>) => {
         if (!this.entry || !data || typeof data !== 'object' || !('type' in data)) return;
         if (data.type === 'progress' && 'phase' in data && data.phase === 'assembling') {
+          this.entry.encodingProgress = Object.fromEntries(
+            [
+              'requestId',
+              'encodedFrames',
+              'gifPooledWasmCapacityBytes',
+              'ownedVp8Frames',
+              'ownedVp8Steps',
+              'ownedVp8PeakActualLinearCapacityBytes',
+            ].map((key) => [key, Reflect.get(data, key)])
+          );
           const mapped = Reflect.get(data, 'gifRetainedMappedFrames');
           const writes = Reflect.get(data, 'gifRetainedImageDataWrites');
           const capacity = Reflect.get(data, 'gifRetainedWasmCapacityBytes');

@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { Browser } from '@playwright/test';
 
+import { CONVERSION_MEMORY_BUDGET_BYTES } from '../../src/utils/constants.ts';
 import { parseGifDelaysCs } from '../windows/gif-playback.ts';
 import {
   instrumentOwnedInstance,
@@ -22,6 +23,42 @@ declare global {
   interface Window {
     codecClock: { start: number; ready: number; url: string };
   }
+}
+
+type Completion = {
+  completes: { requestId: string }[];
+  encodingProgress: Record<string, unknown> | null;
+  retainedRoute: { requestId: string; gifRetainedWasmCapacityBytes: number } | null;
+};
+
+export function workerExecutionCapacity(engine: Engine, worker: Completion): number {
+  const progress = worker.encodingProgress;
+  const completedRequest = (requestId: unknown) =>
+    typeof requestId === 'string' &&
+    requestId.length > 0 &&
+    worker.completes.some((completion) => completion.requestId === requestId);
+  const positiveInteger = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+  const boundedCapacity = (value: unknown) =>
+    positiveInteger(value) && value <= CONVERSION_MEMORY_BUDGET_BYTES ? value : 0;
+
+  if (
+    engine === 'gif' &&
+    worker.retainedRoute &&
+    completedRequest(worker.retainedRoute.requestId)
+  ) {
+    const retained = boundedCapacity(worker.retainedRoute.gifRetainedWasmCapacityBytes);
+    if (retained) return retained;
+  }
+
+  if (!progress || !completedRequest(progress.requestId)) return 0;
+  return engine === 'vp8'
+    ? positiveInteger(progress.ownedVp8Frames) && positiveInteger(progress.ownedVp8Steps)
+      ? boundedCapacity(progress.ownedVp8PeakActualLinearCapacityBytes)
+      : 0
+    : positiveInteger(progress.encodedFrames)
+      ? boundedCapacity(progress.gifPooledWasmCapacityBytes)
+      : 0;
 }
 
 function installClock(vp8: boolean) {
@@ -100,8 +137,13 @@ export async function convert(
       });
     });
     await context.addInitScript(installClock, vp8);
-    if (diagnose)
-      await context.addInitScript(vp8 ? instrumentOwnedInstance : installMotionObserver);
+    if (diagnose) {
+      await context.addInitScript(
+        installMotionObserver,
+        vp8 ? { ownedVp8PoolCapacityLimit: CONVERSION_MEMORY_BUDGET_BYTES } : undefined
+      );
+      if (vp8) await context.addInitScript(instrumentOwnedInstance);
+    }
     const page = await context.newPage();
     const errors: string[] = [];
     page.on('pageerror', (err) => errors.push(err.message));
@@ -144,17 +186,28 @@ export async function convert(
       durations.length > 1 && Math.abs(duration - 1500) <= 150,
       'Unexpected animation timeline'
     );
-    const capacity = diagnose
-      ? ((await page.evaluate((webp) => {
-          if (webp) {
-            const probe = Reflect.get(window, '__wmcVp8AbiProbe');
-            return probe.successfulBeginCalls > 0 && probe.stepCalls > 0
-              ? probe.records[0]?.peakCapacityBytes
-              : 0;
-          }
-          const worker = Reflect.get(window, '__wmcMotionObserver').workers[0];
-          return worker?.retainedRoute?.gifRetainedWasmCapacityBytes;
-        }, vp8)) as number)
+    const evidence = diagnose
+      ? await page.evaluate(() => {
+          const observer = Reflect.get(window, '__wmcMotionObserver');
+          const probe = Reflect.get(window, '__wmcVp8AbiProbe');
+          return {
+            workers: observer.workers as Completion[],
+            ownedVp8PoolCapacity: observer.ownedVp8PoolCapacity as number,
+            mainVp8Capacity:
+              probe?.successfulBeginCalls > 0 && probe.stepCalls > 0
+                ? (probe.records.find((record: { stepCalls: number }) => record.stepCalls > 0)
+                    ?.peakCapacityBytes as number | undefined)
+                : undefined,
+          };
+        })
+      : null;
+    const capacity = evidence
+      ? Math.max(
+          0,
+          ...evidence.workers.map((worker) => workerExecutionCapacity(engine, worker)),
+          vp8 ? evidence.ownedVp8PoolCapacity : 0,
+          vp8 ? (evidence.mainVp8Capacity ?? 0) : 0
+        )
       : null;
     if (diagnose)
       assert(

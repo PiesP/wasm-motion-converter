@@ -503,6 +503,7 @@ describe('isWorkerResponse', () => {
         gifRetainedMappedFrames: 9,
         gifRetainedImageDataWrites: 12,
         gifRetainedWasmCapacityBytes: 65_536,
+        gifPooledWasmCapacityBytes: 131_072,
       })
     ).toBe(true);
   });
@@ -520,6 +521,7 @@ describe('isWorkerResponse', () => {
       'gifRetainedMappedFrames',
       'gifRetainedImageDataWrites',
       'gifRetainedWasmCapacityBytes',
+      'gifPooledWasmCapacityBytes',
     ]) {
       for (const invalid of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
         expect(isWorkerResponse({ ...validProgress, [key]: invalid })).toBe(false);

@@ -54,7 +54,7 @@ function isNullableCount(value: unknown): boolean {
   return value === null || isCount(value);
 }
 
-function isCount(value: unknown): boolean {
+function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
@@ -337,10 +337,13 @@ export function isWorkerResponse(value: unknown): value is WorkerResponse {
       )
         return false;
       if (
-        value.gifRetainedWasmCapacityBytes !== undefined &&
-        (typeof value.gifRetainedWasmCapacityBytes !== 'number' ||
-          !isCount(value.gifRetainedWasmCapacityBytes) ||
-          value.gifRetainedWasmCapacityBytes > CONVERSION_MEMORY_BUDGET_BYTES)
+        !['gifRetainedWasmCapacityBytes', 'gifPooledWasmCapacityBytes'].every((key) => {
+          const capacity = value[key];
+          return (
+            capacity === undefined ||
+            (isCount(capacity) && capacity <= CONVERSION_MEMORY_BUDGET_BYTES)
+          );
+        })
       )
         return false;
       return true;

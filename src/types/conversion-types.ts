@@ -376,6 +376,7 @@ export interface ConversionProgress {
   gifRetainedMappedFrames?: number | undefined;
   gifRetainedImageDataWrites?: number | undefined;
   gifRetainedWasmCapacityBytes?: number | undefined;
+  gifPooledWasmCapacityBytes?: number | undefined;
   currentFrame?: number | undefined;
   totalFrames?: number | undefined;
   outputFrames?: number | undefined;

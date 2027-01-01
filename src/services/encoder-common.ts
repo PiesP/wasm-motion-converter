@@ -27,6 +27,7 @@ export interface EncoderFrameCounts {
   gifRetainedMappedFrames?: number;
   gifRetainedImageDataWrites?: number;
   gifRetainedWasmCapacityBytes?: number;
+  gifPooledWasmCapacityBytes?: number;
   /** Exact ABI2 software execution observations; absent on Canvas and GIF routes. */
   ownedVp8Frames?: number;
   ownedVp8Steps?: number;
