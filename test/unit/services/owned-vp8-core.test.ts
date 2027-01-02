@@ -1067,4 +1067,167 @@ describe('owned VP8 conversion-owned host adapter', () => {
     await expect(pending).rejects.toBeInstanceOf(core.OwnedVp8CancelledError);
     expect(acc.release).toHaveBeenCalledOnce();
   });
+
+  it('encodeWithInputWriter transform produces bit-exact VP8 output for 0.5x downscale and 90deg rotation', async () => {
+    const core = await import('@services/owned-vp8-core');
+    const wasmBytes = readFileSync(
+      new URL('../../../crates/owned-vp8/owned-vp8.wasm', import.meta.url)
+    );
+    const compiled = {
+      module: new WebAssembly.Module(wasmBytes),
+      initialPages: 19,
+      sourceBytes: wasmBytes.byteLength,
+    };
+
+    // 1. 0.5x box downscale (32x24 -> 16x12) with BGRA->RGBA swap.
+    const srcW = 32;
+    const srcH = 24;
+    const dstW = 16;
+    const dstH = 12;
+    const bgrx = new Uint8Array(srcW * srcH * 4);
+    for (let y = 0; y < srcH; y++) {
+      for (let x = 0; x < srcW; x++) {
+        const i = (y * srcW + x) * 4;
+        bgrx[i] = (x * 13 + y * 5) & 255;
+        bgrx[i + 1] = (x * 7 + y * 11) & 255;
+        bgrx[i + 2] = (x * 3 + y * 17) & 255;
+        bgrx[i + 3] = 200;
+      }
+    }
+    const refScaled = new Uint8Array(dstW * dstH * 4);
+    for (let dy = 0; dy < dstH; dy++) {
+      for (let dx = 0; dx < dstW; dx++) {
+        const avg = (ch: number) =>
+          (bgrx[(dy * 2 * srcW + dx * 2) * 4 + ch]! +
+            bgrx[(dy * 2 * srcW + dx * 2 + 1) * 4 + ch]! +
+            bgrx[((dy * 2 + 1) * srcW + dx * 2) * 4 + ch]! +
+            bgrx[((dy * 2 + 1) * srcW + dx * 2 + 1) * 4 + ch]! +
+            2) >>
+          2;
+        const oi = (dy * dstW + dx) * 4;
+        refScaled[oi] = avg(2);
+        refScaled[oi + 1] = avg(1);
+        refScaled[oi + 2] = avg(0);
+        refScaled[oi + 3] = 255;
+      }
+    }
+    const refEnc = await core.instantiateOwnedVp8FromModule(compiled, {
+      accounting: accounting(),
+      workerMode: true,
+    });
+    let refScaleBytes = new Uint8Array(0);
+    await refEnc.encode(
+      refScaled,
+      {
+        width: dstW,
+        height: dstH,
+        stride: dstW * 4,
+        layout: 2,
+        quality: 75,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: refScaled.byteLength,
+        retainedOutputBytes: 0,
+      },
+      (raw) => {
+        refScaleBytes = raw.slice();
+      }
+    );
+    refEnc.retire();
+
+    const trEnc = await core.instantiateOwnedVp8FromModule(compiled, {
+      accounting: accounting(),
+      workerMode: true,
+    });
+    let trScaleBytes = new Uint8Array(0);
+    await trEnc.encodeWithInputWriter(
+      bgrx.byteLength,
+      {
+        width: dstW,
+        height: dstH,
+        stride: dstW * 4,
+        layout: 2,
+        quality: 75,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: bgrx.byteLength,
+        retainedOutputBytes: 0,
+      },
+      (dest) => {
+        dest.set(bgrx);
+        return true;
+      },
+      (raw) => {
+        trScaleBytes = raw.slice();
+      },
+      { srcWidth: srcW, srcHeight: srcH, rotation: 0, swapRb: true }
+    );
+    expect(trScaleBytes).toEqual(refScaleBytes);
+
+    // 2. 90deg rotation (32x16 -> 16x32) with BGRA->RGBA swap on the same instance.
+    const rSrcW = 32;
+    const rSrcH = 16;
+    const rDstW = 16;
+    const rDstH = 32;
+    const rSrc = new Uint8Array(rSrcW * rSrcH * 4);
+    const rRef = new Uint8Array(rDstW * rDstH * 4);
+    for (let y = 0; y < rSrcH; y++) {
+      for (let x = 0; x < rSrcW; x++) {
+        const si = (y * rSrcW + x) * 4;
+        const b = (x * 11 + y * 3) & 255;
+        const g = (x * 5 + y * 13) & 255;
+        const r = (x * 17 + y * 7) & 255;
+        rSrc.set([b, g, r, 180], si);
+        const dx = rSrcH - 1 - y;
+        const dy = x;
+        rRef.set([r, g, b, 255], (dy * rDstW + dx) * 4);
+      }
+    }
+    const rRefEnc = await core.instantiateOwnedVp8FromModule(compiled, {
+      accounting: accounting(),
+      workerMode: true,
+    });
+    let rRefBytes = new Uint8Array(0);
+    await rRefEnc.encode(
+      rRef,
+      {
+        width: rDstW,
+        height: rDstH,
+        stride: rDstW * 4,
+        layout: 2,
+        quality: 75,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: rRef.byteLength,
+        retainedOutputBytes: 0,
+      },
+      (raw) => {
+        rRefBytes = raw.slice();
+      }
+    );
+    rRefEnc.retire();
+
+    let rTrBytes = new Uint8Array(0);
+    const totalLen = rRef.byteLength + rSrc.byteLength;
+    await trEnc.encodeWithInputWriter(
+      totalLen,
+      {
+        width: rDstW,
+        height: rDstH,
+        stride: rDstW * 4,
+        layout: 2,
+        quality: 75,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: totalLen,
+        retainedOutputBytes: 0,
+      },
+      (dest) => {
+        dest.set(rSrc, rRef.byteLength);
+        return true;
+      },
+      (raw) => {
+        rTrBytes = raw.slice();
+      },
+      { srcWidth: rSrcW, srcHeight: rSrcH, rotation: 90, swapRb: true }
+    );
+    expect(rTrBytes).toEqual(rRefBytes);
+    trEnc.retire();
+  });
 });

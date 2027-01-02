@@ -88,6 +88,13 @@ export interface OwnedVp8EncoderOptions {
   accounting: OwnedVp8Accounting;
 }
 
+export interface OwnedVp8InputTransform {
+  srcWidth: number;
+  srcHeight: number;
+  rotation: 0 | 90 | 180 | 270;
+  swapRb: boolean;
+}
+
 export interface OwnedVp8Stats {
   frame: number;
   sourceCopyBytes: number;
@@ -119,6 +126,16 @@ interface Vp8Exports {
   vp8_v2_last_batch_steps?: (() => number) | undefined;
   vp8_v2_abort(generation: number, frame: number): number;
   vp8_v2_release_input(generation: number, frame: number): number;
+  vp8_v2_transform_input?:
+    | ((
+        generation: number,
+        frame: number,
+        srcWidth: number,
+        srcHeight: number,
+        rotation: number,
+        swapRb: number
+      ) => number)
+    | undefined;
   vp8_v2_release_output(generation: number, frame: number): number;
   vp8_v2_retire(): number;
 }
@@ -816,13 +833,17 @@ export class OwnedVp8Encoder {
     sourceLength: number,
     settings: OwnedVp8Settings,
     writeInput: (destination: Uint8Array) => boolean | Promise<boolean>,
-    consumeFinalizedRawVp8: ConsumeFinalizedRawVp8
+    consumeFinalizedRawVp8: ConsumeFinalizedRawVp8,
+    transform?: OwnedVp8InputTransform
   ): Promise<OwnedVp8Stats | null> {
     if (this.busy) throw new OwnedVp8BusyError('Owned VP8 instance already has an active frame');
     this.active();
     if (this.frame === U32_MAX) throw new OwnedVp8AbiError('Owned VP8 frame ticket exhausted');
     if (!Number.isInteger(sourceLength) || sourceLength <= 0 || sourceLength > U32_MAX)
       throw new OwnedVp8InvalidInputError('Owned VP8 input length is invalid');
+    if (transform !== undefined && typeof this.currentApi().vp8_v2_transform_input !== 'function') {
+      return null;
+    }
     this.busy = true;
     const frame = ++this.frame;
     const api = this.currentApi();
@@ -856,6 +877,20 @@ export class OwnedVp8Encoder {
         return null;
       }
       this.active();
+      if (transform !== undefined) {
+        const status = api.vp8_v2_transform_input!(
+          this.generation,
+          frame,
+          transform.srcWidth,
+          transform.srcHeight,
+          transform.rotation,
+          transform.swapRb ? 1 : 0
+        );
+        this.status(status, [0]);
+        if (api.memory.buffer !== inputBuffer)
+          throw new OwnedVp8AbiError('Owned VP8 memory grew during an input transform');
+        this.observePhysicalCapacity(api);
+      }
       return await this.runBeginAndEncode(
         api,
         frozen,

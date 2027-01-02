@@ -322,6 +322,45 @@ impl State {
         Ok(Status::Ok as u32)
     }
 
+    fn transform_input(
+        &mut self,
+        generation: u32,
+        frame: u32,
+        src_w: u32,
+        src_h: u32,
+        rotation: u32,
+        swap_rb: u32,
+    ) -> Result<u32, Status> {
+        self.current(generation, frame)?;
+        if self.cancelled {
+            return Err(Status::Cancelled);
+        }
+        if self.phase != Phase::InputLease {
+            return Err(Status::BusyLease);
+        }
+        if swap_rb > 1 || !matches!(rotation, 0 | 90 | 180 | 270) {
+            return Err(Status::InvalidInput);
+        }
+        let request = self.frozen_request.ok_or(Status::AbiMismatch)?;
+        let expected_stride = request.width.checked_mul(4).ok_or(Status::InvalidInput)?;
+        if request.layout != 2 || request.stride != expected_stride {
+            return Err(Status::UnsupportedLayout);
+        }
+        if !crate::resample::transform_input_buffer(
+            &mut self.input,
+            src_w as usize,
+            src_h as usize,
+            request.width as usize,
+            request.height as usize,
+            rotation,
+            swap_rb == 1,
+        ) {
+            return Err(Status::InvalidInput);
+        }
+        self.checked_capacity()?;
+        Ok(Status::Ok as u32)
+    }
+
     fn release_output(&mut self, generation: u32, frame: u32) -> Result<u32, Status> {
         self.current(generation, frame)?;
         if self.phase != Phase::OutputLease {
@@ -453,6 +492,17 @@ pub extern "C" fn vp8_v2_abort(generation: u32, frame: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn vp8_v2_release_input(generation: u32, frame: u32) -> u32 {
     access(|s| s.release_input(generation, frame))
+}
+#[no_mangle]
+pub extern "C" fn vp8_v2_transform_input(
+    generation: u32,
+    frame: u32,
+    src_w: u32,
+    src_h: u32,
+    rotation: u32,
+    swap_rb: u32,
+) -> u32 {
+    access(|s| s.transform_input(generation, frame, src_w, src_h, rotation, swap_rb))
 }
 #[no_mangle]
 pub extern "C" fn vp8_v2_release_output(generation: u32, frame: u32) -> u32 {
@@ -816,5 +866,50 @@ mod tests {
         assert_eq!(batched.job.as_ref().unwrap().output(), expected);
         assert_eq!(batched.release_output(41, 1), Ok(0));
         assert_eq!(batched.step_batch(41, 1, 64), Err(Status::BusyLease));
+    }
+
+    #[test]
+    fn transform_input_downscales_and_rotates_into_valid_keyframe() {
+        let (src_w, src_h) = (32u32, 16u32);
+        let (dst_w, dst_h) = (16u32, 32u32);
+        let src_len = (src_w * src_h * 4) as usize;
+        let dst_len = (dst_w * dst_h * 4) as usize;
+        let mut src = Vec::with_capacity(src_len);
+        for y in 0..src_h {
+            for x in 0..src_w {
+                src.extend_from_slice(&[(x * 7) as u8, (y * 15) as u8, ((x + y) * 5) as u8, 255]);
+            }
+        }
+        let mut state = State::new();
+        state.request = [
+            2,
+            dst_w,
+            dst_h,
+            dst_w * 4,
+            2,
+            75,
+            (dst_len + src_len) as u32,
+            1_048_576,
+            51,
+            1,
+            (dst_len + src_len) as u32,
+            0,
+        ];
+        assert_eq!(state.plan(), Ok(0));
+        assert_eq!(state.reserve_all(51, 1), Ok(0));
+        state.input[dst_len..dst_len + src_len].copy_from_slice(&src);
+        assert_eq!(state.transform_input(51, 1, src_w, src_h, 90, 1), Ok(0));
+        assert_eq!(state.phase, Phase::InputLease);
+        assert_eq!(state.begin(51, 1), Ok(WORKING));
+        loop {
+            if state.step_batch(51, 1, 64).unwrap() == OUTPUT_READY {
+                break;
+            }
+        }
+        let out = state.job.as_ref().unwrap().output();
+        assert_eq!(&out[3..6], &[0x9d, 0x01, 0x2a]);
+        assert_eq!(u16::from_le_bytes([out[6], out[7]]) & 0x3fff, dst_w as u16);
+        assert_eq!(u16::from_le_bytes([out[8], out[9]]) & 0x3fff, dst_h as u16);
+        assert_eq!(state.release_output(51, 1), Ok(0));
     }
 }

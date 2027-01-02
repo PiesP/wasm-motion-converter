@@ -696,4 +696,105 @@ describe('WebP encoder worker message security', () => {
       source: null,
     } as unknown as MessageEvent);
   });
+
+  it('uses vp8_v2_transform_input in vp8-encode-frame for 0.5x scale and 90deg rotation without Canvas', async () => {
+    const vp8Bytes = readFileSync(
+      new URL('../../../crates/owned-vp8/owned-vp8.wasm', import.meta.url)
+    );
+    const vp8Module = new WebAssembly.Module(vp8Bytes);
+
+    class StubVideoFrame {
+      displayWidth = 32;
+      displayHeight = 24;
+      codedWidth = 32;
+      codedHeight = 24;
+      visibleRect = { x: 0, y: 0, width: 32, height: 24 };
+      rotation = 0;
+      flip = false;
+      colorSpace = { primaries: null, matrix: null, transfer: null, fullRange: false };
+      closed = false;
+      allocationSize(): number {
+        return 32 * 24 * 4;
+      }
+      async copyTo(dest: AllowSharedBufferSource): Promise<PlaneLayout[]> {
+        (dest as Uint8Array).fill(110);
+        return [{ offset: 0, stride: 32 * 4 }];
+      }
+      close(): void {
+        this.closed = true;
+      }
+    }
+
+    const canvasSpy = vi.fn();
+    vi.stubGlobal('VideoFrame', StubVideoFrame);
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        constructor() {
+          canvasSpy();
+        }
+      }
+    );
+    const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
+    vi.stubGlobal('self', workerScope);
+    await import('@services/webp-encoder-worker');
+
+    await workerScope.onmessage?.({
+      data: { type: 'vp8-init', id: 1, module: vp8Module, initialPages: 19 },
+      source: null,
+    } as unknown as MessageEvent);
+
+    const fScale = new StubVideoFrame();
+    await workerScope.onmessage?.({
+      data: {
+        type: 'vp8-encode-frame',
+        id: 2,
+        frame: fScale,
+        width: 16,
+        height: 12,
+        quality: 75,
+        rotation: 0,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: 32 * 24 * 4,
+        retainedOutputBytes: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(fScale.closed).toBe(true);
+    expect(canvasSpy).not.toHaveBeenCalled();
+    const scaleMsg = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(scaleMsg.type).toBe('vp8-encoded');
+    const scaleVp8 = scaleMsg.bitstream as Uint8Array;
+    expect(scaleVp8[6]! | (scaleVp8[7]! << 8)).toBe(16);
+    expect(scaleVp8[8]! | (scaleVp8[9]! << 8)).toBe(12);
+
+    const fRot = new StubVideoFrame();
+    await workerScope.onmessage?.({
+      data: {
+        type: 'vp8-encode-frame',
+        id: 3,
+        frame: fRot,
+        width: 24,
+        height: 32,
+        quality: 75,
+        rotation: 90,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: 32 * 24 * 4 * 2,
+        retainedOutputBytes: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(fRot.closed).toBe(true);
+    expect(canvasSpy).not.toHaveBeenCalled();
+    const rotMsg = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(rotMsg.type).toBe('vp8-encoded');
+    const rotVp8 = rotMsg.bitstream as Uint8Array;
+    expect(rotVp8[6]! | (rotVp8[7]! << 8)).toBe(24);
+    expect(rotVp8[8]! | (rotVp8[9]! << 8)).toBe(32);
+
+    await workerScope.onmessage?.({
+      data: { type: 'vp8-retire' },
+      source: null,
+    } as unknown as MessageEvent);
+  });
 });

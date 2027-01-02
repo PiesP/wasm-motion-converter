@@ -267,6 +267,31 @@ function canCopyNativeVp8Frame(frame: VideoFrame, width: number, height: number)
   );
 }
 
+function canCopyNativeVp8SourceFrame(frame: VideoFrame): boolean {
+  const width = frame.displayWidth;
+  const height = frame.displayHeight;
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    ('rotation' in frame && frame.rotation !== 0) ||
+    ('flip' in frame && frame.flip)
+  ) {
+    return false;
+  }
+  if ((frame.codedWidth ?? width) === width && (frame.codedHeight ?? height) === height) {
+    return true;
+  }
+  const rect = frame.visibleRect;
+  return (
+    Boolean(rect) &&
+    rect!.x === 0 &&
+    rect!.y === 0 &&
+    rect!.width === width &&
+    rect!.height === height &&
+    isDefaultColorSpace(frame)
+  );
+}
+
 function canReadGifSourceFrame(frame: VideoFrame): boolean {
   if (
     frame.format !== 'I420' &&
@@ -585,6 +610,7 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
     }
     const canCopyNative =
       rotation === 0 && vp8CopyStrategy !== 'canvas' && canCopyNativeVp8Frame(frame, width, height);
+    const MAX_VP8_TRANSFORM_INPUT_BYTES = 96 * 1024 * 1024;
     if (canCopyNative) {
       const candidates: ReadonlyArray<'BGRA' | 'BGRX' | 'RGBX'> =
         vp8CopyStrategy === 'BGRA' || vp8CopyStrategy === 'BGRX' || vp8CopyStrategy === 'RGBX'
@@ -653,6 +679,97 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
         closeVideoFrameSafe(frame);
         self.postMessage({ type: 'vp8-error', id, error: getErrorMessage(err) });
         return true;
+      }
+    } else if (vp8CopyStrategy !== 'canvas' && canCopyNativeVp8SourceFrame(frame)) {
+      const srcW = frame.displayWidth;
+      const srcH = frame.displayHeight;
+      const rotSrcW = rotation === 90 || rotation === 270 ? srcH : srcW;
+      const rotSrcH = rotation === 90 || rotation === 270 ? srcW : srcH;
+      const srcLen = srcW * srcH * RGBA_BYTES_PER_PIXEL;
+      const totalInputLen = rotation === 0 ? srcLen : inputBytes + srcLen;
+      if (
+        width <= rotSrcW &&
+        height <= rotSrcH &&
+        Number.isSafeInteger(totalInputLen) &&
+        totalInputLen <= MAX_VP8_TRANSFORM_INPUT_BYTES
+      ) {
+        const candidates: ReadonlyArray<'BGRA' | 'BGRX' | 'RGBX'> =
+          vp8CopyStrategy === 'BGRA' || vp8CopyStrategy === 'BGRX' || vp8CopyStrategy === 'RGBX'
+            ? [vp8CopyStrategy]
+            : ['BGRA', 'BGRX', 'RGBX'];
+        try {
+          for (const fmt of candidates) {
+            const opts: VideoFrameCopyToOptions = {
+              format: fmt,
+              rect: { x: 0, y: 0, width: srcW, height: srcH },
+              layout: [{ offset: 0, stride: srcW * RGBA_BYTES_PER_PIXEL }],
+            };
+            let expectedBytes: number;
+            try {
+              expectedBytes = frame.allocationSize(opts);
+            } catch {
+              continue;
+            }
+            if (expectedBytes !== srcLen) continue;
+            const settings: OwnedVp8Settings = {
+              width,
+              height,
+              stride: width * RGBA_BYTES_PER_PIXEL,
+              layout: 2,
+              quality: request.quality,
+              outputLimit: request.outputLimit,
+              externalLiveBytes: request.externalLiveBytes,
+              retainedOutputBytes: request.retainedOutputBytes,
+            };
+            let copied: Uint8Array<ArrayBuffer> = new Uint8Array(0);
+            const stats = await vp8Encoder.encodeWithInputWriter(
+              totalInputLen,
+              settings,
+              async (destination) => {
+                const target =
+                  rotation === 0
+                    ? destination.subarray(0, srcLen)
+                    : destination.subarray(inputBytes, inputBytes + srcLen);
+                let layouts: PlaneLayout[];
+                try {
+                  layouts = await frame.copyTo(target, opts);
+                } catch {
+                  return false;
+                }
+                if (
+                  layouts.length !== 1 ||
+                  layouts[0]?.offset !== 0 ||
+                  layouts[0]?.stride !== srcW * RGBA_BYTES_PER_PIXEL
+                ) {
+                  return false;
+                }
+                closeVideoFrameSafe(frame);
+                return true;
+              },
+              (rawVp8) => {
+                copied = rawVp8.slice();
+              },
+              {
+                srcWidth: srcW,
+                srcHeight: srcH,
+                rotation,
+                swapRb: fmt !== 'RGBX',
+              }
+            );
+            if (stats !== null) {
+              vp8CopyStrategy = fmt;
+              self.postMessage({ type: 'vp8-encoded', id, bitstream: copied, stats }, [
+                copied.buffer,
+              ]);
+              return true;
+            }
+          }
+          vp8CopyStrategy = 'canvas';
+        } catch (err) {
+          closeVideoFrameSafe(frame);
+          self.postMessage({ type: 'vp8-error', id, error: getErrorMessage(err) });
+          return true;
+        }
       }
     }
 
