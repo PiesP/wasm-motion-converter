@@ -244,6 +244,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
       return;
     }
     run.segment = (run.segment + 1) % run.segments.length;
+    lastPaintedTimestamp = null;
     video.currentTime = run.segments[run.segment]![0];
     if (ended || video.paused) playPreview(run);
   };
