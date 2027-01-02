@@ -45,7 +45,6 @@ export default defineConfig(({ command }) => {
           ],
           cache: false,
         },
-        'build:cf': { command: ['vp run build:ci', 'vp exec cf build'], cache: false },
         verify: { command: ['vp run quality', 'vp run build:ci'], cache: false },
         'verify:full': {
           command: [

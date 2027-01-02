@@ -8,8 +8,6 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { runWorkflowDecision } from '../../../.github/actions/workflow-decision/decision.ts';
-import cloudflare from '../../../cloudflare.config.ts';
-import bundler from '../../../wrangler.config.ts';
 
 const root = resolve(import.meta.dirname, '../../..');
 const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
@@ -148,17 +146,14 @@ describe('CI and Pages infrastructure', () => {
     expect(wrangler).not.toMatch(/^NODE_VERSION\s*=/m);
   });
 
-  it('packages the Pages output with the same site identity and custom 404', () => {
+  it('builds and uploads the same static directory that Pages publishes', () => {
     const pages = readFileSync(resolve(root, 'wrangler.toml'), 'utf8');
     const output = pages.match(/^pages_build_output_dir\s*=\s*"([^"]+)"/m)?.[1];
-    expect(bundler).toMatchObject({ assetsDirectory: `./${output}` });
-    expect(cloudflare).toEqual({
-      worker: {
-        name: pages.match(/^name\s*=\s*"([^"]+)"/m)?.[1],
-        compatibilityDate: pages.match(/^compatibility_date\s*=\s*"([^"]+)"/m)?.[1],
-        assets: { notFoundHandling: '404-page' },
-      },
-    });
+    expect(output).toBe('dist');
+    const build = jobBlock(ci, 'build');
+    expect(build).toContain('run: vp run build:ci');
+    expect(build).toContain('path: dist/');
+    expect(readFileSync(resolve(root, 'public/404.html'), 'utf8')).toContain('<html');
   });
 
   it('preserves security gates while routing expensive scans by changed path', () => {
