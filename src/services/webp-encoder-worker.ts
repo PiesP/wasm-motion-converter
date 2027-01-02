@@ -662,8 +662,10 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
   if (type === 'gif-global') {
     if (request.palette === null) {
       gifGlobalPalette = null;
+      gifQuantizer?.setWorkerGlobalPalette?.(null);
     } else if (isValidGifPalette(request.palette)) {
       gifGlobalPalette = request.palette;
+      gifQuantizer?.setWorkerGlobalPalette?.(request.palette);
     }
     return true;
   }
@@ -741,30 +743,52 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
       if (!utils) throw new Error('GIF palette utils are not initialized');
       const exactRgba = rgbaData.subarray(0, exactBytes);
       gifQuantizer.prepare(exactRgba, width, height, request.ditherStrength);
-      const rawPalette = gifQuantizer.quantizePrepared(request.maxColors);
-      const indexed = gifQuantizer.mapPalette(exactRgba, rawPalette);
-      const compact = utils.compactIndexedPalette(indexed, rawPalette);
-      const useGlobalPalette =
-        gifGlobalPalette !== null &&
-        utils.remapToGifGlobalPalette(indexed, compact.palette, gifGlobalPalette);
-      const activePalette = useGlobalPalette ? gifGlobalPalette! : compact.palette;
-      const depth = utils.gifColorDepth(activePalette.length);
-      const compressed = gifQuantizer.compress(indexed, depth).slice();
-      self.postMessage(
-        {
-          type: 'gif-encoded',
-          id,
-          indexed,
-          palette: compact.palette,
-          colorHash: compact.colorHash,
-          compressed,
-          depth,
-          useGlobalPalette,
-          wasmCapacity: gifWasmCapacityBytes,
-          recycledBuffer: rgbaData.buffer,
-        },
-        [indexed.buffer, compressed.buffer, rgbaData.buffer]
+      const fast = gifQuantizer.encodeWorkerPrepared?.(
+        request.maxColors,
+        gifGlobalPalette?.length ?? 0
       );
+      if (fast) {
+        self.postMessage(
+          {
+            type: 'gif-encoded',
+            id,
+            indexed: fast.indexed,
+            palette: fast.palette,
+            colorHash: fast.colorHash,
+            compressed: fast.compressed,
+            depth: fast.depth,
+            useGlobalPalette: fast.useGlobalPalette,
+            wasmCapacity: gifWasmCapacityBytes,
+            recycledBuffer: rgbaData.buffer,
+          },
+          [fast.indexed.buffer, fast.compressed.buffer, rgbaData.buffer]
+        );
+      } else {
+        const rawPalette = gifQuantizer.quantizePrepared(request.maxColors);
+        const indexed = gifQuantizer.mapPalette(exactRgba, rawPalette);
+        const compact = utils.compactIndexedPalette(indexed, rawPalette);
+        const useGlobalPalette =
+          gifGlobalPalette !== null &&
+          utils.remapToGifGlobalPalette(indexed, compact.palette, gifGlobalPalette);
+        const activePalette = useGlobalPalette ? gifGlobalPalette! : compact.palette;
+        const depth = utils.gifColorDepth(activePalette.length);
+        const compressed = gifQuantizer.compress(indexed, depth).slice();
+        self.postMessage(
+          {
+            type: 'gif-encoded',
+            id,
+            indexed,
+            palette: compact.palette,
+            colorHash: compact.colorHash,
+            compressed,
+            depth,
+            useGlobalPalette,
+            wasmCapacity: gifWasmCapacityBytes,
+            recycledBuffer: rgbaData.buffer,
+          },
+          [indexed.buffer, compressed.buffer, rgbaData.buffer]
+        );
+      }
     } catch (err) {
       self.postMessage(
         { type: 'gif-error', id, error: getErrorMessage(err), recycledBuffer: rgbaData.buffer },
@@ -846,29 +870,50 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
     }
     try {
       const utils = gifPaletteUtils;
-      const rawPalette = gifQuantizer.quantizePrepared(request.maxColors);
-      const indexed = gifQuantizer.mapPalette(exactRgba, rawPalette);
-      const compact = utils.compactIndexedPalette(indexed, rawPalette);
-      const useGlobalPalette =
-        gifGlobalPalette !== null &&
-        utils.remapToGifGlobalPalette(indexed, compact.palette, gifGlobalPalette);
-      const activePalette = useGlobalPalette ? gifGlobalPalette! : compact.palette;
-      const depth = utils.gifColorDepth(activePalette.length);
-      const compressed = gifQuantizer.compress(indexed, depth).slice();
-      self.postMessage(
-        {
-          type: 'gif-encoded',
-          id,
-          indexed,
-          palette: compact.palette,
-          colorHash: compact.colorHash,
-          compressed,
-          depth,
-          useGlobalPalette,
-          wasmCapacity: gifWasmCapacityBytes,
-        },
-        [indexed.buffer, compressed.buffer]
+      const fast = gifQuantizer.encodeWorkerPrepared?.(
+        request.maxColors,
+        gifGlobalPalette?.length ?? 0
       );
+      if (fast) {
+        self.postMessage(
+          {
+            type: 'gif-encoded',
+            id,
+            indexed: fast.indexed,
+            palette: fast.palette,
+            colorHash: fast.colorHash,
+            compressed: fast.compressed,
+            depth: fast.depth,
+            useGlobalPalette: fast.useGlobalPalette,
+            wasmCapacity: gifWasmCapacityBytes,
+          },
+          [fast.indexed.buffer, fast.compressed.buffer]
+        );
+      } else {
+        const rawPalette = gifQuantizer.quantizePrepared(request.maxColors);
+        const indexed = gifQuantizer.mapPalette(exactRgba, rawPalette);
+        const compact = utils.compactIndexedPalette(indexed, rawPalette);
+        const useGlobalPalette =
+          gifGlobalPalette !== null &&
+          utils.remapToGifGlobalPalette(indexed, compact.palette, gifGlobalPalette);
+        const activePalette = useGlobalPalette ? gifGlobalPalette! : compact.palette;
+        const depth = utils.gifColorDepth(activePalette.length);
+        const compressed = gifQuantizer.compress(indexed, depth).slice();
+        self.postMessage(
+          {
+            type: 'gif-encoded',
+            id,
+            indexed,
+            palette: compact.palette,
+            colorHash: compact.colorHash,
+            compressed,
+            depth,
+            useGlobalPalette,
+            wasmCapacity: gifWasmCapacityBytes,
+          },
+          [indexed.buffer, compressed.buffer]
+        );
+      }
     } catch (err) {
       self.postMessage({ type: 'gif-error', id, error: getErrorMessage(err) });
     }

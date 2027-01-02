@@ -22,7 +22,7 @@ fn lookup(slots: &[u32; SLOT_COUNT], key: u32) -> (usize, u32) {
     let hash = key.wrapping_mul(0x9e37_79b1);
     let mut slot = (hash >> (u32::BITS - SLOT_COUNT.trailing_zeros())) as usize;
     loop {
-        let entry = slots[slot];
+        let entry = unsafe { *slots.get_unchecked(slot) };
         if entry == 0 || entry & KEY_MASK == key {
             return (slot, entry);
         }
@@ -113,7 +113,7 @@ impl Dictionary for Hashed<'_> {
             return Some((entry >> KEY_BITS) as u16);
         }
         if next < CODE_LIMIT {
-            self.0[slot] = (u32::from(next) << KEY_BITS) | key;
+            unsafe { *self.0.get_unchecked_mut(slot) = (u32::from(next) << KEY_BITS) | key };
         }
         None
     }
@@ -132,12 +132,14 @@ struct Direct<'a> {
 impl Dictionary for Direct<'_> {
     fn extend(&mut self, prefix: u16, index: u8, next: u16) -> Option<u16> {
         let slot = (usize::from(index) << MAX_CODE_WIDTH) | usize::from(prefix);
-        let entry = self.table[slot];
+        // SAFETY: valid_indices verified index < clear and prefix < CODE_LIMIT,
+        // and space == clear * CODE_LIMIT == self.table.len().
+        let entry = unsafe { *self.table.get_unchecked(slot) };
         if entry >= self.generation {
             return Some(entry & (CODE_LIMIT - 1));
         }
         if next < CODE_LIMIT {
-            self.table[slot] = self.generation | next;
+            unsafe { *self.table.get_unchecked_mut(slot) = self.generation | next };
         }
         None
     }

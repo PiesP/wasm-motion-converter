@@ -90,20 +90,28 @@ fn valid_input(rgba: &[u8], palette: &[u8]) -> bool {
         && palette.len().is_multiple_of(3)
 }
 
-// Zero marks an empty cell. Index 255 is stored as 256. Only the first
-// prepared pixel in a cell selects the winner and assigns its output index.
-fn mapped_index(
+#[cold]
+#[inline(never)]
+fn resolve_cache_miss(
     rgb: [u8; 3],
     palette: &PaletteSearch,
-    cells: &mut [u16; CELL_COUNT],
+    cell: &mut u16,
     assign: impl FnOnce(u8) -> u8,
 ) -> u8 {
-    let [red, green, blue] = rgb.map(|channel| usize::from(channel >> 3));
-    let cell = &mut cells[(red << 10) | (green << 5) | blue];
-    if *cell == 0 {
-        *cell = u16::from(assign(palette.nearest(rgb))) + 1;
-    }
-    (*cell - 1) as u8
+    let idx = assign(palette.nearest(rgb));
+    *cell = u16::from(idx) + 1;
+    idx
+}
+
+#[inline(always)]
+fn read_rgb_and_cell(rgba_ptr: *const u8, pixel: usize) -> ([u8; 3], usize) {
+    // SAFETY: caller guarantees pixel < rgba.len() / 4 and dst_ptr <= src_ptr.
+    let px = unsafe { rgba_ptr.cast::<u32>().add(pixel).read_unaligned() }.to_le();
+    let r = px as u8;
+    let g = (px >> 8) as u8;
+    let b = (px >> 16) as u8;
+    let cell_id = (((px & 0xf8) << 7) | ((px & 0xf800) >> 6) | ((px & 0xf8_0000) >> 19)) as usize;
+    ([r, g, b], cell_id)
 }
 
 /// Maps a nonempty slice of complete RGBA pixels to 1 through 256 packed RGB
@@ -128,11 +136,18 @@ pub fn map_in_place(
     }
     cells.fill(0);
     let search = PaletteSearch::new(packed_palette);
+    let base = rgba.as_mut_ptr();
     for index in 0..pixels {
         // The output index is at or before this pixel's RGBA start, so all
         // subsequent pixels are read from the original bytes.
-        let [red, green, blue, _] = rgba.as_chunks::<4>().0[index];
-        rgba[index] = mapped_index([red, green, blue], &search, cells, core::convert::identity);
+        let (rgb, cell_id) = read_rgb_and_cell(base, index);
+        let cell = unsafe { cells.get_unchecked_mut(cell_id) };
+        let mapped = if *cell != 0 {
+            (*cell - 1) as u8
+        } else {
+            resolve_cache_miss(rgb, &search, cell, core::convert::identity)
+        };
+        unsafe { *base.add(index) = mapped };
     }
     Some(pixels)
 }
@@ -169,28 +184,33 @@ pub fn map_compact_in_place(
     let mut remap = [u16::MAX; 256];
     let mut hash = HASH_OFFSET;
     cells.fill(0);
-    for pixel in 0..rgba.len() / 4 {
-        let [red, green, blue, _] = rgba.as_chunks::<4>().0[pixel];
-        let index = mapped_index([red, green, blue], &search, cells, |winner| {
-            let winner = usize::from(winner);
-            if remap[winner] == u16::MAX {
-                let [r, g, b] = colors[winner];
-                let packed = u32::from_be_bytes([0, r, g, b]);
-                // A new entry can only come from a previously unseen
-                // winner, so there are at most palette.len() / 3 entries.
-                let index = compact[..len]
-                    .iter()
-                    .position(|&c| c == packed)
-                    .unwrap_or_else(|| {
-                        compact[len] = packed;
-                        len += 1;
-                        len - 1
-                    });
-                remap[winner] = index as u16;
-            }
-            remap[winner] as u8
-        });
-        rgba[pixel] = index;
+    let pixels = rgba.len() / 4;
+    let base = rgba.as_mut_ptr();
+    for pixel in 0..pixels {
+        let (rgb, cell_id) = read_rgb_and_cell(base, pixel);
+        let cell = unsafe { cells.get_unchecked_mut(cell_id) };
+        let index = if *cell != 0 {
+            (*cell - 1) as u8
+        } else {
+            resolve_cache_miss(rgb, &search, cell, |winner| {
+                let winner = usize::from(winner);
+                if remap[winner] == u16::MAX {
+                    let [r, g, b] = colors[winner];
+                    let packed = u32::from_be_bytes([0, r, g, b]);
+                    let index = compact[..len]
+                        .iter()
+                        .position(|&c| c == packed)
+                        .unwrap_or_else(|| {
+                            compact[len] = packed;
+                            len += 1;
+                            len - 1
+                        });
+                    remap[winner] = index as u16;
+                }
+                remap[winner] as u8
+            })
+        };
+        unsafe { *base.add(pixel) = index };
         hash = (hash ^ compact[usize::from(index)]).wrapping_mul(HASH_PRIME);
     }
     Some(CompactPalette {
