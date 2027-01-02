@@ -21,7 +21,7 @@ export class OwnedGifWriter {
   private buffer: Uint8Array<ArrayBuffer>;
   private cursor = 0;
   private sealedBytes = 0;
-  private readonly segments: Blob[] | null;
+  private readonly segments: Array<{ blob: Blob; bytes?: Uint8Array }> | null;
   private initialized = false;
   private finished = false;
   private readonly repeat: number | null;
@@ -67,8 +67,9 @@ export class OwnedGifWriter {
       throw new OutputLimitError('gif', 'byte', this.maxOutputBytes);
     }
     this.assertPeak(peakBytes);
-    // Blob takes a snapshot. The same mutable staging buffer can then be reused.
-    this.segments!.push(new Blob([this.buffer.subarray(0, this.cursor)]));
+    // Snapshot once so persistent chunk stores can hash bytes without a Blob readback copy.
+    const bytes = this.buffer.slice(0, this.cursor);
+    this.segments!.push({ blob: new Blob([bytes]), bytes });
     this.sealedBytes += this.cursor;
     this.cursor = 0;
   }
@@ -289,16 +290,18 @@ export class OwnedGifWriter {
   }
 
   /** Borrow one immutable segment until its persistence transaction completes. */
-  async drainSegments(commit: (segment: Blob) => Promise<void>): Promise<void> {
+  async drainSegments(
+    commit: (segment: Blob, precomputedBytes?: Uint8Array) => Promise<void>
+  ): Promise<void> {
     if (!this.segments) throw new RangeError('GIF writer has contiguous storage');
     if (this.finished && this.cursor) this.sealSegment();
     while (this.segments.length) {
       const segment = this.segments[0]!;
       // Charge the asynchronous digest read and the transaction's payload separately.
-      this.assertPeak(this.retainedBytes + 2 * segment.size);
-      await commit(segment);
+      this.assertPeak(this.retainedBytes + 2 * segment.blob.size);
+      await commit(segment.blob, segment.bytes);
       this.segments.shift();
-      this.sealedBytes -= segment.size;
+      this.sealedBytes -= segment.blob.size;
     }
   }
 
@@ -311,7 +314,10 @@ export class OwnedGifWriter {
       throw new RangeError('Invalid owned GIF Blob finalization');
     }
     if (this.cursor) this.sealSegment();
-    const output = new Blob(this.segments, { type: 'image/gif' });
+    const output = new Blob(
+      this.segments.map((segment) => segment.blob),
+      { type: 'image/gif' }
+    );
     this.segments.length = 0;
     this.sealedBytes = 0;
     this.buffer = new Uint8Array(0);

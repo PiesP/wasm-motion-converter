@@ -166,13 +166,15 @@ export function tryComputeMotionSignatureWasm(
 
     const outBuf = inst.exports.memory.buffer;
     const base = inst.outputPtr;
-    const colorSums = new Uint32Array(outBuf, base + OFF_SUMS, OUT_LEN).slice();
-    const counts = new Uint32Array(outBuf, base + OFF_COUNTS, TILE_COUNT).slice();
-    const horizontalMoments = new Float64Array(outBuf, base + OFF_H_MOMENTS, OUT_LEN).slice();
-    const verticalMoments = new Float64Array(outBuf, base + OFF_V_MOMENTS, OUT_LEN).slice();
-    const means = new Uint8Array(outBuf, base + OFF_MEANS, OUT_LEN).slice();
-    const minima = new Uint8Array(outBuf, base + OFF_MINIMA, OUT_LEN).slice();
-    const maxima = new Uint8Array(outBuf, base + OFF_MAXIMA, OUT_LEN).slice();
+    // Copy the contiguous 18,688-byte MotionOut struct in a single allocation.
+    const snapshot = new Uint8Array(outBuf, base, MOTION_OUT_BYTES).slice().buffer;
+    const colorSums = new Uint32Array(snapshot, OFF_SUMS, OUT_LEN);
+    const counts = new Uint32Array(snapshot, OFF_COUNTS, TILE_COUNT);
+    const horizontalMoments = new Float64Array(snapshot, OFF_H_MOMENTS, OUT_LEN);
+    const verticalMoments = new Float64Array(snapshot, OFF_V_MOMENTS, OUT_LEN);
+    const means = new Uint8Array(snapshot, OFF_MEANS, OUT_LEN);
+    const minima = new Uint8Array(snapshot, OFF_MINIMA, OUT_LEN);
+    const maxima = new Uint8Array(snapshot, OFF_MAXIMA, OUT_LEN);
 
     return {
       width,

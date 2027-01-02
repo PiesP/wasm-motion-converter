@@ -109,7 +109,7 @@ describe('owned VP8 conversion-owned host adapter', () => {
           );
         }
       );
-      expect(result.steps).toBe(391);
+      expect(result.steps).toBe(389);
       expect(result.finalizedVp8Bytes).toBe(119);
     } finally {
       encoder.retire();

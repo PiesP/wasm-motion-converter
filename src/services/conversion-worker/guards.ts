@@ -285,6 +285,11 @@ export function isWorkerRequest(value: unknown): value is WorkerRequest {
           value.indexSnapshot.sourceSize !== value.inputBlob.size)
       )
         return false;
+      if (
+        value.demuxModule !== undefined &&
+        !(typeof WebAssembly !== 'undefined' && value.demuxModule instanceof WebAssembly.Module)
+      )
+        return false;
       return true;
     }
     case 'abort': {

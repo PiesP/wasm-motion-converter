@@ -203,10 +203,15 @@ export class OwnedVp8MemoryBroker implements OwnedVp8Accounting {
   }
 
   /** Blob and final ArrayBuffer are two complete owned output copies. */
-  assertFinalization(): void {
+  assertFinalization(emitBlob = false): void {
     const bytes = this.muxer.retainedBytes;
     if (bytes > this.maxOutputBytes)
       throw new OwnedVp8OutputLimitError('Owned VP8 final output copies exceed the byte limit');
+    if (emitBlob) {
+      this.assertTotal(bytes, 0, 0);
+      this.workerHostCopy.set(0, 0);
+      return;
+    }
     // The output copy is distinct from the retained Blob source.
     this.assertTotal(bytes, 0, bytes);
     this.workerHostCopy.set(0, bytes);

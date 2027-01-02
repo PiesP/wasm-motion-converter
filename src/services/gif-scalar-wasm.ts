@@ -34,6 +34,10 @@ interface QuantizerExports {
   capture_global_palette(handle: number): number;
   remap_retained_global(handle: number): number;
   lzw_encode_retained(handle: number, depth: number, capacity: number): number;
+  set_global_palette?(len: number): number;
+  map_compact_and_remap_in_place?(length: number, colors: number): number;
+  worker_hash?(): number;
+  worker_used_global?(): number;
 }
 
 export class GifScalarLoadError extends Error {}
@@ -62,7 +66,8 @@ export interface GifScalarQuantizer {
     frame: Pick<VideoFrame, 'allocationSize' | 'copyTo' | 'displayWidth' | 'displayHeight'>,
     width: number,
     height: number,
-    strength: number
+    strength: number,
+    allowNonRetained?: boolean
   ): Promise<Uint8Array | null>;
   prepare(rgba: Uint8Array, width: number, height: number, strength: number): void;
   quantizePrepared(colors: number): number[][];
@@ -80,6 +85,19 @@ export interface GifScalarQuantizer {
   mapPalette(rgba: Uint8Array, palette: number[][]): Uint8Array;
   /** Borrowed view: consumed before the next module operation. */
   compress(indices: Uint8Array, depth: number): Uint8Array;
+  /** Optional additive ABI3 worker fast path: map, compact, remap, and LZW fully in WASM. */
+  setWorkerGlobalPalette?(palette: number[][] | null): void;
+  encodeWorkerPrepared?(
+    maxColors: number,
+    globalPaletteLength: number
+  ): {
+    indexed: Uint8Array;
+    palette: number[][];
+    colorHash: number;
+    compressed: Uint8Array;
+    depth: number;
+    useGlobalPalette: boolean;
+  } | null;
 }
 
 async function fetchGifScalarWasm(signal?: AbortSignal): Promise<Response> {
@@ -102,18 +120,33 @@ async function fetchGifScalarWasm(signal?: AbortSignal): Promise<Response> {
   return response;
 }
 
+const resolvedModuleCache = new WeakMap<typeof fetch, WebAssembly.Module>();
+
 /** Compile without allocating linear memory so loading can overlap demuxing. */
-export async function compileGifScalarModule(signal?: AbortSignal): Promise<WebAssembly.Module> {
-  const response = await fetchGifScalarWasm(signal);
-  let module: WebAssembly.Module;
-  try {
-    module = await WebAssembly.compileStreaming(response);
-  } catch (error) {
-    if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
-    throw new GifScalarLoadError('GIF scalar WASM compilation failed', { cause: error });
+export function compileGifScalarModule(signal?: AbortSignal): Promise<WebAssembly.Module> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Conversion cancelled', 'AbortError'));
   }
-  if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
-  return module;
+  const fetchImpl = globalThis.fetch;
+  if (typeof fetchImpl === 'function') {
+    const cached = resolvedModuleCache.get(fetchImpl);
+    if (cached) return Promise.resolve(cached);
+  }
+  return (async () => {
+    const response = await fetchGifScalarWasm(signal);
+    let module: WebAssembly.Module;
+    try {
+      module = await WebAssembly.compileStreaming(response);
+    } catch (error) {
+      if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
+      throw new GifScalarLoadError('GIF scalar WASM compilation failed', { cause: error });
+    }
+    if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
+    if (typeof fetchImpl === 'function') {
+      resolvedModuleCache.set(fetchImpl, module);
+    }
+    return module;
+  })();
 }
 
 /** One module instance belongs to one encodeGif call on either existing route. */
@@ -315,18 +348,18 @@ export async function createGifScalarQuantizer(
     preparedInput = rgba;
     abort();
   }
-  quantizer.prepareNative = async (frame, width, height, strength) => {
+  quantizer.prepareNative = async (frame, width, height, strength, allowNonRetained = false) => {
     abort();
     const length = width * height * 4;
     if (!Number.isInteger(strength) || strength < 0 || strength > 255)
       throw new GifScalarAbiError('Invalid GIF dither strength');
     if (
       nativeInputUnsupported ||
-      !retainedEnabled ||
+      (!retainedEnabled && !allowNonRetained) ||
       !Number.isSafeInteger(length) ||
       width !== frame.displayWidth ||
       height !== frame.displayHeight ||
-      retainedPixelCount !== width * height
+      (retainedEnabled && retainedPixelCount !== width * height)
     )
       return null;
     const opts: VideoFrameCopyToOptions = {
@@ -588,8 +621,13 @@ export async function createGifScalarQuantizer(
     if (wasm.indices_ptr() !== wasm.input_ptr())
       throw new GifScalarAbiError('GIF scalar WASM index offset is invalid');
     const view = checkedView(wasm.indices_ptr(), count);
-    if (view.some((index) => index >= palette.length))
-      throw new GifScalarResultError('GIF scalar WASM palette index is invalid');
+    if (palette.length < 256) {
+      for (let i = 0; i < view.length; i++) {
+        if (view[i]! >= palette.length) {
+          throw new GifScalarResultError('GIF scalar WASM palette index is invalid');
+        }
+      }
+    }
     abort();
     return view.slice();
   };
@@ -625,5 +663,77 @@ export async function createGifScalarQuantizer(
     abort();
     return checkedView(pointer, length);
   };
+  if (
+    typeof wasm.set_global_palette === 'function' &&
+    typeof wasm.map_compact_and_remap_in_place === 'function' &&
+    typeof wasm.worker_hash === 'function' &&
+    typeof wasm.worker_used_global === 'function'
+  ) {
+    const setGlobal = wasm.set_global_palette;
+    const mapCompactRemap = wasm.map_compact_and_remap_in_place;
+    const getWorkerHash = wasm.worker_hash;
+    const getWorkerUsedGlobal = wasm.worker_used_global;
+    quantizer.setWorkerGlobalPalette = (palette) => {
+      abort();
+      if (palette === null) {
+        setGlobal(0);
+        return;
+      }
+      const bytes = checkedView(wasm.palette_ptr(), palette.length * 3);
+      for (let i = 0; i < palette.length; i++) {
+        const c = palette[i]!;
+        const off = i * 3;
+        bytes[off] = c[0]!;
+        bytes[off + 1] = c[1]!;
+        bytes[off + 2] = c[2]!;
+      }
+      const status = setGlobal(palette.length);
+      if (status !== 0) throwStatus(status, 'set_global_palette');
+    };
+    quantizer.encodeWorkerPrepared = (maxColors, globalPaletteLength) => {
+      abort();
+      if (preparedInput === null) return null;
+      const count = wasm.quantize(reservedLength, maxColors);
+      if (count < 0) throwStatus(count, 'quantization');
+      if (!Number.isInteger(count) || count < 1 || count > maxColors) {
+        throw new GifScalarResultError('GIF scalar WASM palette count is invalid');
+      }
+      preparedInput = null;
+      lastInput = null;
+      const compactLen = mapCompactRemap(reservedLength, count);
+      if (compactLen < 0) throwStatus(compactLen, 'map_compact_and_remap_in_place');
+      const paletteBytes = checkedView(wasm.palette_ptr(), compactLen * 3);
+      const palette: number[][] = [];
+      for (let i = 0; i < compactLen; i++) {
+        const off = i * 3;
+        palette.push([paletteBytes[off]!, paletteBytes[off + 1]!, paletteBytes[off + 2]!]);
+      }
+      const colorHash = getWorkerHash() >>> 0;
+      const useGlobalPalette = getWorkerUsedGlobal() !== 0;
+      const activeLen = useGlobalPalette ? globalPaletteLength : compactLen;
+      const depth = Math.max(2, Math.ceil(Math.log2(Math.max(2, activeLen))));
+      const pixels = reservedLength / 4;
+      const bound = wasm.lzw_bound(pixels);
+      const outputPtr = wasm.lzw_output_ptr();
+      if (
+        !validOffset(bound) ||
+        bound < 1 ||
+        !validOffset(outputPtr) ||
+        outputPtr !== wasm.indices_ptr() + pixels
+      ) {
+        throw new GifScalarAbiError('GIF scalar WASM compression extent is invalid');
+      }
+      admit(outputPtr + bound, reservedLength);
+      const length = wasm.lzw_encode(pixels, depth, bound);
+      if (length < 0) throwStatus(length, 'LZW compression');
+      if (length < 1 || length > bound) {
+        throw new GifScalarResultError('GIF scalar WASM compression length is invalid');
+      }
+      const indexed = checkedView(wasm.indices_ptr(), pixels).slice();
+      const compressed = checkedView(outputPtr, length).slice();
+      abort();
+      return { indexed, palette, colorHash, compressed, depth, useGlobalPalette };
+    };
+  }
   return quantizer;
 }

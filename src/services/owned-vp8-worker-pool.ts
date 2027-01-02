@@ -3,6 +3,7 @@
 
 import { getErrorMessage } from '@piesp/browser-core/error';
 import { isRecord } from '@piesp/browser-core/util';
+import type { VideoRotation } from '@t/conversion-types';
 
 import { globalBufferPool } from './buffer-pool';
 import type { FrameMemoryReservation } from './frame-memory';
@@ -110,6 +111,29 @@ export class OwnedVp8WorkerPool {
       return null;
     }
 
+    const factory = options.workerFactory ?? createEncoderWorker;
+    const slots: WorkerSlot[] = [];
+    const terminateSlots = (): void => {
+      for (const slot of slots) {
+        try {
+          slot.worker.terminate();
+        } catch {
+          // Ignore teardown errors.
+        }
+        options.broker.releaseWorker(slot.index);
+      }
+    };
+    // Spawn worker threads concurrently with WASM module loading so ES module
+    // parse/boot overlaps network fetch and compilation.
+    for (let i = 0; i < count; i++) {
+      try {
+        slots.push({ index: i, worker: factory(), busy: false });
+      } catch {
+        terminateSlots();
+        return null;
+      }
+    }
+
     let compiled;
     try {
       compiled = await loadCompiledOwnedVp8Module({
@@ -117,17 +141,12 @@ export class OwnedVp8WorkerPool {
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (err) {
-      for (let i = 0; i < count; i++) options.broker.releaseWorker(i);
+      terminateSlots();
+      for (let i = slots.length; i < count; i++) options.broker.releaseWorker(i);
       throw err;
     }
 
-    const factory = options.workerFactory ?? createEncoderWorker;
-    const slots: WorkerSlot[] = [];
     try {
-      for (let i = 0; i < count; i++) {
-        const worker = factory();
-        slots.push({ index: i, worker, busy: false });
-      }
       await Promise.all(
         slots.map(
           (slot) =>
@@ -164,14 +183,7 @@ export class OwnedVp8WorkerPool {
         )
       );
     } catch {
-      for (const slot of slots) {
-        try {
-          slot.worker.terminate();
-        } catch {
-          // Ignore teardown errors.
-        }
-        options.broker.releaseWorker(slot.index);
-      }
+      terminateSlots();
       return null;
     }
 
@@ -303,7 +315,7 @@ export class OwnedVp8WorkerPool {
     void taskPromise.catch(() => undefined);
 
     const payloadPixels = rgbData.buffer instanceof ArrayBuffer ? rgbData : rgbData.slice();
-    const transferBuffer = payloadPixels.buffer;
+    const transferBuffer = payloadPixels.buffer as ArrayBuffer;
     try {
       slot.worker.postMessage(
         {
@@ -321,7 +333,67 @@ export class OwnedVp8WorkerPool {
         },
         [transferBuffer]
       );
+      globalBufferPool.releaseTransferred(transferBuffer);
     } catch (err) {
+      this.tasks.delete(id);
+      slot.busy = false;
+      target.release();
+      const error = err instanceof Error ? err : new Error(getErrorMessage(err));
+      this.recordFailure(error);
+      throw error;
+    }
+  }
+
+  async submitVideoFrame(
+    frame: VideoFrame,
+    target: FrameMemoryReservation,
+    timing: PresentationInterval,
+    settings: OwnedVp8Settings,
+    rotation: VideoRotation = 0
+  ): Promise<void> {
+    if (this.failure) {
+      frame.close();
+      target.release();
+      throw this.failure;
+    }
+    let slot: WorkerSlot;
+    try {
+      slot = await this.acquireIdleSlot();
+    } catch (err) {
+      frame.close();
+      target.release();
+      throw err;
+    }
+    const id = this.nextTaskId++;
+    const frameIndex = this.nextSubmitIndex++;
+    slot.busy = true;
+    const taskPromise = new Promise<OwnedVp8OrderedResult>((resolve, reject) => {
+      this.tasks.set(id, { frameIndex, workerIndex: slot.index, target, timing, resolve, reject });
+    });
+    void taskPromise.catch(() => undefined);
+
+    try {
+      slot.worker.postMessage(
+        {
+          type: 'vp8-encode-frame',
+          id,
+          frame,
+          width: settings.width,
+          height: settings.height,
+          quality: settings.quality,
+          rotation,
+          outputLimit: settings.outputLimit,
+          externalLiveBytes: settings.externalLiveBytes,
+          retainedOutputBytes: settings.retainedOutputBytes,
+        },
+        [frame]
+      );
+    } catch (err) {
+      try {
+        frame.close();
+      } catch {
+        // Already closed or detached.
+      }
       this.tasks.delete(id);
       slot.busy = false;
       target.release();

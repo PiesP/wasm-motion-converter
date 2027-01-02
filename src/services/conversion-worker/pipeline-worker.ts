@@ -23,13 +23,13 @@ import { clearCanvasCache, resolveConversionDimensions } from '@services/frame-u
 import { encodeGif, type GifChunkSink } from '@services/gif-encoder-service';
 import { compileGifScalarModule } from '@services/gif-scalar-wasm';
 import { selectedDurationMs } from '@services/output-limits';
+import { setCompiledOwnedDemuxModule } from '@services/owned-demux-module-state';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import {
   discardOwnedVp8Module,
   getOwnedVp8ModuleBytes,
   waitForOwnedVp8Load,
 } from '@services/owned-vp8-module-state';
-import { encodeWebpOwned } from '@services/webp-encoder-service';
 import {
   BYTES_PER_MB,
   DEFAULT_FPS,
@@ -114,7 +114,8 @@ export function runWorkerPipeline(
   duration: number | undefined,
   framerate: number | undefined,
   indexSnapshot: OwnedInputIndexSnapshot | undefined,
-  gifSink: GifChunkSink
+  gifSink: GifChunkSink,
+  demuxModule?: WebAssembly.Module
 ): Promise<{ persistedBytes: number; profile?: ConversionProfileReport }>;
 export function runWorkerPipeline(
   input: ArrayBuffer | Blob,
@@ -125,7 +126,9 @@ export function runWorkerPipeline(
   config?: SerializedDecoderConfig,
   duration?: number,
   framerate?: number,
-  indexSnapshot?: OwnedInputIndexSnapshot
+  indexSnapshot?: OwnedInputIndexSnapshot,
+  gifSink?: undefined,
+  demuxModule?: WebAssembly.Module
 ): Promise<{ outputBuffer: ArrayBuffer | Blob; profile?: ConversionProfileReport }>;
 export async function runWorkerPipeline(
   input: ArrayBuffer | Blob,
@@ -137,13 +140,15 @@ export async function runWorkerPipeline(
   duration?: number,
   framerate?: number,
   indexSnapshot?: OwnedInputIndexSnapshot,
-  gifSink?: GifChunkSink
+  gifSink?: GifChunkSink,
+  demuxModule?: WebAssembly.Module
 ): Promise<
   ({ outputBuffer: ArrayBuffer | Blob } | { persistedBytes: number }) & {
     profile?: ConversionProfileReport;
   }
 > {
   if (gifSink && options.format !== 'gif') throw new Error('Persistent output requires GIF');
+  if (demuxModule) setCompiledOwnedDemuxModule(demuxModule);
   const pipelineStart = performance.now();
   const previousLoad = waitForOwnedVp8Load(signal);
   if (previousLoad) await previousLoad;
@@ -474,6 +479,7 @@ export async function runWorkerPipeline(
           webpDecimation,
         });
 
+        const { encodeWebpOwned } = await import('@services/webp-encoder-service');
         const webpResult = await encodeWebpOwned(
           demuxResult,
           {

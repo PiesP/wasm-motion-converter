@@ -2,8 +2,8 @@
 // Copyright (c) 2026 PiesP
 
 use core::arch::wasm32::{
-    memory_size, u32x4, u32x4_add, u32x4_extract_lane, u32x4_mul, u32x4_shr, u32x4_splat,
-    u8x16_max, u8x16_min, u8x16_splat, v128, v128_and, v128_load, v128_store,
+    i8x16_swizzle, memory_size, u32x4, u32x4_add, u32x4_extract_lane, u32x4_mul, u32x4_shr,
+    u32x4_splat, u8x16, u8x16_max, u8x16_min, u8x16_splat, v128, v128_and, v128_load, v128_store,
 };
 
 use crate::palette::{MOTION_SCRATCH_ALIGN, MOTION_SCRATCH_BYTES};
@@ -122,9 +122,16 @@ pub extern "C" fn compute_motion(width: u32, height: u32, stride: u32) -> i32 {
     if s == 4 {
         compute_rgba_simd(pixels, w, h, out);
     } else {
-        compute_rgb_scalar(pixels, w, h, out);
+        compute_rgb_simd(pixels, w, h, out);
     }
     0
+}
+
+#[inline(always)]
+fn lane_dot_0123(v: v128) -> u64 {
+    let mut lanes = [0u32; 4];
+    unsafe { v128_store(lanes.as_mut_ptr() as *mut v128, v) };
+    lanes[1] as u64 + lanes[2] as u64 * 2 + lanes[3] as u64 * 3
 }
 
 fn compute_rgba_simd(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
@@ -173,33 +180,63 @@ fn compute_rgba_simd(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
                 let mut v_r_row = u32x4_splat(0);
                 let mut v_g_row = u32x4_splat(0);
                 let mut v_b_row = u32x4_splat(0);
-                let mut v_r_x = u32x4_splat(0);
-                let mut v_g_x = u32x4_splat(0);
-                let mut v_b_x = u32x4_splat(0);
-                let mut v_dx = lane_dx;
 
-                for q in 0..quads {
-                    let v = unsafe { v128_load(row_ptr.add(q * 16) as *const v128) };
-                    v_min = u8x16_min(v_min, v);
-                    v_max = u8x16_max(v_max, v);
-                    let r = v128_and(v, mask_ff);
-                    let g = v128_and(u32x4_shr(v, 8), mask_ff);
-                    let b = v128_and(u32x4_shr(v, 16), mask_ff);
-                    v_r_row = u32x4_add(v_r_row, r);
-                    v_g_row = u32x4_add(v_g_row, g);
-                    v_b_row = u32x4_add(v_b_row, b);
-                    v_r_x = u32x4_add(v_r_x, u32x4_mul(r, v_dx));
-                    v_g_x = u32x4_add(v_g_x, u32x4_mul(g, v_dx));
-                    v_b_x = u32x4_add(v_b_x, u32x4_mul(b, v_dx));
-                    v_dx = u32x4_add(v_dx, u32x4_splat(4));
+                let (mut row_r, mut row_g, mut row_b);
+                if quads <= 4096 {
+                    let mut v_r_acc = u32x4_splat(0);
+                    let mut v_g_acc = u32x4_splat(0);
+                    let mut v_b_acc = u32x4_splat(0);
+                    for q in 0..quads {
+                        let v = unsafe { v128_load(row_ptr.add(q * 16) as *const v128) };
+                        v_min = u8x16_min(v_min, v);
+                        v_max = u8x16_max(v_max, v);
+                        let r = v128_and(v, mask_ff);
+                        let g = v128_and(u32x4_shr(v, 8), mask_ff);
+                        let b = v128_and(u32x4_shr(v, 16), mask_ff);
+                        v_r_row = u32x4_add(v_r_row, r);
+                        v_g_row = u32x4_add(v_g_row, g);
+                        v_b_row = u32x4_add(v_b_row, b);
+                        v_r_acc = u32x4_add(v_r_acc, v_r_row);
+                        v_g_acc = u32x4_add(v_g_acc, v_g_row);
+                        v_b_acc = u32x4_add(v_b_acc, v_b_row);
+                    }
+                    let q64 = quads as u64;
+                    row_r = hsum_u32x4(v_r_row);
+                    row_g = hsum_u32x4(v_g_row);
+                    row_b = hsum_u32x4(v_b_row);
+                    r_x += 4 * (q64 * row_r as u64 - hsum_u32x4(v_r_acc) as u64)
+                        + lane_dot_0123(v_r_row);
+                    g_x += 4 * (q64 * row_g as u64 - hsum_u32x4(v_g_acc) as u64)
+                        + lane_dot_0123(v_g_row);
+                    b_x += 4 * (q64 * row_b as u64 - hsum_u32x4(v_b_acc) as u64)
+                        + lane_dot_0123(v_b_row);
+                } else {
+                    let mut v_r_x = u32x4_splat(0);
+                    let mut v_g_x = u32x4_splat(0);
+                    let mut v_b_x = u32x4_splat(0);
+                    let mut v_dx = lane_dx;
+                    for q in 0..quads {
+                        let v = unsafe { v128_load(row_ptr.add(q * 16) as *const v128) };
+                        v_min = u8x16_min(v_min, v);
+                        v_max = u8x16_max(v_max, v);
+                        let r = v128_and(v, mask_ff);
+                        let g = v128_and(u32x4_shr(v, 8), mask_ff);
+                        let b = v128_and(u32x4_shr(v, 16), mask_ff);
+                        v_r_row = u32x4_add(v_r_row, r);
+                        v_g_row = u32x4_add(v_g_row, g);
+                        v_b_row = u32x4_add(v_b_row, b);
+                        v_r_x = u32x4_add(v_r_x, u32x4_mul(r, v_dx));
+                        v_g_x = u32x4_add(v_g_x, u32x4_mul(g, v_dx));
+                        v_b_x = u32x4_add(v_b_x, u32x4_mul(b, v_dx));
+                        v_dx = u32x4_add(v_dx, u32x4_splat(4));
+                    }
+                    row_r = hsum_u32x4(v_r_row);
+                    row_g = hsum_u32x4(v_g_row);
+                    row_b = hsum_u32x4(v_b_row);
+                    r_x += hsum_u32x4(v_r_x) as u64;
+                    g_x += hsum_u32x4(v_g_x) as u64;
+                    b_x += hsum_u32x4(v_b_x) as u64;
                 }
-
-                let mut row_r = hsum_u32x4(v_r_row);
-                let mut row_g = hsum_u32x4(v_g_row);
-                let mut row_b = hsum_u32x4(v_b_row);
-                r_x += hsum_u32x4(v_r_x) as u64;
-                g_x += hsum_u32x4(v_g_x) as u64;
-                b_x += hsum_u32x4(v_b_x) as u64;
 
                 let mut off = y * row_bytes + tail_start * 4;
                 for x in tail_start..right {
@@ -295,8 +332,10 @@ fn compute_rgba_simd(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
     }
 }
 
-fn compute_rgb_scalar(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
+fn compute_rgb_simd(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
     let row_bytes = w * 3;
+    let mask_ff = u32x4_splat(0xff);
+    let unpack_rgb = u8x16(0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16);
     for tile_row in 0..TILE_COLS {
         let top = ceil_div16(tile_row * h);
         let bottom = ceil_div16((tile_row + 1) * h);
@@ -310,6 +349,8 @@ fn compute_rgb_scalar(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
                 continue;
             }
             out.counts[tile] = count as u32;
+            let tw = right - left;
+            let quads = tw >> 2;
             let mut r_sum: u32 = 0;
             let mut g_sum: u32 = 0;
             let mut b_sum: u32 = 0;
@@ -319,6 +360,8 @@ fn compute_rgb_scalar(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
             let mut r_y: u64 = 0;
             let mut g_y: u64 = 0;
             let mut b_y: u64 = 0;
+            let mut v_min = u8x16_splat(255);
+            let mut v_max = u8x16_splat(0);
             let mut r_min: u8 = 255;
             let mut g_min: u8 = 255;
             let mut b_min: u8 = 255;
@@ -326,11 +369,51 @@ fn compute_rgb_scalar(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
             let mut g_max: u8 = 0;
             let mut b_max: u8 = 0;
             for y in top..bottom {
-                let mut row_r: u32 = 0;
-                let mut row_g: u32 = 0;
-                let mut row_b: u32 = 0;
-                let mut off = y * row_bytes + left * 3;
-                for x in left..right {
+                let row_start = y * row_bytes + left * 3;
+                let mut v_r_row = u32x4_splat(0);
+                let mut v_g_row = u32x4_splat(0);
+                let mut v_b_row = u32x4_splat(0);
+                let mut v_r_acc = u32x4_splat(0);
+                let mut v_g_acc = u32x4_splat(0);
+                let mut v_b_acc = u32x4_splat(0);
+                let mut done_quads = 0usize;
+                if quads <= 4096 {
+                    for q in 0..quads {
+                        let off = row_start + q * 12;
+                        if off + 16 > pixels.len() {
+                            break;
+                        }
+                        let raw = unsafe { v128_load(pixels.as_ptr().add(off) as *const v128) };
+                        let v = i8x16_swizzle(raw, unpack_rgb);
+                        v_min = u8x16_min(v_min, v);
+                        v_max = u8x16_max(v_max, v);
+                        let r = v128_and(v, mask_ff);
+                        let g = v128_and(u32x4_shr(v, 8), mask_ff);
+                        let b = v128_and(u32x4_shr(v, 16), mask_ff);
+                        v_r_row = u32x4_add(v_r_row, r);
+                        v_g_row = u32x4_add(v_g_row, g);
+                        v_b_row = u32x4_add(v_b_row, b);
+                        v_r_acc = u32x4_add(v_r_acc, v_r_row);
+                        v_g_acc = u32x4_add(v_g_acc, v_g_row);
+                        v_b_acc = u32x4_add(v_b_acc, v_b_row);
+                        done_quads += 1;
+                    }
+                }
+                let q64 = done_quads as u64;
+                let mut row_r = hsum_u32x4(v_r_row);
+                let mut row_g = hsum_u32x4(v_g_row);
+                let mut row_b = hsum_u32x4(v_b_row);
+                if done_quads > 0 {
+                    r_x += 4 * (q64 * row_r as u64 - hsum_u32x4(v_r_acc) as u64)
+                        + lane_dot_0123(v_r_row);
+                    g_x += 4 * (q64 * row_g as u64 - hsum_u32x4(v_g_acc) as u64)
+                        + lane_dot_0123(v_g_row);
+                    b_x += 4 * (q64 * row_b as u64 - hsum_u32x4(v_b_acc) as u64)
+                        + lane_dot_0123(v_b_row);
+                }
+                let tail_start = left + (done_quads << 2);
+                let mut off = y * row_bytes + tail_start * 3;
+                for x in tail_start..right {
                     let dx = (x - left) as u64;
                     let r = pixels[off];
                     let g = pixels[off + 1];
@@ -368,6 +451,33 @@ fn compute_rgb_scalar(pixels: &[u8], w: usize, h: usize, out: &mut MotionOut) {
                 r_y += (row_r as u64) * dy;
                 g_y += (row_g as u64) * dy;
                 b_y += (row_b as u64) * dy;
+            }
+            let mut min_arr = [0u8; 16];
+            let mut max_arr = [0u8; 16];
+            unsafe {
+                v128_store(min_arr.as_mut_ptr() as *mut v128, v_min);
+                v128_store(max_arr.as_mut_ptr() as *mut v128, v_max);
+            }
+            for k in 0..4 {
+                let p = k * 4;
+                if min_arr[p] < r_min {
+                    r_min = min_arr[p];
+                }
+                if min_arr[p + 1] < g_min {
+                    g_min = min_arr[p + 1];
+                }
+                if min_arr[p + 2] < b_min {
+                    b_min = min_arr[p + 2];
+                }
+                if max_arr[p] > r_max {
+                    r_max = max_arr[p];
+                }
+                if max_arr[p + 1] > g_max {
+                    g_max = max_arr[p + 1];
+                }
+                if max_arr[p + 2] > b_max {
+                    b_max = max_arr[p + 2];
+                }
             }
             let idx = tile * CHANNELS;
             let c32 = count as u32;

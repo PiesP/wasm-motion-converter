@@ -567,13 +567,45 @@ impl Plane {
         // Each difference subtracts a subset. Neither low lane (count
         // or green) can borrow from its neighbor, so unpack only once.
         if !prefix.wide {
-            let hh = prefix.sums[base + self.high_high];
-            let lh = prefix.sums[base + self.low_high];
-            let hl = prefix.sums[base + self.high_low];
-            let ll = prefix.sums[base + self.low_low];
-            return Moments::unpack(core::array::from_fn(|k| (hh[k] - lh[k]) - (hl[k] - ll[k])));
+            #[cfg(target_feature = "simd128")]
+            {
+                use core::arch::wasm32::{i32x4_sub, v128_load, v128_store};
+                // SAFETY: each sums entry is [u64; 2] (16 bytes); wasm32 v128
+                // accepts arbitrary alignment and non-wide lanes never borrow.
+                let diff = unsafe {
+                    let hh = v128_load(prefix.sums[base + self.high_high].as_ptr().cast());
+                    let lh = v128_load(prefix.sums[base + self.low_high].as_ptr().cast());
+                    let hl = v128_load(prefix.sums[base + self.high_low].as_ptr().cast());
+                    let ll = v128_load(prefix.sums[base + self.low_low].as_ptr().cast());
+                    i32x4_sub(i32x4_sub(hh, lh), i32x4_sub(hl, ll))
+                };
+                let mut packed = [0u64; 2];
+                unsafe { v128_store(packed.as_mut_ptr().cast(), diff) };
+                return Moments::unpack(packed);
+            }
+            #[cfg(not(target_feature = "simd128"))]
+            {
+                let hh = prefix.sums[base + self.high_high];
+                let lh = prefix.sums[base + self.low_high];
+                let hl = prefix.sums[base + self.high_low];
+                let ll = prefix.sums[base + self.low_low];
+                return Moments::unpack(core::array::from_fn(|k| (hh[k] - lh[k]) - (hl[k] - ll[k])));
+            }
         }
         self.wide_area(prefix, base)
+    }
+
+    #[inline]
+    fn count_at(&self, prefix: &Prefix, boundary: u8) -> u32 {
+        let base = usize::from(boundary) * self.stride;
+        if !prefix.wide {
+            let hh = prefix.sums[base + self.high_high][0] as u32;
+            let lh = prefix.sums[base + self.low_high][0] as u32;
+            let hl = prefix.sums[base + self.high_low][0] as u32;
+            let ll = prefix.sums[base + self.low_low][0] as u32;
+            return (hh - lh) - (hl - ll);
+        }
+        self.wide_area(prefix, base).count
     }
 
     #[cold]
@@ -613,13 +645,13 @@ impl Leaf {
 
     fn new(
         prefix: &Prefix,
-        bounds: Bounds,
+        mut bounds: Bounds,
         total: Moments,
         method: PaletteMethod,
         search: bool,
     ) -> Self {
         let cut = if search && total.count > 1 {
-            best_cut(prefix, bounds, total, method)
+            best_cut(prefix, &mut bounds, total, method)
         } else {
             None
         };
@@ -642,26 +674,42 @@ fn next_split(leaves: &[Leaf]) -> Option<(usize, Cut)> {
     best
 }
 
-fn best_cut(prefix: &Prefix, bounds: Bounds, total: Moments, method: PaletteMethod) -> Option<Cut> {
+fn best_cut(
+    prefix: &Prefix,
+    bounds: &mut Bounds,
+    total: Moments,
+    method: PaletteMethod,
+) -> Option<Cut> {
     let mut best: Option<Cut> = None;
     let mut longest_span = 0;
 
     for (axis, bin_width) in [8, 4, 8].into_iter().enumerate() {
-        let plane = Plane::new(bounds, axis);
+        let plane = Plane::new(*bounds, axis);
         let base = plane.at(prefix, bounds.low[axis]);
+        let base_count = base.count;
         let mut first_valid = 0;
         let mut last_valid = 0;
         let mut smallest_imbalance = u32::MAX;
         let mut median = None;
+        let mut prev_count = 0u32;
+        let mut new_low = bounds.low[axis];
+        let mut new_high = bounds.high[axis];
 
         for boundary in bounds.low[axis] + 1..bounds.high[axis] {
-            let lower = plane.at(prefix, boundary).minus(base);
-            if lower.count == 0 {
+            let count = plane.count_at(prefix, boundary) - base_count;
+            if count == 0 {
+                new_low = boundary;
                 continue;
             }
-            if lower.count == total.count {
+            if count == total.count {
+                new_high = boundary;
                 break;
             }
+            if method == PaletteMethod::Variance && count == prev_count {
+                continue;
+            }
+            prev_count = count;
+            let lower = plane.at(prefix, boundary).minus(base);
 
             match method {
                 PaletteMethod::Variance => {
@@ -696,6 +744,8 @@ fn best_cut(prefix: &Prefix, bounds: Bounds, total: Moments, method: PaletteMeth
                 }
             }
         }
+        bounds.low[axis] = new_low;
+        bounds.high[axis] = new_high;
 
         if first_valid != 0 {
             let span = (usize::from(last_valid - first_valid) + 1) * bin_width;

@@ -107,6 +107,9 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
   const isSelectionPreviewing = () => previewMode() !== undefined;
   let previewRun: PreviewRun | undefined;
   let surface: HTMLCanvasElement | undefined;
+  let surfaceCtx: CanvasRenderingContext2D | null = null;
+  let surfaceCtxOwner: HTMLCanvasElement | undefined;
+  let lastPaintedTimestamp: number | null = null;
 
   let previewTick: number | undefined;
   let prepareTrimSubmission: (() => boolean) | undefined;
@@ -155,6 +158,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
 
   const stopSelectionPreview = (): void => {
     endSelectionPreview();
+    lastPaintedTimestamp = null;
     previewVideoElement?.pause();
   };
 
@@ -240,6 +244,7 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
       return;
     }
     run.segment = (run.segment + 1) % run.segments.length;
+    lastPaintedTimestamp = null;
     video.currentTime = run.segments[run.segment]![0];
     if (ended || video.paused) playPreview(run);
   };
@@ -267,12 +272,19 @@ const FileDropzone: Component<FileDropzoneProps> = (props) => {
         (frame.timestamp < Math.round(start * 1e6) && video.currentTime > start + 0.001)
       )
         return;
+      if (frame.timestamp === lastPaintedTimestamp && surface.width > 0) return;
       if (!surface.width) {
         const ratio = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
         surface.width = Math.max(1, Math.round(video.videoWidth * ratio));
         surface.height = Math.max(1, Math.round(video.videoHeight * ratio));
+        lastPaintedTimestamp = null;
       }
-      surface.getContext('2d')?.drawImage(frame, 0, 0, surface.width, surface.height);
+      if (surfaceCtxOwner !== surface) {
+        surfaceCtx = surface.getContext('2d');
+        surfaceCtxOwner = surface;
+      }
+      surfaceCtx?.drawImage(frame, 0, 0, surface.width, surface.height);
+      lastPaintedTimestamp = frame.timestamp;
     } finally {
       frame.close();
     }

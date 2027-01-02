@@ -19,13 +19,9 @@ import { isRecord } from '@piesp/browser-core/util';
 import type { VideoRotation } from '@t/conversion-types';
 import { MAX_FRAME_PIXEL_COUNT } from '@utils/constants';
 
-import { compactIndexedPalette, gifColorDepth, remapToGifGlobalPalette } from './gif-palette-utils';
-import { createGifScalarQuantizer, type GifScalarQuantizer } from './gif-scalar-wasm';
-import {
-  instantiateOwnedVp8FromModule,
-  type OwnedVp8Encoder,
-  type OwnedVp8Settings,
-} from './owned-vp8-core';
+type GifPaletteUtils = typeof import('./gif-palette-utils');
+import type { GifScalarQuantizer } from './gif-scalar-wasm';
+import type { OwnedVp8Encoder, OwnedVp8Settings } from './owned-vp8-core';
 import { takeCanvasWebpForTransfer } from './webp-bitstream';
 
 // ─── Worker Entry Point ────────────────────────────────────────────
@@ -243,8 +239,75 @@ async function handleDirectFrameEncode(
 
 let vp8Encoder: OwnedVp8Encoder | null = null;
 let vp8LinearCapacityBytes = 0;
+let vp8FrameBuf: Uint8Array | null = null;
+let vp8CopyStrategy: 'RGBX' | 'BGRX' | 'canvas' | null = null;
+
+function canReadGifFrame(frame: VideoFrame, width: number, height: number): boolean {
+  if (
+    frame.format !== 'I420' &&
+    frame.format !== 'I422' &&
+    frame.format !== 'I444' &&
+    frame.format !== 'NV12'
+  )
+    return false;
+  const rect = frame.visibleRect;
+  if (
+    !rect ||
+    rect.x !== 0 ||
+    rect.y !== 0 ||
+    rect.width !== width ||
+    rect.height !== height ||
+    frame.displayWidth !== width ||
+    frame.displayHeight !== height ||
+    ('rotation' in frame && frame.rotation !== 0) ||
+    ('flip' in frame && frame.flip)
+  )
+    return false;
+  if (frame.codedWidth === width && frame.codedHeight === height) return true;
+  const space = frame.colorSpace;
+  return (
+    space.primaries == null &&
+    space.matrix == null &&
+    space.transfer == null &&
+    space.fullRange === false
+  );
+}
+
+function drawFrameToCanvas(
+  frame: VideoFrame,
+  width: number,
+  height: number,
+  rotation: VideoRotation
+): Uint8Array {
+  const { ctx: offCtx } = ensureCanvas(width, height);
+  if (rotation !== 0) offCtx.setTransform(1, 0, 0, 1, 0, 0);
+  const drawWidth = rotation === 90 || rotation === 270 ? height : width;
+  const drawHeight = rotation === 90 || rotation === 270 ? width : height;
+  try {
+    if (rotation === 90) {
+      offCtx.translate(width, 0);
+      offCtx.rotate(Math.PI / 2);
+    } else if (rotation === 180) {
+      offCtx.translate(width, height);
+      offCtx.rotate(Math.PI);
+    } else if (rotation === 270) {
+      offCtx.translate(0, height);
+      offCtx.rotate(-Math.PI / 2);
+    }
+    offCtx.drawImage(frame, 0, 0, drawWidth, drawHeight);
+  } finally {
+    if (rotation !== 0) offCtx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  const imageData = offCtx.getImageData(0, 0, width, height);
+  return new Uint8Array(
+    imageData.data.buffer,
+    imageData.data.byteOffset,
+    imageData.data.byteLength
+  );
+}
 
 let gifQuantizer: GifScalarQuantizer | null = null;
+let gifPaletteUtils: GifPaletteUtils | null = null;
 let gifGlobalPalette: number[][] | null = null;
 let gifWasmCapacityBytes = 0;
 
@@ -296,8 +359,10 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
       vp8Encoder?.retire();
       vp8Encoder = null;
       vp8LinearCapacityBytes = 0;
+      const { instantiateOwnedVp8FromModule } = await import('./owned-vp8-core');
       const compiled = { module, initialPages, sourceBytes: 0 };
       vp8Encoder = await instantiateOwnedVp8FromModule(compiled, {
+        workerMode: true,
         accounting: {
           assertModuleLoad: () => undefined,
           reserve: (linear) => {
@@ -427,10 +492,131 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
     return true;
   }
 
+  if (type === 'vp8-encode-frame') {
+    const id = request.id;
+    const frame = request.frame;
+    const rotation = isValidRotation(request.rotation) ? (request.rotation ?? 0) : null;
+    if (
+      !isEncodeTaskId(id) ||
+      typeof VideoFrame === 'undefined' ||
+      !(frame instanceof VideoFrame) ||
+      !isPositiveSafeInteger(request.width) ||
+      !isPositiveSafeInteger(request.height) ||
+      !isVp8Quality(request.quality) ||
+      rotation === null ||
+      !isPositiveSafeInteger(request.outputLimit) ||
+      !isNonNegativeSafeInteger(request.externalLiveBytes) ||
+      !isNonNegativeSafeInteger(request.retainedOutputBytes)
+    ) {
+      closeVideoFrameSafe(frame);
+      if (isEncodeTaskId(id)) {
+        self.postMessage({ type: 'vp8-error', id, error: 'Invalid VP8 frame encode request' });
+      }
+      return true;
+    }
+    const width = request.width;
+    const height = request.height;
+    const pixelCount = width * height;
+    const inputBytes = pixelCount * RGBA_BYTES_PER_PIXEL;
+    if (
+      !Number.isSafeInteger(pixelCount) ||
+      pixelCount > MAX_FRAME_PIXEL_COUNT ||
+      !Number.isSafeInteger(inputBytes)
+    ) {
+      closeVideoFrameSafe(frame);
+      self.postMessage({ type: 'vp8-error', id, error: 'Invalid VP8 encode geometry' });
+      return true;
+    }
+    if (!vp8Encoder) {
+      closeVideoFrameSafe(frame);
+      self.postMessage({ type: 'vp8-error', id, error: 'VP8 encoder worker is not initialized' });
+      return true;
+    }
+    let pixelSlice: Uint8Array;
+    let layout: 2 | 3 = 2;
+    try {
+      const canCopyNative =
+        rotation === 0 &&
+        frame.displayWidth === width &&
+        frame.displayHeight === height &&
+        (frame.codedWidth ?? width) === width &&
+        (frame.codedHeight ?? height) === height &&
+        vp8CopyStrategy !== 'canvas';
+      let copiedNative = false;
+      if (canCopyNative) {
+        if (!vp8FrameBuf || vp8FrameBuf.byteLength < inputBytes) {
+          vp8FrameBuf = new Uint8Array(inputBytes);
+        }
+        const candidates: ReadonlyArray<'RGBX' | 'BGRX'> =
+          vp8CopyStrategy === 'RGBX' || vp8CopyStrategy === 'BGRX'
+            ? [vp8CopyStrategy]
+            : ['RGBX', 'BGRX'];
+        for (const fmt of candidates) {
+          const opts: VideoFrameCopyToOptions = {
+            format: fmt,
+            rect: { x: 0, y: 0, width, height },
+            layout: [{ offset: 0, stride: width * RGBA_BYTES_PER_PIXEL }],
+          };
+          try {
+            if (frame.allocationSize(opts) !== inputBytes) continue;
+            const layouts = await frame.copyTo(vp8FrameBuf.subarray(0, inputBytes), opts);
+            if (
+              layouts.length === 1 &&
+              layouts[0]?.offset === 0 &&
+              layouts[0]?.stride === width * RGBA_BYTES_PER_PIXEL
+            ) {
+              vp8CopyStrategy = fmt;
+              layout = fmt === 'BGRX' ? 3 : 2;
+              copiedNative = true;
+              break;
+            }
+          } catch {
+            // Try alternate format or fall back to Canvas.
+          }
+        }
+        if (!copiedNative) vp8CopyStrategy = 'canvas';
+      }
+      if (copiedNative) {
+        pixelSlice = vp8FrameBuf!.subarray(0, inputBytes);
+      } else {
+        pixelSlice = drawFrameToCanvas(frame, width, height, rotation);
+        layout = 2;
+      }
+    } catch (err) {
+      self.postMessage({ type: 'vp8-error', id, error: getErrorMessage(err) });
+      return true;
+    } finally {
+      closeVideoFrameSafe(frame);
+    }
+
+    try {
+      const settings: OwnedVp8Settings = {
+        width,
+        height,
+        stride: width * RGBA_BYTES_PER_PIXEL,
+        layout,
+        quality: request.quality,
+        outputLimit: request.outputLimit,
+        externalLiveBytes: Math.max(request.externalLiveBytes, pixelSlice.byteLength),
+        retainedOutputBytes: request.retainedOutputBytes,
+      };
+      let copied: Uint8Array<ArrayBuffer> = new Uint8Array(0);
+      const stats = await vp8Encoder.encode(pixelSlice, settings, (rawVp8) => {
+        copied = rawVp8.slice();
+      });
+      self.postMessage({ type: 'vp8-encoded', id, bitstream: copied, stats }, [copied.buffer]);
+    } catch (err) {
+      self.postMessage({ type: 'vp8-error', id, error: getErrorMessage(err) });
+    }
+    return true;
+  }
+
   if (type === 'vp8-retire') {
     vp8Encoder?.retire();
     vp8Encoder = null;
     vp8LinearCapacityBytes = 0;
+    vp8FrameBuf = null;
+    vp8CopyStrategy = null;
     return true;
   }
 
@@ -447,6 +633,11 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
       gifQuantizer = null;
       gifGlobalPalette = null;
       gifWasmCapacityBytes = 0;
+      const [{ createGifScalarQuantizer }, paletteUtils] = await Promise.all([
+        import('./gif-scalar-wasm'),
+        import('./gif-palette-utils'),
+      ]);
+      gifPaletteUtils = paletteUtils;
       gifQuantizer = await createGifScalarQuantizer(
         () => undefined,
         (bytes) => {
@@ -471,8 +662,10 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
   if (type === 'gif-global') {
     if (request.palette === null) {
       gifGlobalPalette = null;
+      gifQuantizer?.setWorkerGlobalPalette?.(null);
     } else if (isValidGifPalette(request.palette)) {
       gifGlobalPalette = request.palette;
+      gifQuantizer?.setWorkerGlobalPalette?.(request.palette);
     }
     return true;
   }
@@ -546,32 +739,56 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
       return true;
     }
     try {
+      const utils = gifPaletteUtils;
+      if (!utils) throw new Error('GIF palette utils are not initialized');
       const exactRgba = rgbaData.subarray(0, exactBytes);
       gifQuantizer.prepare(exactRgba, width, height, request.ditherStrength);
-      const rawPalette = gifQuantizer.quantizePrepared(request.maxColors);
-      const indexed = gifQuantizer.mapPalette(exactRgba, rawPalette);
-      const compact = compactIndexedPalette(indexed, rawPalette);
-      const useGlobalPalette =
-        gifGlobalPalette !== null &&
-        remapToGifGlobalPalette(indexed, compact.palette, gifGlobalPalette);
-      const activePalette = useGlobalPalette ? gifGlobalPalette! : compact.palette;
-      const depth = gifColorDepth(activePalette.length);
-      const compressed = gifQuantizer.compress(indexed, depth).slice();
-      self.postMessage(
-        {
-          type: 'gif-encoded',
-          id,
-          indexed,
-          palette: compact.palette,
-          colorHash: compact.colorHash,
-          compressed,
-          depth,
-          useGlobalPalette,
-          wasmCapacity: gifWasmCapacityBytes,
-          recycledBuffer: rgbaData.buffer,
-        },
-        [indexed.buffer, compressed.buffer, rgbaData.buffer]
+      const fast = gifQuantizer.encodeWorkerPrepared?.(
+        request.maxColors,
+        gifGlobalPalette?.length ?? 0
       );
+      if (fast) {
+        self.postMessage(
+          {
+            type: 'gif-encoded',
+            id,
+            indexed: fast.indexed,
+            palette: fast.palette,
+            colorHash: fast.colorHash,
+            compressed: fast.compressed,
+            depth: fast.depth,
+            useGlobalPalette: fast.useGlobalPalette,
+            wasmCapacity: gifWasmCapacityBytes,
+            recycledBuffer: rgbaData.buffer,
+          },
+          [fast.indexed.buffer, fast.compressed.buffer, rgbaData.buffer]
+        );
+      } else {
+        const rawPalette = gifQuantizer.quantizePrepared(request.maxColors);
+        const indexed = gifQuantizer.mapPalette(exactRgba, rawPalette);
+        const compact = utils.compactIndexedPalette(indexed, rawPalette);
+        const useGlobalPalette =
+          gifGlobalPalette !== null &&
+          utils.remapToGifGlobalPalette(indexed, compact.palette, gifGlobalPalette);
+        const activePalette = useGlobalPalette ? gifGlobalPalette! : compact.palette;
+        const depth = utils.gifColorDepth(activePalette.length);
+        const compressed = gifQuantizer.compress(indexed, depth).slice();
+        self.postMessage(
+          {
+            type: 'gif-encoded',
+            id,
+            indexed,
+            palette: compact.palette,
+            colorHash: compact.colorHash,
+            compressed,
+            depth,
+            useGlobalPalette,
+            wasmCapacity: gifWasmCapacityBytes,
+            recycledBuffer: rgbaData.buffer,
+          },
+          [indexed.buffer, compressed.buffer, rgbaData.buffer]
+        );
+      }
     } catch (err) {
       self.postMessage(
         { type: 'gif-error', id, error: getErrorMessage(err), recycledBuffer: rgbaData.buffer },
@@ -581,8 +798,131 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
     return true;
   }
 
+  if (type === 'gif-encode-frame') {
+    const id = request.id;
+    const frame = request.frame;
+    const rotation = isValidRotation(request.rotation) ? (request.rotation ?? 0) : null;
+    if (
+      !isEncodeTaskId(id) ||
+      typeof VideoFrame === 'undefined' ||
+      !(frame instanceof VideoFrame) ||
+      !isPositiveSafeInteger(request.width) ||
+      !isPositiveSafeInteger(request.height) ||
+      !isPositiveSafeInteger(request.maxColors) ||
+      request.maxColors > 256 ||
+      !isNonNegativeSafeInteger(request.ditherStrength) ||
+      request.ditherStrength > 255 ||
+      rotation === null
+    ) {
+      closeVideoFrameSafe(frame);
+      if (isEncodeTaskId(id)) {
+        self.postMessage({ type: 'gif-error', id, error: 'Invalid GIF frame encode request' });
+      }
+      return true;
+    }
+    const width = request.width;
+    const height = request.height;
+    const pixelCount = width * height;
+    const exactBytes = pixelCount * RGBA_BYTES_PER_PIXEL;
+    if (
+      !Number.isSafeInteger(pixelCount) ||
+      pixelCount > MAX_FRAME_PIXEL_COUNT ||
+      !Number.isSafeInteger(exactBytes)
+    ) {
+      closeVideoFrameSafe(frame);
+      self.postMessage({ type: 'gif-error', id, error: 'Invalid GIF encode geometry' });
+      return true;
+    }
+    if (!gifQuantizer || !gifPaletteUtils) {
+      closeVideoFrameSafe(frame);
+      self.postMessage({
+        type: 'gif-error',
+        id,
+        error: 'GIF quantizer worker is not initialized',
+      });
+      return true;
+    }
+    let exactRgba: Uint8Array;
+    try {
+      let prepared: Uint8Array | null = null;
+      if (rotation === 0 && canReadGifFrame(frame, width, height)) {
+        prepared =
+          (await gifQuantizer.prepareNative?.(
+            frame,
+            width,
+            height,
+            request.ditherStrength,
+            true
+          )) ?? null;
+      }
+      if (prepared) {
+        exactRgba = prepared;
+      } else {
+        const canvasRgba = drawFrameToCanvas(frame, width, height, rotation);
+        gifQuantizer.prepare(canvasRgba, width, height, request.ditherStrength);
+        exactRgba = canvasRgba;
+      }
+    } catch (err) {
+      self.postMessage({ type: 'gif-error', id, error: getErrorMessage(err) });
+      return true;
+    } finally {
+      closeVideoFrameSafe(frame);
+    }
+    try {
+      const utils = gifPaletteUtils;
+      const fast = gifQuantizer.encodeWorkerPrepared?.(
+        request.maxColors,
+        gifGlobalPalette?.length ?? 0
+      );
+      if (fast) {
+        self.postMessage(
+          {
+            type: 'gif-encoded',
+            id,
+            indexed: fast.indexed,
+            palette: fast.palette,
+            colorHash: fast.colorHash,
+            compressed: fast.compressed,
+            depth: fast.depth,
+            useGlobalPalette: fast.useGlobalPalette,
+            wasmCapacity: gifWasmCapacityBytes,
+          },
+          [fast.indexed.buffer, fast.compressed.buffer]
+        );
+      } else {
+        const rawPalette = gifQuantizer.quantizePrepared(request.maxColors);
+        const indexed = gifQuantizer.mapPalette(exactRgba, rawPalette);
+        const compact = utils.compactIndexedPalette(indexed, rawPalette);
+        const useGlobalPalette =
+          gifGlobalPalette !== null &&
+          utils.remapToGifGlobalPalette(indexed, compact.palette, gifGlobalPalette);
+        const activePalette = useGlobalPalette ? gifGlobalPalette! : compact.palette;
+        const depth = utils.gifColorDepth(activePalette.length);
+        const compressed = gifQuantizer.compress(indexed, depth).slice();
+        self.postMessage(
+          {
+            type: 'gif-encoded',
+            id,
+            indexed,
+            palette: compact.palette,
+            colorHash: compact.colorHash,
+            compressed,
+            depth,
+            useGlobalPalette,
+            wasmCapacity: gifWasmCapacityBytes,
+          },
+          [indexed.buffer, compressed.buffer]
+        );
+      }
+    } catch (err) {
+      self.postMessage({ type: 'gif-error', id, error: getErrorMessage(err) });
+    }
+    return true;
+  }
+
   if (type === 'gif-retire') {
     gifQuantizer = null;
+    gifPaletteUtils = null;
     gifGlobalPalette = null;
     gifWasmCapacityBytes = 0;
     return true;

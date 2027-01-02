@@ -11,6 +11,7 @@
 
 /// Transform a row-major 4x4 block of source-minus-predictor samples.
 /// Each input must be in [-255, 255]. Output is in natural coefficient order.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn forward(residual: &[i16; 16]) -> [i32; 16] {
     let mut intermediate = [0i32; 16];
     let mut output = [0i32; 16];
@@ -60,7 +61,9 @@ pub(crate) fn forward_predicted(source: &[u8; 16], predictor: &[u8; 16]) -> [i32
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(unused_imports)]
 pub(crate) use simd::{
-    add_dc_patch, add_residual_patch, forward_predicted, inverse, inverse_add_patch, patch_ssd,
+    add_dc_patch, add_residual_patch, dequantize_inverse_add_v128, forward_predicted,
+    forward_predicted_v128, inverse, inverse_add_patch, load_u8x16, patch_ssd, patch_ssd_v128,
+    store_u8x16,
 };
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -83,44 +86,53 @@ pub(crate) fn add_residual_patch(predictor: &[u8; 16], residual: &[i16; 16]) -> 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod simd {
     use core::arch::wasm32::{
-        i16x8, i16x8_add, i16x8_add_sat, i16x8_narrow_i32x4, i16x8_shuffle, i16x8_splat, i16x8_sub,
-        i32x4, i32x4_add, i32x4_dot_i16x8, i32x4_extract_lane, i32x4_mul, i32x4_ne, i32x4_shr,
-        i32x4_shuffle, i32x4_splat, i32x4_sub, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16,
-        u32x4, u32x4_extract_lane, u8x16_narrow_i16x8, v128, v128_and,
+        i16x8, i16x8_add, i16x8_add_sat, i16x8_extract_lane, i16x8_narrow_i32x4, i16x8_shuffle,
+        i16x8_splat, i16x8_sub, i32x4, i32x4_add, i32x4_dot_i16x8, i32x4_extend_high_i16x8,
+        i32x4_extend_low_i16x8, i32x4_extract_lane, i32x4_mul, i32x4_ne, i32x4_shr, i32x4_shuffle,
+        i32x4_splat, i32x4_sub, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16,
+        u32x4_extract_lane, u8x16_narrow_i16x8, v128, v128_and, v128_any_true, v128_load, v128_or,
+        v128_store,
     };
 
     #[inline]
-    fn store_u8x16(packed: v128) -> [u8; 16] {
+    pub(crate) fn load_u8x16(pixels: &[u8; 16]) -> v128 {
+        // SAFETY: `pixels` is a valid 16-byte array; `v128_load` allows unaligned addresses.
+        unsafe { v128_load(pixels.as_ptr().cast()) }
+    }
+
+    #[inline]
+    pub(crate) fn store_u8x16(packed: v128) -> [u8; 16] {
         let mut out = [0u8; 16];
-        let words = out.as_chunks_mut::<4>().0;
-        words[0] = u32x4_extract_lane::<0>(packed).to_le_bytes();
-        words[1] = u32x4_extract_lane::<1>(packed).to_le_bytes();
-        words[2] = u32x4_extract_lane::<2>(packed).to_le_bytes();
-        words[3] = u32x4_extract_lane::<3>(packed).to_le_bytes();
+        // SAFETY: `out` is a valid 16-byte array; `v128_store` allows unaligned addresses.
+        unsafe { v128_store(out.as_mut_ptr().cast(), packed) };
         out
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     fn load_i16x8(slice: &[i16]) -> v128 {
-        i16x8(
-            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-        )
+        assert!(slice.len() >= 8);
+        // SAFETY: `slice` has at least 8 `i16` elements (16 bytes); `v128_load` allows unaligned addresses.
+        unsafe { v128_load(slice.as_ptr().cast()) }
+    }
+
+    #[inline]
+    fn add_dc_patch_v128(p: v128, dc: i16) -> v128 {
+        let d = i16x8_splat(dc);
+        let lo = i16x8_add_sat(u16x8_extend_low_u8x16(p), d);
+        let hi = i16x8_add_sat(u16x8_extend_high_u8x16(p), d);
+        u8x16_narrow_i16x8(lo, hi)
     }
 
     /// Add a uniform signed DC residual to a 4x4 predictor with exact [0, 255] saturation.
     pub(crate) fn add_dc_patch(predictor: &[u8; 16], dc: i16) -> [u8; 16] {
-        let p = pixel_lanes(predictor);
-        let d = i16x8_splat(dc);
-        let lo = i16x8_add_sat(u16x8_extend_low_u8x16(p), d);
-        let hi = i16x8_add_sat(u16x8_extend_high_u8x16(p), d);
-        store_u8x16(u8x16_narrow_i16x8(lo, hi))
+        store_u8x16(add_dc_patch_v128(load_u8x16(predictor), dc))
     }
 
     /// Add a signed 4x4 residual to a predictor with exact [0, 255] saturation.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn add_residual_patch(predictor: &[u8; 16], residual: &[i16; 16]) -> [u8; 16] {
-        let p = pixel_lanes(predictor);
+        let p = load_u8x16(predictor);
         let lo = i16x8_add_sat(u16x8_extend_low_u8x16(p), load_i16x8(&residual[..8]));
         let hi = i16x8_add_sat(u16x8_extend_high_u8x16(p), load_i16x8(&residual[8..]));
         store_u8x16(u8x16_narrow_i16x8(lo, hi))
@@ -152,7 +164,9 @@ mod simd {
 
     #[inline]
     fn load_i32x4(slice: &[i32]) -> v128 {
-        i32x4(slice[0], slice[1], slice[2], slice[3])
+        assert!(slice.len() >= 4);
+        // SAFETY: `slice` has at least 4 `i32` elements (16 bytes); `v128_load` allows unaligned addresses.
+        unsafe { v128_load(slice.as_ptr().cast()) }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -166,17 +180,8 @@ mod simd {
         ]
     }
 
-    /// Fused inverse DCT + saturating add onto a 4x4 predictor without
-    /// extracting intermediate `i16` lanes through scalar registers.
-    pub(crate) fn inverse_add_patch(coefficients: &[i32; 16], predictor: &[u8; 16]) -> [u8; 16] {
-        if coefficients[1..] == [0; 15] {
-            return add_dc_patch(predictor, ((coefficients[0] + 4) >> 3) as i16);
-        }
-        let r0 = load_i32x4(&coefficients[0..4]);
-        let r1 = load_i32x4(&coefficients[4..8]);
-        let r2 = load_i32x4(&coefficients[8..12]);
-        let r3 = load_i32x4(&coefficients[12..16]);
-
+    #[inline]
+    fn inverse_add_rows_v128(r0: v128, r1: v128, r2: v128, r3: v128, p: v128) -> v128 {
         let a = i32x4_add(r0, r2);
         let b = i32x4_sub(r0, r2);
         let c = i32x4_sub(mul_sin_vec(r1), mul_cos_vec(r3));
@@ -198,10 +203,50 @@ mod simd {
             i32x4_shr(i32x4_sub(b, c), 3),
             i32x4_shr(i32x4_sub(a, d), 3),
         );
-        let p = pixel_lanes(predictor);
         let lo = i16x8_add_sat(u16x8_extend_low_u8x16(p), i16x8_narrow_i32x4(o0, o1));
         let hi = i16x8_add_sat(u16x8_extend_high_u8x16(p), i16x8_narrow_i32x4(o2, o3));
-        store_u8x16(u8x16_narrow_i16x8(lo, hi))
+        u8x16_narrow_i16x8(lo, hi)
+    }
+
+    /// Fused dequantize + inverse DCT + saturating add directly in SIMD registers.
+    #[inline]
+    pub(crate) fn dequantize_inverse_add_v128(
+        lo_i16: v128,
+        hi_i16: v128,
+        predictor: v128,
+        dc_step: i32,
+        ac_step: i32,
+    ) -> v128 {
+        if !v128_any_true(v128_or(lo_i16, hi_i16)) {
+            return predictor;
+        }
+        let ac_lo = v128_and(lo_i16, i16x8(0, -1, -1, -1, -1, -1, -1, -1));
+        if !v128_any_true(v128_or(ac_lo, hi_i16)) {
+            let dc = i32::from(i16x8_extract_lane::<0>(lo_i16));
+            return add_dc_patch_v128(predictor, ((dc * dc_step + 4) >> 3) as i16);
+        }
+        let ac_v = i32x4_splat(ac_step);
+        let r0 = i32x4_mul(
+            i32x4_extend_low_i16x8(lo_i16),
+            i32x4(dc_step, ac_step, ac_step, ac_step),
+        );
+        let r1 = i32x4_mul(i32x4_extend_high_i16x8(lo_i16), ac_v);
+        let r2 = i32x4_mul(i32x4_extend_low_i16x8(hi_i16), ac_v);
+        let r3 = i32x4_mul(i32x4_extend_high_i16x8(hi_i16), ac_v);
+        inverse_add_rows_v128(r0, r1, r2, r3, predictor)
+    }
+
+    /// Fused inverse DCT + saturating add onto a 4x4 predictor without
+    /// extracting intermediate `i16` lanes through scalar registers.
+    pub(crate) fn inverse_add_patch(coefficients: &[i32; 16], predictor: &[u8; 16]) -> [u8; 16] {
+        if coefficients[1..] == [0; 15] {
+            return add_dc_patch(predictor, ((coefficients[0] + 4) >> 3) as i16);
+        }
+        let r0 = load_i32x4(&coefficients[0..4]);
+        let r1 = load_i32x4(&coefficients[4..8]);
+        let r2 = load_i32x4(&coefficients[8..12]);
+        let r3 = load_i32x4(&coefficients[12..16]);
+        store_u8x16(inverse_add_rows_v128(r0, r1, r2, r3, load_u8x16(predictor)))
     }
 
     /// Decoder-equivalent SIMD inverse DCT matching RFC 6386 section 14.4 bit-for-bit.
@@ -252,13 +297,7 @@ mod simd {
 
     #[inline]
     fn pixel_lanes(pixels: &[u8; 16]) -> v128 {
-        let words = pixels.as_chunks::<4>().0;
-        u32x4(
-            u32::from_le_bytes(words[0]),
-            u32::from_le_bytes(words[1]),
-            u32::from_le_bytes(words[2]),
-            u32::from_le_bytes(words[3]),
-        )
+        load_u8x16(pixels)
     }
 
     #[inline]
@@ -280,26 +319,33 @@ mod simd {
     }
 
     #[inline]
-    fn residuals(source: &[u8; 16], predictor: &[u8; 16]) -> (v128, v128) {
-        let a = pixel_lanes(source);
-        let b = pixel_lanes(predictor);
+    fn residuals_v128(a: v128, b: v128) -> (v128, v128) {
         (
             i16x8_sub(u16x8_extend_low_u8x16(a), u16x8_extend_low_u8x16(b)),
             i16x8_sub(u16x8_extend_high_u8x16(a), u16x8_extend_high_u8x16(b)),
         )
     }
 
-    pub(crate) fn patch_ssd(source: &[u8; 16], patch: &[u8; 16]) -> u64 {
+    #[inline]
+    pub(crate) fn patch_ssd_v128(a: v128, b: v128) -> u64 {
         // Even the full sum is at most 16 * 255².
-        let (lo, hi) = residuals(source, patch);
+        let (lo, hi) = residuals_v128(a, b);
         let sum = i32x4_add(i32x4_dot_i16x8(lo, lo), i32x4_dot_i16x8(hi, hi));
         let pairs = i32x4_add(sum, i32x4_shuffle::<2, 3, 0, 1>(sum, sum));
         u64::from(u32x4_extract_lane::<0>(pairs) + u32x4_extract_lane::<1>(pairs))
     }
 
-    /// Evaluate the two passes of forward() across four rows, then four columns.
-    pub(crate) fn forward_predicted(source: &[u8; 16], predictor: &[u8; 16]) -> [i32; 16] {
-        let (residual_lo, residual_hi) = residuals(source, predictor);
+    pub(crate) fn patch_ssd(source: &[u8; 16], patch: &[u8; 16]) -> u64 {
+        patch_ssd_v128(pixel_lanes(source), pixel_lanes(patch))
+    }
+
+    /// Evaluate the two passes of forward() directly on SIMD pixel vectors.
+    #[inline]
+    pub(crate) fn forward_predicted_v128(
+        source: v128,
+        predictor: v128,
+    ) -> (v128, v128, v128, v128) {
+        let (residual_lo, residual_hi) = residuals_v128(source, predictor);
         let (sums, differences) = butterfly(residual_lo, residual_hi);
         let column0 = dot(sums, 8, 8);
         let column1 = rounded(dot(differences, 5352, 2217), 1812, 9);
@@ -313,23 +359,26 @@ mod simd {
         // The low half of each i32 lane contains a3. A true SIMD comparison is -1.
         let a3 = v128_and(differences, i32x4_splat(0xffff));
         let nonzero_a3 = i32x4_ne(a3, i32x4_splat(0));
-        let rows = [
+        (
             rounded(dot(sums, 1, 1), 7, 4),
             i32x4_sub(rounded(dot(differences, 5352, 2217), 12000, 16), nonzero_a3),
             rounded(dot(sums, 1, -1), 7, 4),
             rounded(dot(differences, 2217, -5352), 51000, 16),
-        ];
-        rows.map(|row| {
-            [
-                i32x4_extract_lane::<0>(row),
-                i32x4_extract_lane::<1>(row),
-                i32x4_extract_lane::<2>(row),
-                i32x4_extract_lane::<3>(row),
-            ]
-        })
-        .as_flattened()
-        .try_into()
-        .unwrap()
+        )
+    }
+
+    /// Evaluate the two passes of forward() across four rows, then four columns.
+    pub(crate) fn forward_predicted(source: &[u8; 16], predictor: &[u8; 16]) -> [i32; 16] {
+        let (r0, r1, r2, r3) = forward_predicted_v128(pixel_lanes(source), pixel_lanes(predictor));
+        let mut out = [0i32; 16];
+        // SAFETY: `out` has 16 `i32`s (64 bytes); each `v128_store` writes 16 bytes at disjoint offsets.
+        unsafe {
+            v128_store(out.as_mut_ptr().cast(), r0);
+            v128_store(out.as_mut_ptr().add(4).cast(), r1);
+            v128_store(out.as_mut_ptr().add(8).cast(), r2);
+            v128_store(out.as_mut_ptr().add(12).cast(), r3);
+        }
+        out
     }
 }
 

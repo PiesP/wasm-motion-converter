@@ -143,7 +143,7 @@ describe('GifWorkerPool', () => {
                     depth,
                     useGlobalPalette,
                     wasmCapacity: 3 * 1024 * 1024,
-                    recycledBuffer: rgba.buffer,
+                    recycledBuffer: rgba.buffer.slice(0),
                   },
                 } as MessageEvent);
               }, delayMs);
@@ -167,6 +167,7 @@ describe('GifWorkerPool', () => {
         });
       }
       await pool!.flush();
+      expect(globalBufferPool.totalActiveMemory).toBe(0);
       expect(received.map((r) => r.frameNum)).toEqual([0, 1, 2, 3]);
       expect(
         sameExpandedGifPixels(

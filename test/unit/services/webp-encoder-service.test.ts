@@ -20,8 +20,8 @@ vi.mock('@services/decoder-service', () => ({
     if (!budget) throw new Error('The selected route did not reserve frame memory');
     const target = await budget.acquireTarget();
     const handoff = budget.createHandoff(target);
-    const pixels = globalBufferPool.acquire(3);
-    pixels.set([16, 64, 192]);
+    const pixels = globalBufferPool.acquire(4);
+    pixels.set([16, 64, 192, 255]);
     try {
       options.onFrameDecoded?.(1, 1);
       await options.onFrameAvailable(pixels, 100, 0, handoff, {
@@ -103,14 +103,15 @@ describe('encodeWebpOwned timing', () => {
     }
     expect(holds).toEqual([175]);
     expect(encode).toHaveBeenCalledExactlyOnceWith(
-      new Uint8Array([16, 64, 192]),
-      expect.objectContaining({ width: 1, height: 1, stride: 3, layout: 4, quality: 75 }),
+      new Uint8Array([16, 64, 192, 255]),
+      expect.objectContaining({ width: 1, height: 1, stride: 4, layout: 2, quality: 75 }),
       expect.any(Function)
     );
     expect(mocks.decodeOptions).not.toHaveProperty('maxInputChunks');
     expect(mocks.decodeOptions).toEqual(
       expect.objectContaining({
-        pixelFormat: 'rgb',
+        pixelFormat: 'rgba',
+        skipAlphaNormalization: true,
         stagedCopyLookahead: false,
         frameDecimation: 1.05,
         minimumSourceFrameGap: 2,

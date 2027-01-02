@@ -139,25 +139,7 @@ const ProgressBar: Component<ProgressBarProps> = (props) => {
   const activePhaseIndex = createMemo(() => getActivePhaseIndex(local.phase));
 
   const isCompact = createMemo(() => local.compact === true);
-
-  // Memoize segment rendering
-  const segmentDivs = createMemo(() => {
-    const activeIdx = activePhaseIndex();
-    const widths = getProgressSegmentWidths(progressValue() ?? 0);
-    return PHASE_CONFIG.map((seg, idx) => {
-      const isActive = idx === activeIdx;
-      const widthPercent = widths[idx]!;
-
-      return (
-        <div
-          class={`h-full transition-[width] duration-150 ease-out ${
-            widthPercent > 0 ? seg.colorClass : 'bg-transparent'
-          } ${idx === 0 ? 'rounded-l-full' : ''} ${idx === PHASE_CONFIG.length - 1 ? 'rounded-r-full' : ''} ${isActive && widthPercent > 0 && widthPercent < PROGRESS_SEGMENT_CAPACITIES[idx]! ? 'animate-pulse' : ''}`}
-          style={{ width: `${widthPercent}%` }}
-        />
-      );
-    });
-  });
+  const segmentWidths = createMemo(() => getProgressSegmentWidths(progressValue() ?? 0));
 
   // Compact phase markers: ✓ Demux · ✓ Decode · ● Encode · ○ Final
   const phaseMarkers = createMemo(() => {
@@ -390,7 +372,18 @@ const ProgressBar: Component<ProgressBarProps> = (props) => {
             <div class="h-full w-full bg-brand/40 animate-pulse motion-reduce:animate-none" />
           }
         >
-          {segmentDivs()}
+          {PHASE_CONFIG.map((seg, idx) => {
+            const widthPercent = () => segmentWidths()[idx]!;
+            const isActive = () => idx === activePhaseIndex();
+            return (
+              <div
+                class={`h-full transition-[width] duration-150 ease-out ${
+                  widthPercent() > 0 ? seg.colorClass : 'bg-transparent'
+                } ${idx === 0 ? 'rounded-l-full' : ''} ${idx === PHASE_CONFIG.length - 1 ? 'rounded-r-full' : ''} ${isActive() && widthPercent() > 0 && widthPercent() < PROGRESS_SEGMENT_CAPACITIES[idx]! ? 'animate-pulse' : ''}`}
+                style={{ width: `${widthPercent()}%` }}
+              />
+            );
+          })}
         </Show>
       </div>
 

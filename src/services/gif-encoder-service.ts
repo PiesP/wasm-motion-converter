@@ -34,7 +34,11 @@ import {
   remapToGifGlobalPalette,
   sameExpandedGifPixels,
 } from './gif-palette-utils';
-import { createGifScalarQuantizer } from './gif-scalar-wasm';
+import {
+  compileGifScalarModule,
+  createGifScalarQuantizer,
+  type GifScalarQuantizer,
+} from './gif-scalar-wasm';
 import { GifWorkerPool, type GifEncodedWorkerResult } from './gif-worker-pool';
 import {
   OutputLimitError,
@@ -66,7 +70,12 @@ const GIF_PALETTE_COMPARISON_BYTES = 32 * 1024;
 const GIF_SCALAR_PALETTE_BYTES = 32 * 1024;
 
 export interface GifChunkSink {
-  append(chunk: Blob, offset: number, signal?: AbortSignal): Promise<void>;
+  append(
+    chunk: Blob,
+    offset: number,
+    signal?: AbortSignal,
+    precomputedBytes?: Uint8Array
+  ): Promise<void>;
   publish(totalBytes: number, signal?: AbortSignal): Promise<void>;
 }
 
@@ -193,42 +202,41 @@ export async function encodeGif(
     opts.assertAdditionalMemoryBytes?.(additionalBytes);
   };
 
+  let quantizePalette: GifScalarQuantizer | undefined;
   const encoder = new OwnedGifWriter(
     initialStreamCapacity,
     maxOutputBytes,
     (peak) => assertGifWorkingMemory(peak),
-    (indices, depth) => quantizePalette.compress(indices, depth),
+    (indices, depth) => {
+      if (!quantizePalette) {
+        throw new Error('GIF coordinator quantizer is not initialized');
+      }
+      return quantizePalette.compress(indices, depth);
+    },
     opts.playCount,
     output !== undefined
   );
   let persistedBytes = 0;
-  async function persistChunk(chunk: Blob): Promise<void> {
+  async function persistChunk(chunk: Blob, precomputedBytes?: Uint8Array): Promise<void> {
     signal?.throwIfAborted();
     if (opts.maxOutputBytes !== undefined && persistedBytes + chunk.size > opts.maxOutputBytes)
       throw new OutputLimitError('gif', 'byte', opts.maxOutputBytes);
-    await sink!.append(chunk, persistedBytes, signal);
+    await sink!.append(chunk, persistedBytes, signal, precomputedBytes);
     persistedBytes += chunk.size;
   }
 
-  const quantizePalette = await createGifScalarQuantizer(
-    (oldBytes, newBytes) =>
-      assertGifWorkingMemory(
-        encoder.retainedBytes,
-        liveIndexedBytes + comparisonWorkingBytes,
-        oldBytes + newBytes
-      ),
-    (bytes) => {
-      wasmCapacity = bytes;
-    },
-    signal,
-    opts.profileOperation || opts.profileCopyPath
-      ? (milliseconds) => {
-          opts.profileOperation?.('pixelCopy', milliseconds);
-          opts.profileCopyPath?.('RGBX');
-        }
-      : undefined,
-    opts.precompiledModule
-  );
+  const requireQuantizer = (): GifScalarQuantizer => {
+    if (!quantizePalette) {
+      throw new Error('GIF coordinator quantizer is not initialized');
+    }
+    return quantizePalette;
+  };
+  const sharedModulePromise =
+    opts.precompiledModule ??
+    (typeof Worker !== 'undefined' && !sourcePlan && estimatedFrames >= 4
+      ? compileGifScalarModule(signal)
+      : undefined);
+  void sharedModulePromise?.catch(() => undefined);
   // A refused prospective reservation keeps the entire conversion on the
   // existing JS-index route. A failed actual growth remains terminal.
   let parallelPool: GifWorkerPool | null = null;
@@ -305,17 +313,18 @@ export async function encodeGif(
       if (!globalPalette && palette) globalPalette = palette;
     } else if (retained) {
       if (typeof indexed !== 'number') throw new RangeError('Invalid retained GIF frame');
-      const paletteLength = quantizePalette.retainedPaletteLength(indexed);
-      const localPalette = useGlobalPalette ? undefined : quantizePalette.retainedPalette(indexed);
+      const quantizer = requireQuantizer();
+      const paletteLength = quantizer.retainedPaletteLength(indexed);
+      const localPalette = useGlobalPalette ? undefined : quantizer.retainedPalette(indexed);
       const depth = gifColorDepth(useGlobalPalette ? retainedGlobalLength : paletteLength);
-      const compressed = quantizePalette.compressRetained(indexed, depth);
+      const compressed = quantizer.compressRetained(indexed, depth);
       encoder.writeCompressedFrame(compressed, pixelCount, w, h, {
         ...(localPalette ? { palette: localPalette } : {}),
         colorDepth: depth,
         delay,
       });
       if (retainedGlobalLength === 0) {
-        quantizePalette.captureGlobalPalette(indexed);
+        quantizer.captureGlobalPalette(indexed);
         retainedGlobalLength = paletteLength;
       }
     } else {
@@ -343,7 +352,7 @@ export async function encodeGif(
     const comparisonBytes = lastIndexedData ? GIF_PALETTE_COMPARISON_BYTES : 0;
     assertGifWorkingMemory(encoder.retainedBytes, liveIndexedBytes + pixelCount + comparisonBytes);
     const paletteMapStart = opts.profileOperation ? performance.now() : null;
-    const indexed = quantizePalette.mapPalette(rgbaData, palette);
+    const indexed = requireQuantizer().mapPalette(rgbaData, palette);
     if (paletteMapStart !== null) {
       opts.profileOperation?.(
         'gifPaletteMapping',
@@ -377,7 +386,7 @@ export async function encodeGif(
       ? Boolean(pendingUseGlobalPalette)
       : retained
         ? retainedGlobalLength !== 0 &&
-          quantizePalette.remapRetainedGlobal(lastIndexedData as number)
+          requireQuantizer().remapRetainedGlobal(lastIndexedData as number)
         : globalPalette !== null &&
           remapToGifGlobalPalette(lastIndexedData as Uint8Array, lastPalette!, globalPalette);
     let remainingCs = endCs - pendingStartCs!;
@@ -403,7 +412,7 @@ export async function encodeGif(
       if ((splitFrames & 63) === 0 && remainingCs > 0) await yieldToMain();
     }
     liveIndexedBytes -= lastIndexedBytes;
-    if (retained) quantizePalette.releaseRetained(lastIndexedData as number);
+    if (retained) requireQuantizer().releaseRetained(lastIndexedData as number);
     lastIndexedBytes = 0;
     lastIndexedData = null;
     lastPalette = null;
@@ -558,16 +567,17 @@ export async function encodeGif(
       if (!lastIndexedData) assertCanWriteOutputFrame();
       assertGifWorkingMemory(encoder.retainedBytes, liveIndexedBytes);
       const pixelPreparationStart = opts.profileOperation ? performance.now() : null;
+      const quantizer = requireQuantizer();
       let exactRgba =
         source instanceof Uint8Array
           ? null
-          : await quantizePalette.prepareNative?.(source.frame, w, h, ditherStrength);
+          : await quantizer.prepareNative?.(source.frame, w, h, ditherStrength);
       if (!exactRgba) {
         if (!(source instanceof Uint8Array)) pixels = await source.readFallback();
         if (!pixels || pixels.byteLength < exactRgbaBytes)
           throw new RangeError('Decoded RGBA buffer is too small for the GIF geometry');
         exactRgba = pixels.subarray(0, exactRgbaBytes);
-        quantizePalette.prepare(exactRgba, w, h, ditherStrength);
+        quantizer.prepare(exactRgba, w, h, ditherStrength);
       }
       releaseInput();
 
@@ -582,8 +592,8 @@ export async function encodeGif(
       // extend the pending frame's source presentation interval.
       const quantizationStart = opts.profileOperation ? performance.now() : null;
       const framePalette = retained
-        ? quantizePalette.quantizePreparedRetained(maxColors)
-        : quantizePalette.quantizePrepared(maxColors);
+        ? quantizer.quantizePreparedRetained(maxColors)
+        : quantizer.quantizePrepared(maxColors);
       if (quantizationStart !== null) {
         opts.profileOperation?.(
           'gifQuantization',
@@ -593,7 +603,7 @@ export async function encodeGif(
       const retainedMappingStart = retained && opts.profileOperation ? performance.now() : null;
       const candidate = retained
         ? {
-            indexed: quantizePalette.mapRetained(exactRgba, framePalette as number),
+            indexed: quantizer.mapRetained(exactRgba, framePalette as number),
             palette: null,
             colorHash: 0,
             indexedBytes: 0,
@@ -611,10 +621,7 @@ export async function encodeGif(
       if (
         lastIndexedData &&
         (retained
-          ? quantizePalette.sameRetainedPixels(
-              lastIndexedData as number,
-              candidate.indexed as number
-            )
+          ? quantizer.sameRetainedPixels(lastIndexedData as number, candidate.indexed as number)
           : lastPalette &&
             sameExpandedGifPixels(
               lastIndexedData as Uint8Array,
@@ -625,7 +632,7 @@ export async function encodeGif(
               candidate.colorHash
             ))
       ) {
-        if (retained) quantizePalette.releaseRetained(candidate.indexed as number);
+        if (retained) quantizer.releaseRetained(candidate.indexed as number);
         liveIndexedBytes = precedingIndexedBytes;
         comparisonWorkingBytes = 0;
       } else {
@@ -642,7 +649,7 @@ export async function encodeGif(
           await flushPending(frameStartCs);
         }
         lastIndexedData = retained
-          ? quantizePalette.promoteRetained(candidate.indexed as number)
+          ? quantizer.promoteRetained(candidate.indexed as number)
           : candidate.indexed;
         lastPalette = candidate.palette;
         lastColorHash = candidate.colorHash;
@@ -772,12 +779,31 @@ export async function encodeGif(
         estimatedFrames,
         assertMemory: (additionalBytes) =>
           assertGifWorkingMemory(encoder.retainedBytes, liveIndexedBytes + additionalBytes),
-        precompiledModule: opts.precompiledModule,
+        precompiledModule: sharedModulePromise ?? compileGifScalarModule(signal),
         onOrderedResult: consumeOrderedWorkerResult,
         signal,
       });
     }
     if (!parallelPool) {
+      quantizePalette = await createGifScalarQuantizer(
+        (oldBytes, newBytes) =>
+          assertGifWorkingMemory(
+            encoder.retainedBytes,
+            liveIndexedBytes + comparisonWorkingBytes,
+            oldBytes + newBytes
+          ),
+        (bytes) => {
+          wasmCapacity = bytes;
+        },
+        signal,
+        opts.profileOperation || opts.profileCopyPath
+          ? (milliseconds) => {
+              opts.profileOperation?.('pixelCopy', milliseconds);
+              opts.profileCopyPath?.('RGBX');
+            }
+          : undefined,
+        sharedModulePromise
+      );
       retained = quantizePalette.enableRetained?.(pixelCount) ?? false;
     }
     const activeParallelPool = parallelPool;
@@ -876,6 +902,7 @@ export async function encodeGif(
         pixelFormat: 'rgba',
         directCanvasScale: true,
         skipAlphaNormalization: true,
+        stagedCopyLookahead: Boolean(activeParallelPool),
         profileOperation: opts.profileOperation,
         profileCopyPath: opts.profileCopyPath,
         onFrameDecoded: (nativeFrameCount, total) => {
@@ -884,7 +911,40 @@ export async function encodeGif(
           opts.onFrameDecoded?.(nativeFrameCount, total);
         },
         onFrameAvailable: parallelConsume,
-        ...(!activeParallelPool && retained && typeof quantizePalette.prepareNative === 'function'
+        gifPrecompiledModule: sharedModulePromise,
+        ...(activeParallelPool &&
+        (opts.smartFrameSkip ?? 'off') === 'off' &&
+        typeof VideoFrame !== 'undefined'
+          ? {
+              onSelectedVideoFrame: async (
+                frame,
+                _frameDurationMs,
+                frameNum,
+                _memoryHandoff,
+                presentation
+              ) => {
+                if (signal?.aborted) {
+                  frame.close();
+                  throw new DOMException('Cancelled', 'AbortError');
+                }
+                if (decimationController.shouldSkip(frameNum)) {
+                  frame.close();
+                  return;
+                }
+                await activeParallelPool.submitVideoFrame(
+                  frame,
+                  w,
+                  h,
+                  maxColors,
+                  ditherStrength,
+                  frameNum,
+                  presentation,
+                  demux.rotation ?? 0
+                );
+              },
+            }
+          : {}),
+        ...(!activeParallelPool && retained && typeof quantizePalette?.prepareNative === 'function'
           ? { onSelectedGifFrame: consume }
           : {}),
       },
@@ -931,7 +991,7 @@ export async function encodeGif(
           // endpoint allowance. Keep the prior image through the rounded end;
           // no source image is introduced before its presentation timestamp.
           liveIndexedBytes -= lastIndexedBytes;
-          if (retained) quantizePalette.releaseRetained(lastIndexedData as number);
+          if (retained) requireQuantizer().releaseRetained(lastIndexedData as number);
           lastIndexedData = terminalPredecessor.indexed;
           lastPalette = terminalPredecessor.palette;
           lastColorHash = terminalPredecessor.colorHash;

@@ -20,17 +20,17 @@
     "crates/gif-scalar-quantizer/LICENSE.pnn": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
     "crates/gif-scalar-quantizer/NOTICE.md": "4b75387f93942c3db793176f837bb76c4f2ddf44d430d88e12eabfd7e6314831",
     "crates/gif-scalar-quantizer/rust-toolchain.toml": "280e26d220c2f11e1ab937fe810f4e7d2a53754f29c662457a6ca6b9f622a95e",
-    "crates/gif-scalar-quantizer/src/lib.rs": "1ba62fd05f8bec3f183d9a35bf904d3ef7286c7cce953095a357d5d63d01ab0d",
-    "crates/gif-scalar-quantizer/src/lzw.rs": "37035f24d9d7ceee4fd42dcd1692b75f5afa86a26fff42fcdfbc91c551a878b9",
-    "crates/gif-scalar-quantizer/src/mapper.rs": "11571ac30010734abefab5b5c1fd5eae2f79f6dcb6f9456eb06ca133eb74aa9b",
-    "crates/gif-scalar-quantizer/src/motion.rs": "cfd6a72cbe5a9e97b4ee27d328f53b2410e22a38404c57af38f1c33d9cae7027",
-    "crates/gif-scalar-quantizer/src/palette.rs": "d335f3edbdf63b9c8ed6f44881b24e834ceabfc226ec610d712d205346ea8038",
+    "crates/gif-scalar-quantizer/src/lib.rs": "937a64270ac642693c939178ffc289b0f4fbe49e9b3989b21651a09df1fa3c54",
+    "crates/gif-scalar-quantizer/src/lzw.rs": "05207472a52913ec207849a81ae683f6c09846b1547cd82c0e68d6fe8f17f388",
+    "crates/gif-scalar-quantizer/src/mapper.rs": "6ea1ff6a1165d1c23392bb851143e61b3f4873d5b916ba00a1e865e9a76477f7",
+    "crates/gif-scalar-quantizer/src/motion.rs": "d0ffdc9d4c8389a101885bfd2ee1bef708906984d541ed32d9f34306d4240cad",
+    "crates/gif-scalar-quantizer/src/palette.rs": "1a2a099872b4fae371944697fb7115ca21c92534c113e5f47620c07e768ee73d",
     "scripts/build/build-gif-scalar-wasm.ts": "6a68ab5bbaad8376b17d0d2d4f2203e937d94798b0e455ee93b072472aa8372d"
   },
-  "matchingSourceSha256": "4e57f09c415d16ed2ef0ce82e3be054df1d95a7efaca8181092b1a10c069e6cc",
+  "matchingSourceSha256": "a2157ce6d2b2365a5abac42dd7da5266f93eb533ee1b5da58405813771a678c0",
   "artifact": {
-    "sha256": "0df2b4b2e13d33d98c6c648966b7ce03b83e7388e82fac78bc5c409020b85047",
-    "rawBytes": 46207,
-    "gzipBytes": 20120
+    "sha256": "798a8461973896e45b7f0eba70712557b2367a8fac12556987e4fe1e94509fe0",
+    "rawBytes": 47918,
+    "gzipBytes": 20843
   }
 }

@@ -33,6 +33,41 @@ fn filter_completed_one(
     segments: SegmentConfig,
     config: FilterConfig,
 ) -> Result<(), EncodeError> {
+    filter_completed_impl(
+        y, u, v, padded_w, padded_h, index, blocks, segments, config, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_completed_uv_only(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    padded_w: usize,
+    padded_h: usize,
+    index: usize,
+    blocks: &[Macroblock],
+    segments: SegmentConfig,
+    config: FilterConfig,
+) -> Result<(), EncodeError> {
+    filter_completed_impl(
+        y, u, v, padded_w, padded_h, index, blocks, segments, config, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_completed_impl(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    padded_w: usize,
+    padded_h: usize,
+    index: usize,
+    blocks: &[Macroblock],
+    segments: SegmentConfig,
+    config: FilterConfig,
+    uv_only: bool,
+) -> Result<(), EncodeError> {
     let block = blocks.get(index).ok_or(EncodeError::InvalidInput)?;
     let mut planes = filter::Planes {
         y: filter::Plane {
@@ -54,19 +89,29 @@ fn filter_completed_one(
             stride: padded_w / 2,
         },
     };
-    filter::filter_macroblock(
-        &mut planes,
-        index % (padded_w / 16),
-        index / (padded_w / 16),
-        filter::FilterParams {
-            level: segments.filter_for(block.segment_id, config.level),
-            sharpness: config.sharpness,
-            simple: config.simple,
-            i4: !block.i16,
-            has_coefficients: !block.skip(),
-        },
-    )
-    .map_err(|_| EncodeError::InvalidInput)
+    let params = filter::FilterParams {
+        level: segments.filter_for(block.segment_id, config.level),
+        sharpness: config.sharpness,
+        simple: config.simple,
+        i4: !block.i16,
+        has_coefficients: !block.skip(),
+    };
+    let result = if uv_only {
+        filter::filter_macroblock_uv_only(
+            &mut planes,
+            index % (padded_w / 16),
+            index / (padded_w / 16),
+            params,
+        )
+    } else {
+        filter::filter_macroblock(
+            &mut planes,
+            index % (padded_w / 16),
+            index / (padded_w / 16),
+            params,
+        )
+    };
+    result.map_err(|_| EncodeError::InvalidInput)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,6 +400,64 @@ fn quantize_y1_zero_bin(
     coefficients
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn zero_bin_v128(
+    lo: core::arch::wasm32::v128,
+    hi: core::arch::wasm32::v128,
+    v0: core::arch::wasm32::v128,
+    v1: core::arch::wasm32::v128,
+    v2: core::arch::wasm32::v128,
+    v3: core::arch::wasm32::v128,
+    steps: Steps,
+) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+    use core::arch::wasm32::{
+        i16x8, i16x8_abs, i16x8_eq, i16x8_narrow_i32x4, i16x8_splat, i32x4_abs, i32x4_splat,
+        u32x4_lt, v128_and, v128_andnot, v128_any_true, v128_or,
+    };
+    let ones = i16x8_splat(1);
+    let ac_mask_lo = i16x8(0, -1, -1, -1, -1, -1, -1, -1);
+    let eq1_lo = v128_and(i16x8_eq(i16x8_abs(lo), ones), ac_mask_lo);
+    let eq1_hi = i16x8_eq(i16x8_abs(hi), ones);
+    if !v128_any_true(v128_or(eq1_lo, eq1_hi)) {
+        return (lo, hi);
+    }
+    // 8 * |v| < 5 * step  iff  |v| < ceil(5 * step / 8).
+    let threshold = (5 * u64::try_from(steps.ac).expect("positive Y1 AC step")).div_ceil(8);
+    let thresh_u32 = threshold.min(u32::MAX as u64) as u32;
+    let thresh_v = i32x4_splat(thresh_u32 as i32);
+    let lt0 = u32x4_lt(i32x4_abs(v0), thresh_v);
+    let lt1 = u32x4_lt(i32x4_abs(v1), thresh_v);
+    let lt2 = u32x4_lt(i32x4_abs(v2), thresh_v);
+    let lt3 = u32x4_lt(i32x4_abs(v3), thresh_v);
+    let drop_lo = v128_and(eq1_lo, i16x8_narrow_i32x4(lt0, lt1));
+    let drop_hi = v128_and(eq1_hi, i16x8_narrow_i32x4(lt2, lt3));
+    (v128_andnot(lo, drop_lo), v128_andnot(hi, drop_hi))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn code_predicted_v128(
+    source_vec: core::arch::wasm32::v128,
+    pred_vec: core::arch::wasm32::v128,
+    steps: Steps,
+    y1_zero_bin: bool,
+    matrix: Option<&Method4Matrix>,
+) -> (
+    core::arch::wasm32::v128,
+    core::arch::wasm32::v128,
+    core::arch::wasm32::v128,
+) {
+    let (v0, v1, v2, v3) = transform::forward_predicted_v128(source_vec, pred_vec);
+    let (mut lo, mut hi) = ac_quant::quantize_v128_with_matrix(v0, v1, v2, v3, steps, matrix);
+    if y1_zero_bin {
+        (lo, hi) = zero_bin_v128(lo, hi, v0, v1, v2, v3, steps);
+    }
+    let patch_vec = transform::dequantize_inverse_add_v128(lo, hi, pred_vec, steps.dc, steps.ac);
+    (lo, hi, patch_vec)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn code_predicted_block(
     source: &[u8; 16],
     predictor: &[u8; 16],
@@ -362,23 +465,62 @@ fn code_predicted_block(
     y1_zero_bin: bool,
     matrix: Option<&Method4Matrix>,
 ) -> ([i16; 16], [u8; 16]) {
-    let transformed = transform::forward_predicted(source, predictor);
-    let coefficients = quantize_y1_zero_bin(&transformed, steps, y1_zero_bin, matrix);
-    (
-        coefficients,
-        reconstructed_patch(&coefficients, predictor, steps),
-    )
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::v128_store;
+        let source_vec = transform::load_u8x16(source);
+        let pred_vec = transform::load_u8x16(predictor);
+        let (lo, hi, patch_vec) =
+            code_predicted_v128(source_vec, pred_vec, steps, y1_zero_bin, matrix);
+        let mut coefficients = [0i16; 16];
+        // SAFETY: `coefficients` is 16 `i16`s (32 bytes); `v128_store` allows unaligned addresses.
+        unsafe {
+            v128_store(coefficients.as_mut_ptr().cast(), lo);
+            v128_store(coefficients.as_mut_ptr().add(8).cast(), hi);
+        }
+        return (coefficients, transform::store_u8x16(patch_vec));
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let transformed = transform::forward_predicted(source, predictor);
+        let coefficients = quantize_y1_zero_bin(&transformed, steps, y1_zero_bin, matrix);
+        (
+            coefficients,
+            reconstructed_patch(&coefficients, predictor, steps),
+        )
+    }
 }
 
 fn reconstructed_patch(coefficients: &[i16; 16], predictor: &[u8; 16], steps: Steps) -> [u8; 16] {
-    if *coefficients == [0; 16] {
-        return *predictor;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::v128_load;
+        // SAFETY: `coefficients` is 16 `i16`s (32 bytes); `v128_load` allows unaligned addresses.
+        let (lo, hi) = unsafe {
+            (
+                v128_load(coefficients.as_ptr().cast()),
+                v128_load(coefficients.as_ptr().add(8).cast()),
+            )
+        };
+        return transform::store_u8x16(transform::dequantize_inverse_add_v128(
+            lo,
+            hi,
+            transform::load_u8x16(predictor),
+            steps.dc,
+            steps.ac,
+        ));
     }
-    if coefficients[1..] == [0; 15] {
-        let dc = ((i32::from(coefficients[0]) * steps.dc + 4) >> 3) as i16;
-        return transform::add_dc_patch(predictor, dc);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        if *coefficients == [0; 16] {
+            return *predictor;
+        }
+        if coefficients[1..] == [0; 15] {
+            let dc = ((i32::from(coefficients[0]) * steps.dc + 4) >> 3) as i16;
+            return transform::add_dc_patch(predictor, dc);
+        }
+        transform::inverse_add_patch(&ac_quant::dequantize_block(coefficients, steps), predictor)
     }
-    transform::inverse_add_patch(&ac_quant::dequantize_block(coefficients, steps), predictor)
 }
 
 fn patch_error(source: &[u8], stride: usize, x: usize, y: usize, patch: &[u8; 16]) -> u64 {
@@ -689,13 +831,14 @@ struct CoeffContextWindow<'a> {
 }
 
 impl CoeffContextWindow<'_> {
-    fn encode_coefficients(
+    fn encode_coefficients_with_skip(
         &mut self,
         sink: &mut impl BoolSink,
         block: &Macroblock,
         mx: usize,
+        skipped: bool,
     ) -> Result<(), EncodeError> {
-        if block.skip() {
+        if skipped {
             if block.i16 {
                 self.y2[mx] = false;
                 *self.left_y2 = false;
@@ -730,6 +873,56 @@ impl CoeffContextWindow<'_> {
 }
 
 impl CoeffContexts {
+    fn commit_flags(&mut self, block: &Macroblock, mx: usize) {
+        if block.skip() {
+            if block.i16 {
+                self.y2[mx] = false;
+                self.left_y2 = false;
+            }
+            self.y[mx * 4..mx * 4 + 4].fill(false);
+            self.u[mx * 2..mx * 2 + 2].fill(false);
+            self.v[mx * 2..mx * 2 + 2].fill(false);
+            self.left_y.fill(false);
+            self.left_u.fill(false);
+            self.left_v.fill(false);
+            return;
+        }
+        if block.i16 {
+            let nonzero = !all_zero_16(&block.y2);
+            self.y2[mx] = nonzero;
+            self.left_y2 = nonzero;
+        }
+        let y_start = if block.i16 { 1 } else { 0 };
+        for by in 0..4 {
+            let mut left = self.left_y[by];
+            for bx in 0..4 {
+                let coeff = &block.y[by * 4 + bx];
+                let nonzero = if y_start == 1 {
+                    coeff[1..].iter().any(|&v| v != 0)
+                } else {
+                    !all_zero_16(coeff)
+                };
+                self.y[mx * 4 + bx] = nonzero;
+                left = nonzero;
+            }
+            self.left_y[by] = left;
+        }
+        for (blocks, above, left_row) in [
+            (&block.u, &mut self.u[mx * 2..mx * 2 + 2], &mut self.left_u),
+            (&block.v, &mut self.v[mx * 2..mx * 2 + 2], &mut self.left_v),
+        ] {
+            for by in 0..2 {
+                let mut left = left_row[by];
+                for bx in 0..2 {
+                    let nonzero = !all_zero_16(&blocks[by * 2 + bx]);
+                    above[bx] = nonzero;
+                    left = nonzero;
+                }
+                left_row[by] = left;
+            }
+        }
+    }
+
     fn new(blocks_x: usize) -> Self {
         Self {
             y2: vec![false; blocks_x],
@@ -799,7 +992,7 @@ impl CoeffContexts {
             left_v: &mut left_v,
         };
         let mut rate = RateCounter::default();
-        window.encode_coefficients(&mut rate, block, 0)?;
+        window.encode_coefficients_with_skip(&mut rate, block, 0, block.skip())?;
         Ok(rate.cost)
     }
     fn measure_luma(&self, block: &Macroblock, mx: usize) -> Result<u64, EncodeError> {
@@ -834,11 +1027,12 @@ impl CoeffContexts {
         encode_macroblock_coeffs(&mut rate, &block.v, 2, &mut v, &mut left_v, 0, 2)?;
         Ok(rate.cost)
     }
-    fn encode_coefficients(
+    fn encode_coefficients_with_skip(
         &mut self,
         sink: &mut impl BoolSink,
         block: &Macroblock,
         mx: usize,
+        skipped: bool,
     ) -> Result<(), EncodeError> {
         CoeffContextWindow {
             y2: &mut self.y2,
@@ -850,7 +1044,16 @@ impl CoeffContexts {
             left_u: &mut self.left_u,
             left_v: &mut self.left_v,
         }
-        .encode_coefficients(sink, block, mx)
+        .encode_coefficients_with_skip(sink, block, mx, skipped)
+    }
+
+    fn encode_coefficients(
+        &mut self,
+        sink: &mut impl BoolSink,
+        block: &Macroblock,
+        mx: usize,
+    ) -> Result<(), EncodeError> {
+        self.encode_coefficients_with_skip(sink, block, mx, block.skip())
     }
 }
 impl Macroblock {
@@ -1320,6 +1523,7 @@ fn read_tile<const N: usize, const LEN: usize>(
 }
 
 // Keep plane and tile coordinates explicit while trials borrow committed state.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn make_i16(
     source: &[u8],
@@ -1334,8 +1538,38 @@ fn make_i16(
     matrices: Option<&Method4Matrices>,
 ) -> LumaCandidate {
     let (top, left, corner) = edge::<16>(reconstructed, stride, x, y);
-    let predicted =
-        prediction::predict_large(&top, &left, corner, y > 0, x > 0, mode_from_u8(mode));
+    make_i16_with_edge(
+        source,
+        stride,
+        x,
+        y,
+        &top,
+        &left,
+        corner,
+        mode,
+        y_steps,
+        y2_steps,
+        y1_zero_bin,
+        matrices,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_i16_with_edge(
+    source: &[u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    top: &[u8; 16],
+    left: &[u8; 16],
+    corner: u8,
+    mode: u8,
+    y_steps: Steps,
+    y2_steps: Steps,
+    y1_zero_bin: bool,
+    matrices: Option<&Method4Matrices>,
+) -> LumaCandidate {
+    let predicted = prediction::predict_large(top, left, corner, y > 0, x > 0, mode_from_u8(mode));
     let mut block = Macroblock {
         i16: true,
         y_mode: mode,
@@ -1647,6 +1881,16 @@ fn choose_i4_ac_tail(
     }
 }
 
+#[inline]
+fn y_mode_i16_rate(mode: u8) -> u64 {
+    u64::from(probability_cost(145, true))
+        + u64::from(probability_cost(156, mode >= 2))
+        + u64::from(probability_cost(
+            if mode < 2 { 163 } else { 128 },
+            mode == 1 || mode == 3,
+        ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_i4(
     source: &[u8],
@@ -1697,10 +1941,48 @@ fn make_i4_with_pruning<const PRUNE: bool>(
     y1_zero_bin: bool,
     matrix: Option<&Method4Matrix>,
 ) -> (LumaCandidate, u64) {
+    let (cand, score) = make_i4_with_bound::<PRUNE>(
+        source,
+        reconstructed,
+        stride,
+        mx,
+        my,
+        y_steps,
+        above_modes,
+        left_modes,
+        contexts,
+        lambda,
+        i4_ac_tail_rdo,
+        y1_zero_bin,
+        matrix,
+        None,
+    );
+    (cand.unwrap(), score)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_i4_with_bound<const PRUNE: bool>(
+    source: &[u8],
+    reconstructed: &[u8],
+    stride: usize,
+    mx: usize,
+    my: usize,
+    y_steps: Steps,
+    above_modes: &[u8],
+    left_modes: &[u8; 4],
+    contexts: &CoeffContexts,
+    lambda: u64,
+    i4_ac_tail_rdo: bool,
+    y1_zero_bin: bool,
+    matrix: Option<&Method4Matrix>,
+    i4_cost_bound: Option<u64>,
+) -> (Option<LumaCandidate>, u64) {
     let mut tile = [0u8; 256];
     let mut block = Macroblock::default();
     let mut selected_score = 0u64;
     let mut total_distortion = 0u64;
+    let y_mode_i4_rate = u64::from(probability_cost(145, false)) * lambda;
+    let mut has_nonzero = false;
     // Keep full lambda for mode selection and the returned macroblock score.
     let neighbor_lambda = lambda / 2;
     let mut local_above = [false; 4];
@@ -1725,6 +2007,8 @@ fn make_i4_with_pruning<const PRUNE: bool>(
             };
             let mut best: Option<I4ModeChoice> = None;
             let mode_costs = &BMODE_COSTS[above as usize][left_mode as usize];
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let source_vec = transform::load_u8x16(&pixels);
             for mode in 0..10u8 {
                 let mode_cost = u64::from(mode_costs[mode as usize]);
                 // Distortion and residual token costs cannot lower this score.
@@ -1737,16 +2021,42 @@ fn make_i4_with_pruning<const PRUNE: bool>(
                     continue;
                 }
                 let predicted = prediction::predict_i4(&top, &left, corner, bmode_from_u8(mode));
-                let (coeff, patch) =
-                    code_predicted_block(&pixels, &predicted, y_steps, y1_zero_bin, matrix);
-                let distortion = transform::patch_ssd(&pixels, &patch);
-                if PRUNE
-                    && best
-                        .as_ref()
-                        .is_some_and(|last| distortion * 256 + lambda * mode_cost >= last.score)
-                {
-                    continue;
-                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                let (coeff, patch, distortion) = {
+                    use core::arch::wasm32::v128_store;
+                    let pred_vec = transform::load_u8x16(&predicted);
+                    let (lo, hi, patch_vec) =
+                        code_predicted_v128(source_vec, pred_vec, y_steps, y1_zero_bin, matrix);
+                    let distortion = transform::patch_ssd_v128(source_vec, patch_vec);
+                    if PRUNE
+                        && best
+                            .as_ref()
+                            .is_some_and(|last| distortion * 256 + lambda * mode_cost >= last.score)
+                    {
+                        continue;
+                    }
+                    let mut coeff = [0i16; 16];
+                    // SAFETY: `coeff` is 16 `i16`s (32 bytes); `v128_store` allows unaligned addresses.
+                    unsafe {
+                        v128_store(coeff.as_mut_ptr().cast(), lo);
+                        v128_store(coeff.as_mut_ptr().add(8).cast(), hi);
+                    }
+                    (coeff, transform::store_u8x16(patch_vec), distortion)
+                };
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                let (coeff, patch, distortion) = {
+                    let (coeff, patch) =
+                        code_predicted_block(&pixels, &predicted, y_steps, y1_zero_bin, matrix);
+                    let distortion = transform::patch_ssd(&pixels, &patch);
+                    if PRUNE
+                        && best
+                            .as_ref()
+                            .is_some_and(|last| distortion * 256 + lambda * mode_cost >= last.score)
+                    {
+                        continue;
+                    }
+                    (coeff, patch, distortion)
+                };
                 let mut trial = RateCounter::default();
                 let context = usize::from(local_above[bx]) + usize::from(local_left[by]);
                 residual::encode_block(&mut trial, &coeff, 3, context).unwrap();
@@ -1796,16 +2106,22 @@ fn make_i4_with_pruning<const PRUNE: bool>(
             block.b_modes[index] = best.mode;
             store_patch::<16, 256>(&mut tile, bx, by, &patch);
             let nonzero = !all_zero_16(&coeff);
+            has_nonzero |= nonzero;
+            if let Some(bound) = i4_cost_bound {
+                if has_nonzero && y_mode_i4_rate + selected_score >= bound {
+                    return (None, selected_score);
+                }
+            }
             local_above[bx] = nonzero;
             local_left[by] = nonzero;
         }
     }
     (
-        LumaCandidate {
+        Some(LumaCandidate {
             block,
             tile,
             distortion: total_distortion,
-        },
+        }),
         selected_score,
     )
 }
@@ -2037,6 +2353,28 @@ fn write_modes(
     write_uv_mode(sink, block.uv_mode)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_macroblock_header_with_skip(
+    sink: &mut impl BoolSink,
+    block: &Macroblock,
+    mx: usize,
+    above: &[u8],
+    left: &[u8; 4],
+    segments: SegmentConfig,
+    skip_probability: Option<u8>,
+    skipped: bool,
+) -> Result<(), EncodeError> {
+    if skip_probability.is_none() && skipped {
+        return Err(EncodeError::InvalidInput);
+    }
+    segments.write_id(sink, block.segment_id)?;
+    if let Some(probability) = skip_probability {
+        sink.write(probability, skipped)?;
+    }
+    write_modes(sink, block, mx, above, left)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_macroblock_header(
     sink: &mut impl BoolSink,
     block: &Macroblock,
@@ -2046,15 +2384,16 @@ fn write_macroblock_header(
     segments: SegmentConfig,
     skip_probability: Option<u8>,
 ) -> Result<(), EncodeError> {
-    let skipped = block.skip();
-    if skip_probability.is_none() && skipped {
-        return Err(EncodeError::InvalidInput);
-    }
-    segments.write_id(sink, block.segment_id)?;
-    if let Some(probability) = skip_probability {
-        sink.write(probability, skipped)?;
-    }
-    write_modes(sink, block, mx, above, left)
+    write_macroblock_header_with_skip(
+        sink,
+        block,
+        mx,
+        above,
+        left,
+        segments,
+        skip_probability,
+        block.skip(),
+    )
 }
 
 #[derive(Default)]
@@ -2193,26 +2532,15 @@ fn refine_selected_uv(
     mx: usize,
     my: usize,
     steps: Steps,
-    contexts: &CoeffContexts,
+    _contexts: &CoeffContexts,
     above_modes: &[u8],
     left_modes: &[u8; 4],
     segments: SegmentConfig,
     budget: &HeaderBudget,
 ) -> Result<Option<(RefinementChange, f64)>, EncodeError> {
-    selected_cost(
-        block,
-        mx,
-        contexts,
-        above_modes,
-        left_modes,
-        0,
-        1,
-        segments,
-        budget,
-        &mut None,
-        &mut None,
-    )?
-    .ok_or(EncodeError::OutputLimit)?;
+    if !budget.fits(block, mx, above_modes, left_modes, segments)? {
+        return Err(EncodeError::OutputLimit);
+    }
     let baseline_skip = block.skip();
     let (has_right, has_below) =
         uv_future_consumers(mx, my, padded_w, reconstructed_y.len() / padded_w);
@@ -3872,24 +4200,55 @@ fn analyze_one(
     } else {
         lambda
     };
-    let mut luma_buf: [core::mem::MaybeUninit<LumaCandidate>; 5] =
-        [const { core::mem::MaybeUninit::uninit() }; 5];
-    let luma_len: usize = if luma_policy == 0 {
-        for (mode, slot) in luma_buf.iter_mut().enumerate().take(4) {
-            slot.write(make_i16(
+    let mut luma_costs = [None; 5];
+    let score_luma_distortion = |luma_candidate: &LumaCandidate| {
+        let mut distortion = luma_candidate.distortion;
+        if luma_bias && source_class == segmentation::CHROMATIC_FLAT {
+            distortion += visible_luma_bias_energy(
                 source_y,
-                reconstructed_y,
                 padded_w,
                 x,
                 y,
+                visible_width.saturating_sub(x).min(16),
+                visible_height.saturating_sub(y).min(16),
+                &luma_candidate.tile,
+            );
+        }
+        distortion
+    };
+    let mut luma_buf: [core::mem::MaybeUninit<LumaCandidate>; 5] =
+        [const { core::mem::MaybeUninit::uninit() }; 5];
+    let luma_len: usize = if luma_policy == 0 {
+        let (top, left, corner) = edge::<16>(reconstructed_y, padded_w, x, y);
+        let mut best_i16_luma_cost = u64::MAX;
+        for (mode, slot) in luma_buf.iter_mut().enumerate().take(4) {
+            let cand = make_i16_with_edge(
+                source_y,
+                padded_w,
+                x,
+                y,
+                &top,
+                &left,
+                corner,
                 mode as u8,
                 y_steps,
                 y2_steps,
                 i16_zero_bin,
                 matrices,
-            ));
+            );
+            if i4_search_lambda == lambda {
+                let y_rate = coeff_contexts.measure_luma(&cand.block, mx)?;
+                luma_costs[mode] = Some(y_rate);
+                let luma_dist = score_luma_distortion(&cand);
+                let cost = luma_dist * 256 + lambda * (y_mode_i16_rate(mode as u8) + y_rate);
+                if cost < best_i16_luma_cost {
+                    best_i16_luma_cost = cost;
+                }
+            }
+            slot.write(cand);
         }
-        luma_buf[4].write(make_i4(
+        let bound = (i4_search_lambda == lambda).then_some(best_i16_luma_cost);
+        if let Some(i4_cand) = make_i4_with_bound::<true>(
             source_y,
             reconstructed_y,
             padded_w,
@@ -3903,16 +4262,26 @@ fn analyze_one(
             mixed_y1_ac,
             mixed_y1_ac,
             matrices.map(|matrix| &matrix.y1),
-        ));
-        5
+            bound,
+        )
+        .0
+        {
+            luma_buf[4].write(i4_cand);
+            5
+        } else {
+            4
+        }
     } else if luma_policy == 1 {
+        let (top, left, corner) = edge::<16>(reconstructed_y, padded_w, x, y);
         for (mode, slot) in luma_buf.iter_mut().enumerate().take(4) {
-            slot.write(make_i16(
+            slot.write(make_i16_with_edge(
                 source_y,
-                reconstructed_y,
                 padded_w,
                 x,
                 y,
+                &top,
+                &left,
+                corner,
                 mode as u8,
                 y_steps,
                 y2_steps,
@@ -4017,7 +4386,6 @@ fn analyze_one(
     });
     let mut best: Option<(u64, usize, usize)> = None;
     let mut best_i16 = None;
-    let mut luma_costs = [None; 5];
     let activity_filter_edge = if segments.uses_activity_filter() {
         best_i16_filter_edge(
             luma,
@@ -4035,21 +4403,6 @@ fn analyze_one(
         0
     };
     let mut uv_costs = [None; 4];
-    let score_luma_distortion = |luma_candidate: &LumaCandidate| {
-        let mut distortion = luma_candidate.distortion;
-        if luma_bias && source_class == segmentation::CHROMATIC_FLAT {
-            distortion += visible_luma_bias_energy(
-                source_y,
-                padded_w,
-                x,
-                y,
-                visible_width.saturating_sub(x).min(16),
-                visible_height.saturating_sub(y).min(16),
-                &luma_candidate.tile,
-            );
-        }
-        distortion
-    };
     for (li, luma_candidate) in luma.iter().enumerate() {
         let luma_distortion = score_luma_distortion(luma_candidate);
         for (ui, uv_candidate) in uv.iter().enumerate() {
@@ -4204,7 +4557,7 @@ fn analyze_one(
     commit_tile::<16, 256>(reconstructed_y, padded_w, x, y, &selected_luma.tile);
     commit_tile::<8, 64>(reconstructed_u, uv_w, mx * 8, my * 8, &selected_uv.u_tile);
     commit_tile::<8, 64>(reconstructed_v, uv_w, mx * 8, my * 8, &selected_uv.v_tile);
-    coeff_contexts.encode_coefficients(&mut RateCounter::default(), &block, mx)?;
+    coeff_contexts.commit_flags(&block, mx);
     update_modes(&block, mx, above_modes, left_modes);
     Ok(AnalyzedBlock {
         block,
@@ -4440,12 +4793,13 @@ impl HeaderBudget {
         left: &[u8; 4],
         segments: SegmentConfig,
     ) -> Result<(), EncodeError> {
-        if !self.fits(block, mx, above, left, segments)? {
+        let symbols = Self::candidate_symbols(block, mx, above, left, segments)?;
+        if !self.fits_symbols(symbols)? {
             return Err(EncodeError::OutputLimit);
         }
         self.committed_symbols = self
             .committed_symbols
-            .checked_add(Self::candidate_symbols(block, mx, above, left, segments)?)
+            .checked_add(symbols)
             .ok_or(EncodeError::OutputLimit)?;
         self.committed_blocks += 1;
         Ok(())
@@ -4513,7 +4867,8 @@ fn write_macroblock(
     segments: SegmentConfig,
     skip_probability: Option<u8>,
 ) -> Result<(), EncodeError> {
-    write_macroblock_header(
+    let skipped = block.skip();
+    write_macroblock_header_with_skip(
         header,
         block,
         mx,
@@ -4521,8 +4876,9 @@ fn write_macroblock(
         left_modes,
         segments,
         skip_probability,
+        skipped,
     )?;
-    contexts.encode_coefficients(token, block, mx)?;
+    contexts.encode_coefficients_with_skip(token, block, mx, skipped)?;
     update_modes(block, mx, above_modes, left_modes);
     Ok(())
 }
@@ -5019,6 +5375,9 @@ pub(crate) struct FrameEncoder {
     base_quality: f64,
     base_legality: Result<(), Status>,
     quality_copy_plane: usize,
+    quality_y_filtered: bool,
+    quality_skip_y_filter: bool,
+    y_filter_dirty: bool,
     override_cursor: usize,
     replay_index: usize,
     pending_output_sizes: Option<(u32, u32)>,
@@ -5191,6 +5550,9 @@ impl FrameEncoder {
             base_quality: 0.0,
             base_legality: Ok(()),
             quality_copy_plane: 0,
+            quality_y_filtered: false,
+            quality_skip_y_filter: false,
+            y_filter_dirty: false,
             override_cursor: 0,
             replay_index: 0,
             pending_output_sizes: None,
@@ -5489,21 +5851,76 @@ impl FrameEncoder {
         let y_stride = self.plan.padded_width as usize;
         let uv_stride = y_stride / 2;
         let cy = self.cursor;
+        let interior_y = cy * 2 + 1 < height;
+        let row0 = (cy * 2).min(height - 1) * stride;
+        let row1 = (cy * 2 + 1).min(height - 1) * stride;
         for cx in 0..uv_stride {
             let mut rgb = [[0u8; 3]; 4];
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let x = (cx * 2 + dx).min(width - 1);
-                    let y = (cy * 2 + dy).min(height - 1);
-                    let at = y * stride + x * bpp;
-                    if layout <= 1 && self.input[at + 3] != 255 {
-                        return Err(Status::UnsupportedPixels);
+            if interior_y && cx * 2 + 1 < width {
+                let xoff = cx * 2 * bpp;
+                let a0 = row0 + xoff;
+                let a1 = row1 + xoff;
+                match layout {
+                    0 => {
+                        if self.input[a0 + 3] != 255
+                            || self.input[a0 + 7] != 255
+                            || self.input[a1 + 3] != 255
+                            || self.input[a1 + 7] != 255
+                        {
+                            return Err(Status::UnsupportedPixels);
+                        }
+                        rgb[0] = [self.input[a0], self.input[a0 + 1], self.input[a0 + 2]];
+                        rgb[1] = [self.input[a0 + 4], self.input[a0 + 5], self.input[a0 + 6]];
+                        rgb[2] = [self.input[a1], self.input[a1 + 1], self.input[a1 + 2]];
+                        rgb[3] = [self.input[a1 + 4], self.input[a1 + 5], self.input[a1 + 6]];
                     }
-                    let (r, g, b) = match layout {
-                        0 | 2 | 4 => (self.input[at], self.input[at + 1], self.input[at + 2]),
-                        _ => (self.input[at + 2], self.input[at + 1], self.input[at]),
-                    };
-                    rgb[dy * 2 + dx] = [r, g, b];
+                    1 => {
+                        if self.input[a0 + 3] != 255
+                            || self.input[a0 + 7] != 255
+                            || self.input[a1 + 3] != 255
+                            || self.input[a1 + 7] != 255
+                        {
+                            return Err(Status::UnsupportedPixels);
+                        }
+                        rgb[0] = [self.input[a0 + 2], self.input[a0 + 1], self.input[a0]];
+                        rgb[1] = [self.input[a0 + 6], self.input[a0 + 5], self.input[a0 + 4]];
+                        rgb[2] = [self.input[a1 + 2], self.input[a1 + 1], self.input[a1]];
+                        rgb[3] = [self.input[a1 + 6], self.input[a1 + 5], self.input[a1 + 4]];
+                    }
+                    2 => {
+                        rgb[0] = [self.input[a0], self.input[a0 + 1], self.input[a0 + 2]];
+                        rgb[1] = [self.input[a0 + 4], self.input[a0 + 5], self.input[a0 + 6]];
+                        rgb[2] = [self.input[a1], self.input[a1 + 1], self.input[a1 + 2]];
+                        rgb[3] = [self.input[a1 + 4], self.input[a1 + 5], self.input[a1 + 6]];
+                    }
+                    3 => {
+                        rgb[0] = [self.input[a0 + 2], self.input[a0 + 1], self.input[a0]];
+                        rgb[1] = [self.input[a0 + 6], self.input[a0 + 5], self.input[a0 + 4]];
+                        rgb[2] = [self.input[a1 + 2], self.input[a1 + 1], self.input[a1]];
+                        rgb[3] = [self.input[a1 + 6], self.input[a1 + 5], self.input[a1 + 4]];
+                    }
+                    _ => {
+                        rgb[0] = [self.input[a0], self.input[a0 + 1], self.input[a0 + 2]];
+                        rgb[1] = [self.input[a0 + 3], self.input[a0 + 4], self.input[a0 + 5]];
+                        rgb[2] = [self.input[a1], self.input[a1 + 1], self.input[a1 + 2]];
+                        rgb[3] = [self.input[a1 + 3], self.input[a1 + 4], self.input[a1 + 5]];
+                    }
+                }
+            } else {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let x = (cx * 2 + dx).min(width - 1);
+                        let y = (cy * 2 + dy).min(height - 1);
+                        let at = y * stride + x * bpp;
+                        if layout <= 1 && self.input[at + 3] != 255 {
+                            return Err(Status::UnsupportedPixels);
+                        }
+                        let (r, g, b) = match layout {
+                            0 | 2 | 4 => (self.input[at], self.input[at + 1], self.input[at + 2]),
+                            _ => (self.input[at + 2], self.input[at + 1], self.input[at]),
+                        };
+                        rgb[dy * 2 + dx] = [r, g, b];
+                    }
                 }
             }
             let (luma, u, v) = crate::color::convert_2x2(rgb);
@@ -5582,7 +5999,11 @@ impl FrameEncoder {
             );
         }
         self.cursor = 0;
-        self.quality_copy_plane = 0;
+        let reuse_y = self.quality_y_filtered
+            && !self.y_filter_dirty
+            && matches!(variant, VariantChoice::Baseline | VariantChoice::Base);
+        self.quality_copy_plane = usize::from(reuse_y);
+        self.quality_skip_y_filter = reuse_y;
         self.stage = Stage::QualityInit;
         Ok(())
     }
@@ -5624,21 +6045,40 @@ impl FrameEncoder {
                 let count = self.blocks.len();
                 let end = (self.cursor + 1).min(count);
                 for index in self.cursor..end {
-                    filter_completed_one(
-                        &mut self.source_y,
-                        &mut self.source_u,
-                        &mut self.source_v,
-                        self.plan.padded_width as usize,
-                        self.plan.padded_height as usize,
-                        index,
-                        &self.blocks,
-                        self.segments,
-                        self.filter,
-                    )
-                    .map_err(encode_status)?;
+                    if self.quality_skip_y_filter {
+                        filter_completed_uv_only(
+                            &mut self.source_y,
+                            &mut self.source_u,
+                            &mut self.source_v,
+                            self.plan.padded_width as usize,
+                            self.plan.padded_height as usize,
+                            index,
+                            &self.blocks,
+                            self.segments,
+                            self.filter,
+                        )
+                        .map_err(encode_status)?;
+                    } else {
+                        filter_completed_one(
+                            &mut self.source_y,
+                            &mut self.source_u,
+                            &mut self.source_v,
+                            self.plan.padded_width as usize,
+                            self.plan.padded_height as usize,
+                            index,
+                            &self.blocks,
+                            self.segments,
+                            self.filter,
+                        )
+                        .map_err(encode_status)?;
+                    }
                 }
                 self.cursor = end;
                 if end == count {
+                    if !self.quality_skip_y_filter {
+                        self.quality_y_filtered = true;
+                        self.y_filter_dirty = false;
+                    }
                     self.cursor = 0;
                     self.stage = Stage::QualityMetric;
                 }
@@ -5764,6 +6204,7 @@ impl FrameEncoder {
 
     fn replay_at(&mut self, index: usize, forward: bool) -> Result<(), Status> {
         let edit = self.refinement_log.get(index).ok_or(Status::InvalidInput)?;
+        let before_skip = self.blocks.get(edit.block as usize).map(Macroblock::skip);
         replay_edit_state(
             &mut self.blocks,
             &mut self.reconstructed_u,
@@ -5773,7 +6214,11 @@ impl FrameEncoder {
             self.deltas,
             edit,
             forward,
-        )
+        )?;
+        if before_skip != self.blocks.get(edit.block as usize).map(Macroblock::skip) {
+            self.y_filter_dirty = true;
+        }
+        Ok(())
     }
 
     fn replay_baseline_override(&mut self, index: usize, forward: bool) -> Result<(), Status> {
@@ -5782,6 +6227,7 @@ impl FrameEncoder {
             .get(index)
             .ok_or(Status::InvalidInput)?;
         if let Some(change) = item.baseline {
+            let before_skip = self.blocks.get(item.block as usize).map(Macroblock::skip);
             replay_edit_state(
                 &mut self.blocks,
                 &mut self.reconstructed_u,
@@ -5795,6 +6241,9 @@ impl FrameEncoder {
                 },
                 forward,
             )?;
+            if before_skip != self.blocks.get(item.block as usize).map(Macroblock::skip) {
+                self.y_filter_dirty = true;
+            }
         }
         Ok(())
     }
@@ -6827,11 +7276,16 @@ impl FrameEncoder {
                         .checked_add(second)
                         .and_then(|n| n.checked_add(10))
                         .ok_or(Status::OutputLimit)?;
-                    self.count_header = CountingBoolSink::default();
-                    self.count_token = CountingBoolSink::default();
+                    let has_updates = (0..NODE_COUNT)
+                        .any(|i| self.model.updated(i).expect("valid coefficient node"));
+                    if has_updates {
+                        self.count_header = CountingBoolSink::default();
+                        self.count_token = CountingBoolSink::default();
+                        self.model_count_pass = true;
+                        self.stage = Stage::CountPrefix;
+                        return Ok(());
+                    }
                     self.model_count_pass = true;
-                    self.stage = Stage::CountPrefix;
-                    return Ok(());
                 }
                 let proposed_total = first
                     .checked_add(second)

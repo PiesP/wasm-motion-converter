@@ -17,7 +17,6 @@ import type {
   SerializedDecoderConfig,
 } from '@services/conversion-worker/types';
 import { validateOutput } from '@services/error-recovery';
-import { resolveConversionDimensions } from '@services/frame-utils';
 import { StoredGifResultLostError } from '@services/gif-document-result';
 import { GifStorageQuotaError } from '@services/gif-storage-quota-error';
 import { OutputLimitError } from '@services/output-limits';
@@ -27,6 +26,7 @@ import {
   OWNED_VP8_FAILURE_CODES,
   type OwnedVp8FailureKind,
 } from '@services/owned-vp8-errors';
+import { resolveConversionDimensions } from '@services/video-dimensions';
 import { WebpParallelMemoryLimitError } from '@services/webp-parallel-memory-limit-error';
 import { showConfirmation } from '@stores/confirmation-store';
 import { conversionSettings } from '@stores/conversion-settings-store';

@@ -546,51 +546,53 @@ fn block_moment_scalar(source: &[u8; 16], encoded: &[u8; 16]) -> Moment {
     moment
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn block_moment_v128(s: core::arch::wasm32::v128, e: core::arch::wasm32::v128) -> Moment {
+    use core::arch::wasm32::{
+        i16x8_splat, i32x4_add, i32x4_dot_i16x8, i32x4_shuffle, u16x8_add, u16x8_extend_high_u8x16,
+        u16x8_extend_low_u8x16, u32x4_extract_lane, v128,
+    };
+    #[inline]
+    fn hsum(v: v128) -> i32 {
+        let p = i32x4_add(v, i32x4_shuffle::<2, 3, 0, 1>(v, v));
+        (u32x4_extract_lane::<0>(p) + u32x4_extract_lane::<1>(p)) as i32
+    }
+    let s_lo = u16x8_extend_low_u8x16(s);
+    let s_hi = u16x8_extend_high_u8x16(s);
+    let e_lo = u16x8_extend_low_u8x16(e);
+    let e_hi = u16x8_extend_high_u8x16(e);
+    let ones = i16x8_splat(1);
+    Moment {
+        source: hsum(i32x4_dot_i16x8(u16x8_add(s_lo, s_hi), ones)),
+        source_sq: hsum(i32x4_add(
+            i32x4_dot_i16x8(s_lo, s_lo),
+            i32x4_dot_i16x8(s_hi, s_hi),
+        )),
+        encoded: hsum(i32x4_dot_i16x8(u16x8_add(e_lo, e_hi), ones)),
+        encoded_sq: hsum(i32x4_add(
+            i32x4_dot_i16x8(e_lo, e_lo),
+            i32x4_dot_i16x8(e_hi, e_hi),
+        )),
+        cross: hsum(i32x4_add(
+            i32x4_dot_i16x8(s_lo, e_lo),
+            i32x4_dot_i16x8(s_hi, e_hi),
+        )),
+    }
+}
+
 fn block_moment(source: &[u8; 16], encoded: &[u8; 16]) -> Moment {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        use core::arch::wasm32::{
-            i16x8_splat, i32x4_add, i32x4_dot_i16x8, i32x4_shuffle, u16x8_add,
-            u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u32x4, u32x4_extract_lane, v128,
-        };
-        #[inline]
-        fn load16(bytes: &[u8; 16]) -> v128 {
-            let w = bytes.as_chunks::<4>().0;
-            u32x4(
-                u32::from_le_bytes(w[0]),
-                u32::from_le_bytes(w[1]),
-                u32::from_le_bytes(w[2]),
-                u32::from_le_bytes(w[3]),
+        use core::arch::wasm32::v128_load;
+        // SAFETY: Both arrays are 16 bytes; `v128_load` allows unaligned addresses.
+        let (s, e) = unsafe {
+            (
+                v128_load(source.as_ptr().cast()),
+                v128_load(encoded.as_ptr().cast()),
             )
-        }
-        #[inline]
-        fn hsum(v: v128) -> i32 {
-            let p = i32x4_add(v, i32x4_shuffle::<2, 3, 0, 1>(v, v));
-            (u32x4_extract_lane::<0>(p) + u32x4_extract_lane::<1>(p)) as i32
-        }
-        let s = load16(source);
-        let e = load16(encoded);
-        let s_lo = u16x8_extend_low_u8x16(s);
-        let s_hi = u16x8_extend_high_u8x16(s);
-        let e_lo = u16x8_extend_low_u8x16(e);
-        let e_hi = u16x8_extend_high_u8x16(e);
-        let ones = i16x8_splat(1);
-        Moment {
-            source: hsum(i32x4_dot_i16x8(u16x8_add(s_lo, s_hi), ones)),
-            source_sq: hsum(i32x4_add(
-                i32x4_dot_i16x8(s_lo, s_lo),
-                i32x4_dot_i16x8(s_hi, s_hi),
-            )),
-            encoded: hsum(i32x4_dot_i16x8(u16x8_add(e_lo, e_hi), ones)),
-            encoded_sq: hsum(i32x4_add(
-                i32x4_dot_i16x8(e_lo, e_lo),
-                i32x4_dot_i16x8(e_hi, e_hi),
-            )),
-            cross: hsum(i32x4_add(
-                i32x4_dot_i16x8(s_lo, e_lo),
-                i32x4_dot_i16x8(s_hi, e_hi),
-            )),
-        }
+        };
+        block_moment_v128(s, e)
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -677,6 +679,85 @@ impl<'a> CompleteFrame<'a> {
         render(self.y[y * self.stride_y + x], u_sum, v_sum)
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn direct_metric_block_moments_simd(&self, left: usize, top: usize) -> [Moment; 3] {
+        use core::arch::wasm32::{
+            i16x8_narrow_i32x4, i32x4, i32x4_add, i32x4_mul, i32x4_shr, i32x4_splat, i32x4_sub,
+            u8x16_narrow_i16x8, v128_load,
+        };
+        let orig = self.original.reader();
+        let mut orig_r = [0u8; 16];
+        let mut orig_g = [0u8; 16];
+        let mut orig_b = [0u8; 16];
+        let mut r_q = [i32x4_splat(0); 4];
+        let mut g_q = [i32x4_splat(0); 4];
+        let mut b_q = [i32x4_splat(0); 4];
+        let y_scale = i32x4_splat(76309);
+        let y_bias = i32x4_splat(16);
+        let round_bias = i32x4_splat(1 << 15);
+        let mut q = 0usize;
+        for dy in [0, 2] {
+            let y = top + dy;
+            let uv_row = (y / 2) * (self.stride_y / 2);
+            let r0 = y * self.stride_y;
+            let r1 = (y + 1) * self.stride_y;
+            for dx in [0, 2] {
+                let x = left + dx;
+                let uv = uv_row + x / 2;
+                let chroma = chroma_terms(i32::from(self.u[uv]), i32::from(self.v[uv]));
+                let luma = i32x4(
+                    i32::from(self.y[r0 + x]),
+                    i32::from(self.y[r0 + x + 1]),
+                    i32::from(self.y[r1 + x]),
+                    i32::from(self.y[r1 + x + 1]),
+                );
+                let ry = i32x4_add(i32x4_mul(i32x4_sub(luma, y_bias), y_scale), round_bias);
+                r_q[q] = i32x4_shr(i32x4_add(ry, i32x4_splat(chroma[0])), 16);
+                g_q[q] = i32x4_shr(i32x4_add(ry, i32x4_splat(chroma[1])), 16);
+                b_q[q] = i32x4_shr(i32x4_add(ry, i32x4_splat(chroma[2])), 16);
+                let o0 = orig.at(x, y);
+                let o1 = orig.at(x + 1, y);
+                let o2 = orig.at(x, y + 1);
+                let o3 = orig.at(x + 1, y + 1);
+                let base = q * 4;
+                orig_r[base] = o0[0];
+                orig_r[base + 1] = o1[0];
+                orig_r[base + 2] = o2[0];
+                orig_r[base + 3] = o3[0];
+                orig_g[base] = o0[1];
+                orig_g[base + 1] = o1[1];
+                orig_g[base + 2] = o2[1];
+                orig_g[base + 3] = o3[1];
+                orig_b[base] = o0[2];
+                orig_b[base + 1] = o1[2];
+                orig_b[base + 2] = o2[2];
+                orig_b[base + 3] = o3[2];
+                q += 1;
+            }
+        }
+        let rend_r = u8x16_narrow_i16x8(
+            i16x8_narrow_i32x4(r_q[0], r_q[1]),
+            i16x8_narrow_i32x4(r_q[2], r_q[3]),
+        );
+        let rend_g = u8x16_narrow_i16x8(
+            i16x8_narrow_i32x4(g_q[0], g_q[1]),
+            i16x8_narrow_i32x4(g_q[2], g_q[3]),
+        );
+        let rend_b = u8x16_narrow_i16x8(
+            i16x8_narrow_i32x4(b_q[0], b_q[1]),
+            i16x8_narrow_i32x4(b_q[2], b_q[3]),
+        );
+        // SAFETY: All three arrays are 16 bytes; `v128_load` allows unaligned addresses.
+        unsafe {
+            [
+                block_moment_v128(v128_load(orig_r.as_ptr().cast()), rend_r),
+                block_moment_v128(v128_load(orig_g.as_ptr().cast()), rend_g),
+                block_moment_v128(v128_load(orig_b.as_ptr().cast()), rend_b),
+            ]
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     fn visit_direct_metric_block(
         &self,
         left: usize,
@@ -899,33 +980,54 @@ impl CompleteScore {
         while self.next < end {
             let bx = self.next % self.columns;
             let by = self.next / self.columns;
-            let mut orig_samples = [[0u8; 16]; 3];
-            let mut rend_samples = [[0u8; 16]; 3];
-            let mut count = 0usize;
-            let mut add_pixel = |x, y, rendered: [u8; 3]| {
-                let original = orig.at(x, y);
-                for channel in 0..3 {
-                    orig_samples[channel][count] = original[channel];
-                    rend_samples[channel][count] = rendered[channel];
+            let moments = if direct {
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    frame.direct_metric_block_moments_simd(bx * 4, by * 4)
                 }
-                count += 1;
-            };
-            if direct {
-                frame.visit_direct_metric_block(bx * 4, by * 4, add_pixel);
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                {
+                    let mut orig_samples = [[0u8; 16]; 3];
+                    let mut rend_samples = [[0u8; 16]; 3];
+                    let mut count = 0usize;
+                    let add_pixel = |x, y, rendered: [u8; 3]| {
+                        let original = orig.at(x, y);
+                        for channel in 0..3 {
+                            orig_samples[channel][count] = original[channel];
+                            rend_samples[channel][count] = rendered[channel];
+                        }
+                        count += 1;
+                    };
+                    frame.visit_direct_metric_block(bx * 4, by * 4, add_pixel);
+                    [
+                        block_moment(&orig_samples[0], &rend_samples[0]),
+                        block_moment(&orig_samples[1], &rend_samples[1]),
+                        block_moment(&orig_samples[2], &rend_samples[2]),
+                    ]
+                }
             } else {
+                let mut orig_samples = [[0u8; 16]; 3];
+                let mut rend_samples = [[0u8; 16]; 3];
+                let mut count = 0usize;
                 for dy in 0..4 {
                     for dx in 0..4 {
                         let x = metric_sample(bx * 4 + dx, frame.width);
                         let y = metric_sample(by * 4 + dy, frame.height);
-                        add_pixel(x, y, frame.rendered(x, y));
+                        let original = orig.at(x, y);
+                        let rendered = frame.rendered(x, y);
+                        for channel in 0..3 {
+                            orig_samples[channel][count] = original[channel];
+                            rend_samples[channel][count] = rendered[channel];
+                        }
+                        count += 1;
                     }
                 }
-            }
-            let moments = [
-                block_moment(&orig_samples[0], &rend_samples[0]),
-                block_moment(&orig_samples[1], &rend_samples[1]),
-                block_moment(&orig_samples[2], &rend_samples[2]),
-            ];
+                [
+                    block_moment(&orig_samples[0], &rend_samples[0]),
+                    block_moment(&orig_samples[1], &rend_samples[1]),
+                    block_moment(&orig_samples[2], &rend_samples[2]),
+                ]
+            };
             let index = (by % 2) * self.columns + bx;
             self.set_moment(index, moments);
             if bx > 0 && by > 0 {
@@ -1039,13 +1141,15 @@ impl LocalCache {
             pixels: [Pixel::default(); 32 * 32],
             baseline: [[Moment::default(); 3]; 7 * 7],
         };
-        for x in x0..right {
-            cache.horizontal[x - x0] =
-                Axis::chroma(metric_sample(x, frame.width), frame.width, true, direct);
-        }
-        for y in y0..bottom {
-            cache.vertical[y - y0] =
-                Axis::chroma(metric_sample(y, frame.height), frame.height, false, direct);
+        if !cache.direct {
+            for x in x0..right {
+                cache.horizontal[x - x0] =
+                    Axis::chroma(metric_sample(x, frame.width), frame.width, true, direct);
+            }
+            for y in y0..bottom {
+                cache.vertical[y - y0] =
+                    Axis::chroma(metric_sample(y, frame.height), frame.height, false, direct);
+            }
         }
         let orig = frame.original.reader();
         if cache.direct {
@@ -1424,31 +1528,81 @@ impl LocalCache {
         let right = (windows.x1 - 1) * 4 + 8;
         let bottom = (windows.y1 - 1) * 4 + 8;
         let mut trial = self.baseline;
-        for y in self.y0..bottom {
-            for x in self.x0..right {
-                let pixel = self.pixels[(y - self.y0) * 32 + x - self.x0];
-                let h = self.horizontal[x - self.x0];
-                let vertical = self.vertical[y - self.y0];
-                let u_sum = pixel.u_sum + frame.tile_delta(0, h, vertical, u);
-                let v_sum = pixel.v_sum + frame.tile_delta(1, h, vertical, v);
-                let updated = render(pixel.luma, u_sum, v_sum);
-                if updated == pixel.baseline {
+        if self.direct {
+            let x_tile = frame.mx * 8;
+            let y_tile = frame.my * 8;
+            for y in (self.y0..bottom).step_by(2) {
+                let uy = y / 2;
+                if uy < y_tile || uy >= y_tile + 8 {
                     continue;
                 }
-                let wx0 = x.saturating_sub(7).div_ceil(4).max(windows.x0);
-                let wx1 = (x / 4 + 1).min(windows.x1);
-                let wy0 = y.saturating_sub(7).div_ceil(4).max(windows.y0);
-                let wy1 = (y / 4 + 1).min(windows.y1);
-                for wy in wy0..wy1 {
-                    for wx in wx0..wx1 {
-                        let index = (wy - self.wy0) * 7 + wx - self.wx0;
-                        for channel in 0..3 {
-                            let a = i32::from(pixel.original[channel]);
-                            let before = i32::from(pixel.baseline[channel]);
-                            let after = i32::from(updated[channel]);
-                            trial[index][channel].encoded += after - before;
-                            trial[index][channel].encoded_sq += after * after - before * before;
-                            trial[index][channel].cross += a * (after - before);
+                for x in (self.x0..right).step_by(2) {
+                    let ux = x / 2;
+                    if ux < x_tile || ux >= x_tile + 8 {
+                        continue;
+                    }
+                    let ti = (uy - y_tile) * 8 + (ux - x_tile);
+                    if u[ti] == frame.tile_u[ti] && v[ti] == frame.tile_v[ti] {
+                        continue;
+                    }
+                    let chroma = chroma_terms(i32::from(u[ti]), i32::from(v[ti]));
+                    for py in y..y + 2 {
+                        let wy0 = py.saturating_sub(7).div_ceil(4).max(windows.y0);
+                        let wy1 = (py / 4 + 1).min(windows.y1);
+                        let row_off = (py - self.y0) * 32;
+                        for px in x..x + 2 {
+                            let pixel = self.pixels[row_off + px - self.x0];
+                            let updated = render_from_terms(pixel.luma, chroma);
+                            if updated == pixel.baseline {
+                                continue;
+                            }
+                            let wx0 = px.saturating_sub(7).div_ceil(4).max(windows.x0);
+                            let wx1 = (px / 4 + 1).min(windows.x1);
+                            for wy in wy0..wy1 {
+                                for wx in wx0..wx1 {
+                                    let index = (wy - self.wy0) * 7 + wx - self.wx0;
+                                    for channel in 0..3 {
+                                        let a = i32::from(pixel.original[channel]);
+                                        let before = i32::from(pixel.baseline[channel]);
+                                        let after = i32::from(updated[channel]);
+                                        trial[index][channel].encoded += after - before;
+                                        trial[index][channel].encoded_sq +=
+                                            after * after - before * before;
+                                        trial[index][channel].cross += a * (after - before);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for y in self.y0..bottom {
+                for x in self.x0..right {
+                    let pixel = self.pixels[(y - self.y0) * 32 + x - self.x0];
+                    let h = self.horizontal[x - self.x0];
+                    let vertical = self.vertical[y - self.y0];
+                    let u_sum = pixel.u_sum + frame.tile_delta(0, h, vertical, u);
+                    let v_sum = pixel.v_sum + frame.tile_delta(1, h, vertical, v);
+                    let updated = render(pixel.luma, u_sum, v_sum);
+                    if updated == pixel.baseline {
+                        continue;
+                    }
+                    let wx0 = x.saturating_sub(7).div_ceil(4).max(windows.x0);
+                    let wx1 = (x / 4 + 1).min(windows.x1);
+                    let wy0 = y.saturating_sub(7).div_ceil(4).max(windows.y0);
+                    let wy1 = (y / 4 + 1).min(windows.y1);
+                    for wy in wy0..wy1 {
+                        for wx in wx0..wx1 {
+                            let index = (wy - self.wy0) * 7 + wx - self.wx0;
+                            for channel in 0..3 {
+                                let a = i32::from(pixel.original[channel]);
+                                let before = i32::from(pixel.baseline[channel]);
+                                let after = i32::from(updated[channel]);
+                                trial[index][channel].encoded += after - before;
+                                trial[index][channel].encoded_sq += after * after - before * before;
+                                trial[index][channel].cross += a * (after - before);
+                            }
                         }
                     }
                 }

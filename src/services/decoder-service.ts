@@ -203,6 +203,8 @@ export interface DecodeOptions {
     | undefined;
   /** Shared WebP source/task/result reservation ledger for the parallel path. */
   frameMemoryBudget?: WebpFrameMemoryBudget | undefined;
+  /** Optional precompiled GIF scalar WASM module reused for motion signatures. */
+  gifPrecompiledModule?: Promise<WebAssembly.Module> | undefined;
   /** Testable lower ceiling; production callers cannot raise the hard packet-work limit. */
   maxInputChunks?: number | undefined;
 }
@@ -290,6 +292,7 @@ async function decode(
     skipAlphaNormalization = false,
     paddedGifSource,
     frameMemoryBudget,
+    gifPrecompiledModule,
     maxInputChunks,
   } = opts;
   const requestedInputChunkLimit = maxInputChunks;
@@ -1656,7 +1659,7 @@ async function decode(
       motionMemoryReservation = frameMemoryBudget.reserveAnalysis(motionMemoryBytes);
     }
     if (effectiveSmartSkip !== 'off') {
-      motionSimdPrepared = await prepareMotionSimd(signal);
+      motionSimdPrepared = await prepareMotionSimd(signal, gifPrecompiledModule);
     }
     decoder = new VideoDecoder(decoderInit);
     decoder.configure(activeConfig);
@@ -1785,10 +1788,13 @@ async function decode(
   };
 
   let streamedSourceDurationUs = 0;
-  chunkStream = (async function* iterateChunks(): AsyncGenerator<EncodedVideoChunk> {
-    yield* demux.chunks;
-  })();
-  const activeChunkStream = chunkStream;
+  const activeChunkStream: AsyncIterator<EncodedVideoChunk> | AsyncGenerator<EncodedVideoChunk> =
+    Symbol.asyncIterator in demux.chunks
+      ? (demux.chunks as AsyncIterable<EncodedVideoChunk>)[Symbol.asyncIterator]()
+      : (async function* iterateChunks(): AsyncGenerator<EncodedVideoChunk> {
+          yield* demux.chunks;
+        })();
+  chunkStream = activeChunkStream as AsyncGenerator<EncodedVideoChunk>;
   let primaryFailure: Error | null = null;
   let decodeResult: DecodeResult | null = null;
 
@@ -1864,16 +1870,15 @@ async function decode(
 
     if (usedMidstreamFlush) await drainBoundaryConversions();
 
-    // Finish already-emitted lookahead work before entering the decoder flush.
-    // Frames emitted by flush capture the serial target limit below.
+    // Finish already-emitted lookahead work before entering the decoder flush
+    // only when staged lookahead is active or flush headroom cannot fit beside
+    // active worker targets.
     const shouldDrainLookahead = stagedLookaheadEnabled;
     stagedLookaheadEnabled = false;
-    if (
-      (shouldDrainLookahead || frameMemoryBudget) &&
-      !decodeError &&
-      !cancellationObserved &&
-      !hasProcessingFailure()
-    ) {
+    const mustDrainBeforeFlush =
+      shouldDrainLookahead ||
+      Boolean(frameMemoryBudget && !frameMemoryBudget.canFlushWithoutDrain());
+    if (mustDrainBeforeFlush && !decodeError && !cancellationObserved && !hasProcessingFailure()) {
       await Promise.allSettled([...pendingConversions]);
       if (frameMemoryBudget && !decodeError && !cancellationObserved && !hasProcessingFailure()) {
         try {

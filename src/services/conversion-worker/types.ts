@@ -44,6 +44,8 @@ export type WorkerRequest =
       framerate?: number;
       /** Checked logical index copied from the exact selected Blob. */
       indexSnapshot?: OwnedInputIndexSnapshot;
+      /** Precompiled owned-demux WASM module forwarded from metadata extraction. */
+      demuxModule?: WebAssembly.Module;
     } & WorkerInput)
   | { type: 'abort'; requestId: string };
 

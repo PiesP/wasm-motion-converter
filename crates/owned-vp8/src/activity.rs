@@ -319,13 +319,15 @@ impl Plane<'_> {
     fn observe_block(&self, x: usize, y: usize, width: usize, pred: &[u8], bins: &mut [u16; 32]) {
         for by in (0..width).step_by(4) {
             for bx in (0..width).step_by(4) {
-                let residual = array::from_fn(|i| {
-                    let dx = bx + i % 4;
-                    let dy = by + i / 4;
-                    i16::from(self.pixels[(y + dy) * self.stride + x + dx])
-                        - i16::from(pred[dy * width + dx])
-                });
-                for coeff in transform::forward(&residual) {
+                let mut src = [0u8; 16];
+                let mut pre = [0u8; 16];
+                for dy in 0..4 {
+                    let s_off = (y + by + dy) * self.stride + x + bx;
+                    let p_off = (by + dy) * width + bx;
+                    src[dy * 4..dy * 4 + 4].copy_from_slice(&self.pixels[s_off..s_off + 4]);
+                    pre[dy * 4..dy * 4 + 4].copy_from_slice(&pred[p_off..p_off + 4]);
+                }
+                for coeff in transform::forward_predicted(&src, &pre) {
                     bins[(coeff.unsigned_abs() >> 3).min(31) as usize] += 1;
                 }
             }

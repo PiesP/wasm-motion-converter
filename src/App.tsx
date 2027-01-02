@@ -223,32 +223,26 @@ const App: Component = () => {
     el.textContent = getAppStateAnnouncement(appState(), t);
   });
 
-  const dropzoneStatus = createMemo(() => {
+  const dropzoneState = createMemo(() => {
     const state = appState();
     if (state === 'converting' || (state === 'cancelling' && !isAnalysisOperation())) {
       const isCancelling = state === 'cancelling';
       return {
+        mode: isCancelling ? ('cancelling' as const) : ('converting' as const),
         label: t(isCancelling ? 'progress.cancelling' : 'progress.converting'),
-        progress: conversionProgress(),
-        message: isCancelling ? t('progress.cancelling') : conversionStatusMessage(),
-        subPhaseLabel: undefined,
         busy: true,
         showElapsedTime: true,
         startTime: conversionStartTime(),
-        estimatedSecondsRemaining: isCancelling ? null : estimatedSecondsRemaining(),
-        phase: conversionPhase(),
-        memoryUsage: memoryUsageText(),
-        outputFrames: outputFrames(),
       };
     }
     if (isAnalysisOperation()) {
       const isCancelling = state === 'cancelling';
       return {
+        mode: isCancelling ? ('analysis-cancelling' as const) : ('analyzing' as const),
         label: t(isCancelling ? 'progress.cancelling' : 'progress.analyzing'),
-        progress: null,
-        message: t(isCancelling ? 'progress.cancelling' : 'progress.readingMetadata'),
-        subPhaseLabel: isCancelling ? undefined : t('progress.readingMetadata'),
         busy: true,
+        showElapsedTime: undefined,
+        startTime: undefined,
       };
     }
     return null;
@@ -421,8 +415,18 @@ const App: Component = () => {
               {/* Unified dropzone card with preview + progress (아이디어 1) */}
               <FileDropzone
                 disabled={isBusy()}
-                estimatedSecondsRemaining={dropzoneStatus()?.estimatedSecondsRemaining}
-                memoryUsage={dropzoneStatus()?.memoryUsage}
+                estimatedSecondsRemaining={
+                  dropzoneState()?.mode === 'converting'
+                    ? estimatedSecondsRemaining()
+                    : dropzoneState()?.mode === 'cancelling'
+                      ? null
+                      : undefined
+                }
+                memoryUsage={
+                  dropzoneState()?.mode === 'converting' || dropzoneState()?.mode === 'cancelling'
+                    ? memoryUsageText()
+                    : undefined
+                }
                 onCancel={isAnalysisOperation() ? cancelAnalysis : cancelConversion}
                 cancelDisabled={appState() === 'cancelling'}
                 cancelLabel={
@@ -443,12 +447,27 @@ const App: Component = () => {
                 stepFrame={clipAnalysis.stepFrame}
                 candidateEnd={clipAnalysis.candidateEnd()}
                 previewUrl={videoPreviewUrl()}
-                progress={dropzoneStatus()?.progress}
-                busy={dropzoneStatus()?.busy}
-                showElapsedTime={dropzoneStatus()?.showElapsedTime}
-                startTime={dropzoneStatus()?.startTime}
-                status={dropzoneStatus()?.label}
-                statusMessage={dropzoneStatus()?.message}
+                progress={
+                  dropzoneState()?.mode === 'converting' || dropzoneState()?.mode === 'cancelling'
+                    ? conversionProgress()
+                    : dropzoneState()
+                      ? null
+                      : undefined
+                }
+                busy={dropzoneState()?.busy}
+                showElapsedTime={dropzoneState()?.showElapsedTime}
+                startTime={dropzoneState()?.startTime}
+                status={dropzoneState()?.label}
+                statusMessage={
+                  dropzoneState()?.mode === 'converting'
+                    ? conversionStatusMessage()
+                    : dropzoneState()?.mode === 'cancelling' ||
+                        dropzoneState()?.mode === 'analysis-cancelling'
+                      ? t('progress.cancelling')
+                      : dropzoneState()?.mode === 'analyzing'
+                        ? t('progress.readingMetadata')
+                        : undefined
+                }
                 outputSizeWarning={
                   appState() === 'converting' && conversionOutputSizeWarning()
                     ? t(
@@ -458,8 +477,16 @@ const App: Component = () => {
                       )
                     : undefined
                 }
-                phase={dropzoneStatus()?.phase}
-                outputFrames={dropzoneStatus()?.outputFrames}
+                phase={
+                  dropzoneState()?.mode === 'converting' || dropzoneState()?.mode === 'cancelling'
+                    ? conversionPhase()
+                    : undefined
+                }
+                outputFrames={
+                  dropzoneState()?.mode === 'converting' || dropzoneState()?.mode === 'cancelling'
+                    ? outputFrames()
+                    : undefined
+                }
                 fileName={inputFile()?.name}
                 fileSize={inputFile()?.size}
                 metadataSummary={metadataSummary()}

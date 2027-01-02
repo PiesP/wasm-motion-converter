@@ -11,8 +11,8 @@ import {
   estimateActiveFrameBytes,
   estimateRuntimeDecodedSourceFrameBytes,
 } from '@services/frame-memory';
-import { resolveConversionDimensions } from '@services/frame-utils';
 import { resolveOutputLimits } from '@services/output-limits';
+import { resolveConversionDimensions } from '@services/video-dimensions';
 import { resolveScale, type ConversionSettings, type VideoMetadata } from '@t/conversion-types';
 import type { TranslationKey } from '@t/i18n-types';
 import {

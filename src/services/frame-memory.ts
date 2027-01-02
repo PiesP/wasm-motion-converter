@@ -159,7 +159,6 @@ export class WebpFrameMemoryBudget {
   private readonly targetDrainWaiters: TargetDrainWaiter[] = [];
   private targetGateError: Error | null = null;
   private useSourceHeadroom: boolean;
-  private decoderFlushActive = false;
   private beforeReservation: ((nextUsage: FrameMemoryUsage) => void) | null = null;
 
   constructor(options: WebpFrameMemoryBudgetOptions) {
@@ -303,16 +302,19 @@ export class WebpFrameMemoryBudget {
     };
   }
 
-  /** Keep native flush output serial while its decoded-source burst is retained. */
+  /** Drop source headroom estimation so flush frames enforce exact live bytes. */
   beginDecoderFlush(): void {
     this.useSourceHeadroom = false;
-    this.decoderFlushActive = true;
     this.drainTargetWaiters();
   }
 
   completeDecoderFlush(): void {
-    this.decoderFlushActive = false;
     this.drainTargetWaiters();
+  }
+
+  /** Whether entering decoder flush fits alongside active targets without draining first. */
+  canFlushWithoutDrain(): boolean {
+    return this.usage.totalBytes + this.sourceHeadroomBytes <= FRAME_PIPELINE_MEMORY_BUDGET_BYTES;
   }
 
   async waitForTargets(): Promise<void> {
@@ -390,7 +392,6 @@ export class WebpFrameMemoryBudget {
 
   private tryReserveTarget(): FrameMemoryReservation | null {
     if (this.targetCount >= this.maxOutstandingTasks) return null;
-    if (this.decoderFlushActive && this.targetCount >= 1) return null;
     if (this.admissionBytes + this.targetTaskBytes > FRAME_PIPELINE_MEMORY_BUDGET_BYTES)
       return null;
     return this.reserveImmediate('target', this.targetTaskBytes);

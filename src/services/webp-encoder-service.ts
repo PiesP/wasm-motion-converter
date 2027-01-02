@@ -40,12 +40,26 @@ import { StreamingWebpMuxer } from './streaming-webp-encoder';
  * One owned module instance spans all frames;
  * the decoder's target reservation remains held until each borrowed write ends.
  */
-export async function encodeWebpOwned(
+export function encodeWebpOwned(
   demux: DemuxResult,
   opts: BaseEncoderOptions,
   onProgress?: ProgressCallback,
   signal?: AbortSignal
-): Promise<Uint8Array> {
+): Promise<Uint8Array>;
+export function encodeWebpOwned(
+  demux: DemuxResult,
+  opts: BaseEncoderOptions,
+  onProgress: ProgressCallback | undefined,
+  signal: AbortSignal | undefined,
+  output: 'blob'
+): Promise<Blob>;
+export async function encodeWebpOwned(
+  demux: DemuxResult,
+  opts: BaseEncoderOptions,
+  onProgress?: ProgressCallback,
+  signal?: AbortSignal,
+  output?: 'blob'
+): Promise<Uint8Array | Blob> {
   const srcW = opts.width;
   const srcH = opts.height;
   const w = Math.max(1, Math.floor(srcW * opts.scale));
@@ -103,7 +117,7 @@ export async function encodeWebpOwned(
   const recordOrderedWebpResult = (result: OwnedVp8OrderedResult): void => {
     const encodingStart = opts.profileOperation ? performance.now() : null;
     broker.assertPresentationCopy(result.timing.startUs);
-    muxer.addPresentationFrame(result.bitstream, result.timing);
+    muxer.addPresentationFrame(result.bitstream, result.timing, null, true);
     broker.presentationCopySettled();
     if (encodingStart !== null)
       opts.profileOperation?.('webpEncoding', performance.now() - encodingStart);
@@ -182,11 +196,55 @@ export async function encodeWebpOwned(
         pressureCadenceRatio: opts.pressureCadenceRatio,
         hwAccel: 'prefer-hardware',
         smartFrameSkip: opts.smartFrameSkip,
-        pixelFormat: 'rgb',
+        pixelFormat: 'rgba',
+        skipAlphaNormalization: true,
         frameMemoryBudget,
         profileOperation: opts.profileOperation,
         profileCopyPath: opts.profileCopyPath,
         stagedCopyLookahead: false,
+        ...(activePool &&
+        (opts.smartFrameSkip ?? 'off') === 'off' &&
+        typeof VideoFrame !== 'undefined'
+          ? {
+              onSelectedVideoFrame: async (
+                frame,
+                _frameDurationMs,
+                frameNum,
+                memoryHandoff,
+                timing
+              ) => {
+                if (signal?.aborted) {
+                  frame.close();
+                  throw new DOMException('Cancelled', 'AbortError');
+                }
+                if (decimationController.shouldSkip(frameNum)) {
+                  frame.close();
+                  return;
+                }
+                const target = memoryHandoff?.take();
+                if (!target) {
+                  frame.close();
+                  throw new OwnedVp8MemoryAdmissionError('Owned VP8 target reservation is missing');
+                }
+                await activePool.submitVideoFrame(
+                  frame,
+                  target,
+                  timing,
+                  {
+                    width: w,
+                    height: h,
+                    stride: w * 4,
+                    layout: 2,
+                    quality,
+                    outputLimit: outputLimits.maxOutputBytes,
+                    externalLiveBytes: broker.frameLiveBytes,
+                    retainedOutputBytes: muxer.retainedBytes,
+                  },
+                  demux.rotation ?? 0
+                );
+              },
+            }
+          : {}),
         onFrameDecoded: (frameNum, total) => {
           opts.onFrameDecoded?.(frameNum, total);
           totalInputFrames = total;
@@ -229,8 +287,8 @@ export async function encodeWebpOwned(
             await activePool.submitFrame(rgbData, target, timing, {
               width: w,
               height: h,
-              stride: w * 3,
-              layout: 4,
+              stride: w * 4,
+              layout: 2,
               quality,
               outputLimit: outputLimits.maxOutputBytes,
               externalLiveBytes: broker.frameLiveBytes,
@@ -246,12 +304,12 @@ export async function encodeWebpOwned(
             try {
               const encodingStart = opts.profileOperation ? performance.now() : null;
               const stats = await activeEncoder!.encode(
-                rgbData.subarray(0, w * h * 3),
+                rgbData.subarray(0, w * h * 4),
                 {
                   width: w,
                   height: h,
-                  stride: w * 3,
-                  layout: 4,
+                  stride: w * 4,
+                  layout: 2,
                   quality,
                   outputLimit: outputLimits.maxOutputBytes,
                   externalLiveBytes: broker.frameLiveBytes,
@@ -307,10 +365,11 @@ export async function encodeWebpOwned(
 
     broker.assertFinishPresentation(presentationEndUs);
     muxer.finishPresentation(presentationEndUs);
-    broker.assertFinalization();
+    broker.assertFinalization(output === 'blob');
 
     // Mux all encoded frames into animated WebP container
-    const result = await muxer.finish(signal);
+    const result = output === 'blob' ? muxer.finishBlob(signal) : await muxer.finish(signal);
+    const outputBytes = result instanceof Blob ? result.size : result.length;
     const totalElapsed = (performance.now() - startTime) / 1000;
 
     onProgress?.({
@@ -343,7 +402,7 @@ export async function encodeWebpOwned(
       keptFrames: muxer.frames,
       totalFrames: demux.totalFrames,
       frameDecimation,
-      outputBytes: result.length,
+      outputBytes,
       fps: Math.round(muxer.frames / totalElapsed),
       duration: `${totalElapsed.toFixed(2)}s`,
       resolution: `${w}×${h}`,
@@ -354,7 +413,7 @@ export async function encodeWebpOwned(
     });
     logger.info('encoders', '  │  └─ WebP: encode finished', {
       keptFrames: muxer.frames,
-      outputBytes: result.length,
+      outputBytes,
       duration: `${totalElapsed.toFixed(2)}s`,
       frameDecimation,
       skippedByDecimation,

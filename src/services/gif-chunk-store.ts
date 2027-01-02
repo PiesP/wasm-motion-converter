@@ -45,7 +45,11 @@ async function transaction<T>(
   signal?: AbortSignal
 ): Promise<T> {
   signal?.throwIfAborted();
-  const tx = db.transaction(['jobs', 'chunks'], mode, { durability: 'strict' });
+  const tx = db.transaction(
+    ['jobs', 'chunks'],
+    mode,
+    mode === 'readwrite' ? { durability: 'strict' } : undefined
+  );
   const abort = () => {
     try {
       tx.abort();
@@ -76,8 +80,9 @@ async function transaction<T>(
   }
 }
 
-async function digest(blob: Blob): Promise<string> {
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+async function digest(input: Blob | Uint8Array): Promise<string> {
+  const buffer = input instanceof Uint8Array ? input : await input.arrayBuffer();
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', buffer as BufferSource));
   return Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
@@ -224,7 +229,7 @@ export async function openGifChunkStore(scope: 'experiment' | 'document' = 'expe
     const identity = Object.freeze({ operation: head.operation, generation: head.generation });
     return {
       identity,
-      async append(blob, offset, signal) {
+      async append(blob, offset, signal, precomputedBytes?: Uint8Array) {
         const expected = head;
         if (
           expected.phase !== 'writing' ||
@@ -235,7 +240,7 @@ export async function openGifChunkStore(scope: 'experiment' | 'document' = 'expe
           expected.chunks >= MAX_CHUNKS
         )
           throw new Error('Invalid GIF chunk extent');
-        const hash = await digest(blob);
+        const hash = await digest(precomputedBytes ?? blob);
         head = await change(
           expected,
           async (job, tx) => {

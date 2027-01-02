@@ -70,6 +70,8 @@ struct State {
     global_palette: [u8; 256 * 3],
     global_len: u16,
     retained_result: RetainedResult,
+    worker_hash: i32,
+    worker_used_global: u32,
 }
 
 struct ConversionState(UnsafeCell<State>);
@@ -93,6 +95,8 @@ static STATE: ConversionState = ConversionState(UnsafeCell::new(State {
     global_palette: [0; 256 * 3],
     global_len: 0,
     retained_result: RetainedResult::EMPTY,
+    worker_hash: 0,
+    worker_used_global: 0,
 }));
 
 #[no_mangle]
@@ -469,6 +473,78 @@ fn map_input<T>(
     .ok_or(-1)?;
     state.input_was_mapped = true;
     Ok(mapped)
+}
+
+#[no_mangle]
+pub extern "C" fn set_global_palette(len: u32) -> i32 {
+    let state = unsafe { &mut *STATE.0.get() };
+    if len == 0 {
+        state.global_len = 0;
+        return 0;
+    }
+    if len > 256 {
+        return -1;
+    }
+    let byte_len = len as usize * 3;
+    state.global_palette[..byte_len].copy_from_slice(&state.palette[..byte_len]);
+    state.global_len = len as u16;
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn map_compact_and_remap_in_place(input_len: u32, colors: u32) -> i32 {
+    let state = unsafe { &mut *STATE.0.get() };
+    state.worker_hash = 0;
+    state.worker_used_global = 0;
+    let compact = match map_input(state, input_len, colors, map_compact_in_place) {
+        Ok(compact) => compact,
+        Err(status) => return status,
+    };
+    let local_len = compact.len as usize;
+    let global_len = state.global_len as usize;
+    let mut used_global = false;
+    if global_len != 0 && palette_depth(local_len) == palette_depth(global_len) {
+        let mut remap = [0u8; 256];
+        let mut identity = true;
+        let mut all_found = true;
+        for (local, target) in remap.iter_mut().enumerate().take(local_len) {
+            let color = compact.colors[local];
+            if let Some(global) = (0..global_len)
+                .find(|&index| state.global_palette[index * 3..index * 3 + 3] == color)
+            {
+                *target = global as u8;
+                identity &= global == local;
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            if !identity {
+                let pixels = (input_len / 4) as usize;
+                let slice =
+                    unsafe { core::slice::from_raw_parts_mut(input_start() as *mut u8, pixels) };
+                for old in slice {
+                    *old = remap[usize::from(*old)];
+                }
+            }
+            used_global = true;
+        }
+    }
+    state.palette[..local_len * 3].copy_from_slice(&compact.colors.as_flattened()[..local_len * 3]);
+    state.worker_hash = compact.hash as i32;
+    state.worker_used_global = u32::from(used_global);
+    local_len as i32
+}
+
+#[no_mangle]
+pub extern "C" fn worker_hash() -> i32 {
+    unsafe { (*STATE.0.get()).worker_hash }
+}
+
+#[no_mangle]
+pub extern "C" fn worker_used_global() -> u32 {
+    unsafe { (*STATE.0.get()).worker_used_global }
 }
 
 #[no_mangle]

@@ -60,6 +60,7 @@ import {
   resolveConversionDimensions,
 } from './frame-utils';
 import { encodeGif } from './gif-encoder-service';
+import { compileGifScalarModule } from './gif-scalar-wasm';
 import { encodeWebpOffscreen } from './offscreen-webp-encoder';
 import { resolveOutputLimits, selectedDurationMs } from './output-limits';
 import {
@@ -236,6 +237,16 @@ async function _runPipelineInner(
         maxMemoryMB * MEMORY_CRITICAL_RATIO
     )
       discardOwnedVp8Module();
+
+    // Overlap GIF WASM fetch/compile (no linear memory) or Canvas WebP probe with demuxing.
+    const precompiledGifModule =
+      request.format === 'gif' ? compileGifScalarModule(signal) : undefined;
+    precompiledGifModule?.catch(() => undefined);
+    const canvasWebpProbe =
+      request.format === 'webp'
+        ? probeCanvasWebpCapability(WEBP_QUALITY_PERCENT[request.quality] / 100)
+        : undefined;
+    canvasWebpProbe?.catch(() => undefined);
 
     const demuxSpan = profiler?.begin('demuxing');
     const demuxProgressThrottled = throttled.callback;
@@ -434,6 +445,7 @@ async function _runPipelineInner(
                 onEncodingComplete: recordCompletedFrameCounts,
                 profileOperation,
                 profileCopyPath,
+                precompiledModule: precompiledGifModule,
                 ...outputLimits,
                 assertAdditionalMemoryBytes: assertMemoryBudget,
                 onFrameDecoded: decodeProgressCb,
@@ -481,9 +493,8 @@ async function _runPipelineInner(
             ? MOTION_SIGNATURE_PEAK_BYTES
             : 0,
       });
-      const offscreenOk = await probeCanvasWebpCapability(
-        WEBP_QUALITY_PERCENT[request.quality] / 100
-      );
+      const offscreenOk = await (canvasWebpProbe ??
+        probeCanvasWebpCapability(WEBP_QUALITY_PERCENT[request.quality] / 100));
       if (offscreenOk) discardOwnedVp8Module();
       workerPool =
         offscreenOk && typeof Worker !== 'undefined' && memorySafeWorkerCount > 0
@@ -666,32 +677,55 @@ async function _runPipelineInner(
         const onEncodeProgress = createEncodeProgressCb();
         const encoded = await scheduleTask(
           () =>
-            encodeWebpOffscreen(
-              demuxResult,
-              {
-                width: codedWidth,
-                height: codedHeight,
-                quality: request.quality,
-                scale: request.scale,
-                ...webpCadence,
-                smartFrameSkip: request.smartFrameSkip,
-                playCount: request.playCount,
-                decimationMemoryCheck,
-                onEncodingComplete: recordCompletedFrameCounts,
-                profileOperation,
-                profileCopyPath,
-                ...outputLimits,
-                onOutputSizeWarning: recordOutputSizeWarning,
-                onFrameDecoded: decodeProgressCb,
-              },
-              onEncodeProgress,
-              signal
-            ),
+            request.parallelWebpOutput === 'blob'
+              ? encodeWebpOffscreen(
+                  demuxResult,
+                  {
+                    width: codedWidth,
+                    height: codedHeight,
+                    quality: request.quality,
+                    scale: request.scale,
+                    ...webpCadence,
+                    smartFrameSkip: request.smartFrameSkip,
+                    playCount: request.playCount,
+                    decimationMemoryCheck,
+                    onEncodingComplete: recordCompletedFrameCounts,
+                    profileOperation,
+                    profileCopyPath,
+                    ...outputLimits,
+                    onOutputSizeWarning: recordOutputSizeWarning,
+                    onFrameDecoded: decodeProgressCb,
+                  },
+                  onEncodeProgress,
+                  signal,
+                  'blob'
+                )
+              : encodeWebpOffscreen(
+                  demuxResult,
+                  {
+                    width: codedWidth,
+                    height: codedHeight,
+                    quality: request.quality,
+                    scale: request.scale,
+                    ...webpCadence,
+                    smartFrameSkip: request.smartFrameSkip,
+                    playCount: request.playCount,
+                    decimationMemoryCheck,
+                    onEncodingComplete: recordCompletedFrameCounts,
+                    profileOperation,
+                    profileCopyPath,
+                    ...outputLimits,
+                    onOutputSizeWarning: recordOutputSizeWarning,
+                    onFrameDecoded: decodeProgressCb,
+                  },
+                  onEncodeProgress,
+                  signal
+                ),
           { priority: 'user-visible' }
         );
-        output = toOwnedArrayBuffer(encoded);
+        output = encoded instanceof Blob ? encoded : toOwnedArrayBuffer(encoded);
         encodeResult = {
-          outputBytes: output.byteLength,
+          outputBytes: output instanceof Blob ? output.size : output.byteLength,
         };
       } else {
         profiler?.setEncoderRoute('webp-owned-vp8');
@@ -707,33 +741,57 @@ async function _runPipelineInner(
         const onEncodeProgress = createEncodeProgressCb();
         const encoded = await scheduleTask(
           () =>
-            encodeWebpOwned(
-              demuxResult,
-              {
-                width: codedWidth,
-                height: codedHeight,
-                quality: request.quality,
-                scale: request.scale,
-                ...webpCadence,
-                smartFrameSkip: request.smartFrameSkip,
-                playCount: request.playCount,
-                decimationMemoryCheck,
-                assertOwnedVp8AdditionalMemoryBytes: assertMemoryBudget,
-                onEncodingComplete: recordCompletedFrameCounts,
-                profileOperation,
-                profileCopyPath,
-                ...outputLimits,
-                onOutputSizeWarning: recordOutputSizeWarning,
-                onFrameDecoded: decodeProgressCb,
-              },
-              onEncodeProgress,
-              signal
-            ),
+            request.parallelWebpOutput === 'blob'
+              ? encodeWebpOwned(
+                  demuxResult,
+                  {
+                    width: codedWidth,
+                    height: codedHeight,
+                    quality: request.quality,
+                    scale: request.scale,
+                    ...webpCadence,
+                    smartFrameSkip: request.smartFrameSkip,
+                    playCount: request.playCount,
+                    decimationMemoryCheck,
+                    assertOwnedVp8AdditionalMemoryBytes: assertMemoryBudget,
+                    onEncodingComplete: recordCompletedFrameCounts,
+                    profileOperation,
+                    profileCopyPath,
+                    ...outputLimits,
+                    onOutputSizeWarning: recordOutputSizeWarning,
+                    onFrameDecoded: decodeProgressCb,
+                  },
+                  onEncodeProgress,
+                  signal,
+                  'blob'
+                )
+              : encodeWebpOwned(
+                  demuxResult,
+                  {
+                    width: codedWidth,
+                    height: codedHeight,
+                    quality: request.quality,
+                    scale: request.scale,
+                    ...webpCadence,
+                    smartFrameSkip: request.smartFrameSkip,
+                    playCount: request.playCount,
+                    decimationMemoryCheck,
+                    assertOwnedVp8AdditionalMemoryBytes: assertMemoryBudget,
+                    onEncodingComplete: recordCompletedFrameCounts,
+                    profileOperation,
+                    profileCopyPath,
+                    ...outputLimits,
+                    onOutputSizeWarning: recordOutputSizeWarning,
+                    onFrameDecoded: decodeProgressCb,
+                  },
+                  onEncodeProgress,
+                  signal
+                ),
           { priority: 'user-visible' }
         );
-        output = toOwnedArrayBuffer(encoded);
+        output = encoded instanceof Blob ? encoded : toOwnedArrayBuffer(encoded);
         encodeResult = {
-          outputBytes: output.byteLength,
+          outputBytes: output instanceof Blob ? output.size : output.byteLength,
         };
       }
     }

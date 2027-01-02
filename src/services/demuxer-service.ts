@@ -260,24 +260,25 @@ export async function demuxVideo(
             if (admission !== true && !(await admission)) return;
             signal?.throwIfAborted();
           }
-          let data: ArrayBuffer | null = await session.readPacket(packet, signal);
-          signal?.throwIfAborted();
-          let chunk: EncodedVideoChunk;
-          try {
-            chunk = new EncodedVideoChunk({
-              type: packet.key ? 'key' : 'delta',
-              timestamp: ownedTimestampUs(packet.ptsTicks, track.timescale),
-              duration: ownedTimestampUs(packet.durationTicks, track.timescale),
-              data,
-            });
-          } catch (error) {
-            throw new OwnedDemuxConversionError('Owned demux chunk construction failed', {
-              cause: error,
-            });
-          }
-          // Drop the host source-read reference before yielding at the decoder's
-          // backpressure boundary; the reservation still counts its peak copy.
-          data = null;
+          const makeChunk = (data: Uint8Array | ArrayBuffer): EncodedVideoChunk => {
+            signal?.throwIfAborted();
+            try {
+              return new EncodedVideoChunk({
+                type: packet.key ? 'key' : 'delta',
+                timestamp: ownedTimestampUs(packet.ptsTicks, track.timescale),
+                duration: ownedTimestampUs(packet.durationTicks, track.timescale),
+                data: data as Uint8Array<ArrayBuffer>,
+              });
+            } catch (error) {
+              throw new OwnedDemuxConversionError('Owned demux chunk construction failed', {
+                cause: error,
+              });
+            }
+          };
+          const chunk =
+            typeof session.withPacketBytes === 'function'
+              ? await session.withPacketBytes(packet, signal, makeChunk)
+              : makeChunk(await session.readPacket(packet, signal));
           const retainedBytes = getEncodedChunkRetainedBytes(chunk);
           if (retainedBytes > chunkBudgetBytes)
             throw new OwnedDemuxResourceError('Demux memory limit exceeded while creating chunk');
