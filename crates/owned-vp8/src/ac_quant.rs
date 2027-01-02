@@ -169,10 +169,10 @@ pub(crate) fn quantize_v128(
     steps: Steps,
 ) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
     use core::arch::wasm32::{
-        i16x8_narrow_i32x4, i16x8_replace_lane, i32x4_abs, i32x4_add, i32x4_extract_lane,
-        i32x4_lt, i32x4_min, i32x4_neg, i32x4_splat, i64x2_extmul_high_u32x4,
-        i64x2_extmul_low_u32x4, i64x2_shr, u32x4_gt, u32x4_shuffle, v128, v128_any_true,
-        v128_bitselect, v128_load, v128_or, v128_store,
+        i16x8_narrow_i32x4, i16x8_replace_lane, i32x4_abs, i32x4_add, i32x4_extract_lane, i32x4_lt,
+        i32x4_min, i32x4_neg, i32x4_splat, i64x2_extmul_high_u32x4, i64x2_extmul_low_u32x4,
+        i64x2_shr, u32x4_gt, u32x4_shuffle, v128, v128_any_true, v128_bitselect, v128_load,
+        v128_or, v128_store,
     };
     if steps.dc > 0
         && steps.ac > 0
@@ -357,8 +357,8 @@ impl Method4Matrix {
     ) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
         use core::arch::wasm32::{
             i16x8_narrow_i32x4, i16x8_replace_lane, i32x4, i32x4_abs, i32x4_add,
-            i32x4_extract_lane, i32x4_lt, i32x4_min, i32x4_mul, i32x4_neg, i32x4_splat,
-            u32x4_gt, u32x4_shr, v128_any_true, v128_bitselect, v128_load, v128_or, v128_store,
+            i32x4_extract_lane, i32x4_lt, i32x4_min, i32x4_mul, i32x4_neg, i32x4_splat, u32x4_gt,
+            u32x4_shr, v128_any_true, v128_bitselect, v128_load, v128_or, v128_store,
         };
         let a0 = i32x4_abs(v0);
         let a1 = i32x4_abs(v1);

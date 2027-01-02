@@ -504,9 +504,9 @@ mod simd {
             let q1 = v128_load(ptr.add(5 * stride).cast());
             let q2 = v128_load(ptr.add(6 * stride).cast());
             let q3 = v128_load(ptr.add(7 * stride).cast());
-            let Some((np2, np1, np0, nq0, nq1, nq2)) =
-                filter_lanes_16(p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, false)
-            else {
+            let Some((np2, np1, np0, nq0, nq1, nq2)) = filter_lanes_16(
+                p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, false,
+            ) else {
                 return;
             };
             let wptr = data.as_mut_ptr().add(base);
@@ -547,9 +547,9 @@ mod simd {
             let q1 = v128_load64_zero(ptr.add(5 * stride).cast());
             let q2 = v128_load64_zero(ptr.add(6 * stride).cast());
             let q3 = v128_load64_zero(ptr.add(7 * stride).cast());
-            let Some((np2, np1, np0, nq0, nq1, nq2)) =
-                filter_lanes_16(p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, true)
-            else {
+            let Some((np2, np1, np0, nq0, nq1, nq2)) = filter_lanes_16(
+                p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, true,
+            ) else {
                 return;
             };
             let wptr = data.as_mut_ptr().add(base);
@@ -591,9 +591,9 @@ mod simd {
             let r6 = v128_load64_zero(ptr.add(6 * stride).cast());
             let r7 = v128_load64_zero(ptr.add(7 * stride).cast());
             let (p3, p2, p1, p0, q0, q1, q2, q3) = transpose8x8(r0, r1, r2, r3, r4, r5, r6, r7);
-            let Some((np2, np1, np0, nq0, nq1, nq2)) =
-                filter_lanes_16(p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, true)
-            else {
+            let Some((np2, np1, np0, nq0, nq1, nq2)) = filter_lanes_16(
+                p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, true,
+            ) else {
                 return;
             };
             let (o0, o1, o2, o3, o4, o5, o6, o7) =
@@ -648,20 +648,100 @@ pub(super) fn filter_macroblock_uv_only(
     let mb_limit = inner_limit + 4;
     let inner = params.i4 || params.has_coefficients;
     if mb_x > 0 {
-        filter_edge(&mut planes.u, cx, cy, 8, Edge::Vertical, mb_limit, interior, hev, Taps::Macroblock);
-        filter_edge(&mut planes.v, cx, cy, 8, Edge::Vertical, mb_limit, interior, hev, Taps::Macroblock);
+        filter_edge(
+            &mut planes.u,
+            cx,
+            cy,
+            8,
+            Edge::Vertical,
+            mb_limit,
+            interior,
+            hev,
+            Taps::Macroblock,
+        );
+        filter_edge(
+            &mut planes.v,
+            cx,
+            cy,
+            8,
+            Edge::Vertical,
+            mb_limit,
+            interior,
+            hev,
+            Taps::Macroblock,
+        );
     }
     if inner {
-        filter_edge(&mut planes.u, cx + 4, cy, 8, Edge::Vertical, inner_limit, interior, hev, Taps::Inner);
-        filter_edge(&mut planes.v, cx + 4, cy, 8, Edge::Vertical, inner_limit, interior, hev, Taps::Inner);
+        filter_edge(
+            &mut planes.u,
+            cx + 4,
+            cy,
+            8,
+            Edge::Vertical,
+            inner_limit,
+            interior,
+            hev,
+            Taps::Inner,
+        );
+        filter_edge(
+            &mut planes.v,
+            cx + 4,
+            cy,
+            8,
+            Edge::Vertical,
+            inner_limit,
+            interior,
+            hev,
+            Taps::Inner,
+        );
     }
     if mb_y > 0 {
-        filter_edge(&mut planes.u, cx, cy, 8, Edge::Horizontal, mb_limit, interior, hev, Taps::Macroblock);
-        filter_edge(&mut planes.v, cx, cy, 8, Edge::Horizontal, mb_limit, interior, hev, Taps::Macroblock);
+        filter_edge(
+            &mut planes.u,
+            cx,
+            cy,
+            8,
+            Edge::Horizontal,
+            mb_limit,
+            interior,
+            hev,
+            Taps::Macroblock,
+        );
+        filter_edge(
+            &mut planes.v,
+            cx,
+            cy,
+            8,
+            Edge::Horizontal,
+            mb_limit,
+            interior,
+            hev,
+            Taps::Macroblock,
+        );
     }
     if inner {
-        filter_edge(&mut planes.u, cx, cy + 4, 8, Edge::Horizontal, inner_limit, interior, hev, Taps::Inner);
-        filter_edge(&mut planes.v, cx, cy + 4, 8, Edge::Horizontal, inner_limit, interior, hev, Taps::Inner);
+        filter_edge(
+            &mut planes.u,
+            cx,
+            cy + 4,
+            8,
+            Edge::Horizontal,
+            inner_limit,
+            interior,
+            hev,
+            Taps::Inner,
+        );
+        filter_edge(
+            &mut planes.v,
+            cx,
+            cy + 4,
+            8,
+            Edge::Horizontal,
+            inner_limit,
+            interior,
+            hev,
+            Taps::Inner,
+        );
     }
     Ok(())
 }

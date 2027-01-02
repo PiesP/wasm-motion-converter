@@ -33,7 +33,9 @@ fn filter_completed_one(
     segments: SegmentConfig,
     config: FilterConfig,
 ) -> Result<(), EncodeError> {
-    filter_completed_impl(y, u, v, padded_w, padded_h, index, blocks, segments, config, false)
+    filter_completed_impl(
+        y, u, v, padded_w, padded_h, index, blocks, segments, config, false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -48,7 +50,9 @@ fn filter_completed_uv_only(
     segments: SegmentConfig,
     config: FilterConfig,
 ) -> Result<(), EncodeError> {
-    filter_completed_impl(y, u, v, padded_w, padded_h, index, blocks, segments, config, true)
+    filter_completed_impl(
+        y, u, v, padded_w, padded_h, index, blocks, segments, config, true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,9 +97,19 @@ fn filter_completed_impl(
         has_coefficients: !block.skip(),
     };
     let result = if uv_only {
-        filter::filter_macroblock_uv_only(&mut planes, index % (padded_w / 16), index / (padded_w / 16), params)
+        filter::filter_macroblock_uv_only(
+            &mut planes,
+            index % (padded_w / 16),
+            index / (padded_w / 16),
+            params,
+        )
     } else {
-        filter::filter_macroblock(&mut planes, index % (padded_w / 16), index / (padded_w / 16), params)
+        filter::filter_macroblock(
+            &mut planes,
+            index % (padded_w / 16),
+            index / (padded_w / 16),
+            params,
+        )
     };
     result.map_err(|_| EncodeError::InvalidInput)
 }
@@ -1555,8 +1569,7 @@ fn make_i16_with_edge(
     y1_zero_bin: bool,
     matrices: Option<&Method4Matrices>,
 ) -> LumaCandidate {
-    let predicted =
-        prediction::predict_large(top, left, corner, y > 0, x > 0, mode_from_u8(mode));
+    let predicted = prediction::predict_large(top, left, corner, y > 0, x > 0, mode_from_u8(mode));
     let mut block = Macroblock {
         i16: true,
         y_mode: mode,
@@ -2340,6 +2353,7 @@ fn write_modes(
     write_uv_mode(sink, block.uv_mode)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_macroblock_header_with_skip(
     sink: &mut impl BoolSink,
     block: &Macroblock,

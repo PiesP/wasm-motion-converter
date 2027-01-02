@@ -341,7 +341,10 @@ mod simd {
 
     /// Evaluate the two passes of forward() directly on SIMD pixel vectors.
     #[inline]
-    pub(crate) fn forward_predicted_v128(source: v128, predictor: v128) -> (v128, v128, v128, v128) {
+    pub(crate) fn forward_predicted_v128(
+        source: v128,
+        predictor: v128,
+    ) -> (v128, v128, v128, v128) {
         let (residual_lo, residual_hi) = residuals_v128(source, predictor);
         let (sums, differences) = butterfly(residual_lo, residual_hi);
         let column0 = dot(sums, 8, 8);

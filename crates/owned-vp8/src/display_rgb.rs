@@ -550,8 +550,8 @@ fn block_moment_scalar(source: &[u8; 16], encoded: &[u8; 16]) -> Moment {
 #[inline]
 fn block_moment_v128(s: core::arch::wasm32::v128, e: core::arch::wasm32::v128) -> Moment {
     use core::arch::wasm32::{
-        i16x8_splat, i32x4_add, i32x4_dot_i16x8, i32x4_shuffle, u16x8_add,
-        u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u32x4_extract_lane, v128,
+        i16x8_splat, i32x4_add, i32x4_dot_i16x8, i32x4_shuffle, u16x8_add, u16x8_extend_high_u8x16,
+        u16x8_extend_low_u8x16, u32x4_extract_lane, v128,
     };
     #[inline]
     fn hsum(v: v128) -> i32 {
