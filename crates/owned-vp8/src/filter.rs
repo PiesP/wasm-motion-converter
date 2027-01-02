@@ -199,6 +199,38 @@ fn filter_edge(
     hev: i32,
     taps: Taps,
 ) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        match (edge, length) {
+            (Edge::Horizontal, 16) => {
+                simd::filter_edge_h16(plane.data, x, y, plane.stride, limit, interior, hev, taps);
+                return;
+            }
+            (Edge::Horizontal, 8) => {
+                simd::filter_edge_h8(plane.data, x, y, plane.stride, limit, interior, hev, taps);
+                return;
+            }
+            (Edge::Vertical, 16) => {
+                simd::filter_edge_v8(plane.data, x, y, plane.stride, limit, interior, hev, taps);
+                simd::filter_edge_v8(
+                    plane.data,
+                    x,
+                    y + 8,
+                    plane.stride,
+                    limit,
+                    interior,
+                    hev,
+                    taps,
+                );
+                return;
+            }
+            (Edge::Vertical, 8) => {
+                simd::filter_edge_v8(plane.data, x, y, plane.stride, limit, interior, hev, taps);
+                return;
+            }
+            _ => {}
+        }
+    }
     let step = match edge {
         Edge::Vertical => 1,
         Edge::Horizontal => plane.stride,
@@ -220,6 +252,365 @@ fn filter_edge(
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd {
+    use super::Taps;
+    use core::arch::wasm32::{
+        i16x8_add, i16x8_max, i16x8_min, i16x8_mul, i16x8_shl, i16x8_shr, i16x8_shuffle,
+        i16x8_splat, i16x8_sub, i32x4_shuffle, i64x2_shuffle, i8x16_narrow_i16x8, i8x16_shuffle,
+        u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_le, u8x16_le, u8x16_max,
+        u8x16_narrow_i16x8, u8x16_splat, u8x16_sub_sat, v128, v128_and, v128_any_true,
+        v128_bitselect, v128_load, v128_load64_zero, v128_or, v128_store, v128_store64_lane,
+    };
+
+    #[inline]
+    fn abs_diff_u8(a: v128, b: v128) -> v128 {
+        v128_or(u8x16_sub_sat(a, b), u8x16_sub_sat(b, a))
+    }
+
+    #[inline]
+    fn clip_signed_i16(v: v128) -> v128 {
+        i16x8_min(i16x8_max(v, i16x8_splat(-128)), i16x8_splat(127))
+    }
+
+    #[inline]
+    fn clip_delta_i16(v: v128) -> v128 {
+        i16x8_min(i16x8_max(v, i16x8_splat(-16)), i16x8_splat(15))
+    }
+
+    #[inline]
+    fn edge_limit_mask_half(d0: v128, d1: v128, limit_2p1: v128) -> v128 {
+        u16x8_le(i16x8_add(i16x8_shl(d0, 2), d1), limit_2p1)
+    }
+
+    /// Filter one 8-lane half (`lo` = true -> lanes 0..7, `lo` = false -> lanes 8..15).
+    /// Returns updated `(p2, p1, p0, q0, q1, q2)` as `i16x8` vectors.
+    #[inline]
+    fn filter_half_i16(
+        p2: v128,
+        p1: v128,
+        p0: v128,
+        q0: v128,
+        q1: v128,
+        q2: v128,
+        hv_mask: v128,
+        taps: Taps,
+    ) -> (v128, v128, v128, v128, v128, v128) {
+        let q0_m_p0 = i16x8_sub(q0, p0);
+        let three_diff = i16x8_mul(q0_m_p0, i16x8_splat(3));
+        let three = i16x8_splat(3);
+        let four = i16x8_splat(4);
+
+        let p1_m_q1_clipped = clip_signed_i16(i16x8_sub(p1, q1));
+        let a_s = i16x8_add(three_diff, p1_m_q1_clipped);
+        let a1_hv = clip_delta_i16(i16x8_shr(i16x8_add(a_s, four), 3));
+        let a2_hv = clip_delta_i16(i16x8_shr(i16x8_add(a_s, three), 3));
+        let p0_hv = i16x8_add(p0, a2_hv);
+        let q0_hv = i16x8_sub(q0, a1_hv);
+
+        match taps {
+            Taps::Simple => (p2, p1, p0_hv, q0_hv, q1, q2),
+            Taps::Inner => {
+                let a1_in = clip_delta_i16(i16x8_shr(i16x8_add(three_diff, four), 3));
+                let a2_in = clip_delta_i16(i16x8_shr(i16x8_add(three_diff, three), 3));
+                let a3_in = i16x8_shr(i16x8_add(a1_in, i16x8_splat(1)), 1);
+                let p1_in = i16x8_add(p1, a3_in);
+                let p0_in = i16x8_add(p0, a2_in);
+                let q0_in = i16x8_sub(q0, a1_in);
+                let q1_in = i16x8_sub(q1, a3_in);
+                (
+                    p2,
+                    v128_bitselect(p1, p1_in, hv_mask),
+                    v128_bitselect(p0_hv, p0_in, hv_mask),
+                    v128_bitselect(q0_hv, q0_in, hv_mask),
+                    v128_bitselect(q1, q1_in, hv_mask),
+                    q2,
+                )
+            }
+            Taps::Macroblock => {
+                let a = clip_signed_i16(a_s);
+                let bias = i16x8_splat(63);
+                let a1_mb = i16x8_shr(i16x8_add(i16x8_mul(a, i16x8_splat(27)), bias), 7);
+                let a2_mb = i16x8_shr(i16x8_add(i16x8_mul(a, i16x8_splat(18)), bias), 7);
+                let a3_mb = i16x8_shr(i16x8_add(i16x8_mul(a, i16x8_splat(9)), bias), 7);
+                let p2_mb = i16x8_add(p2, a3_mb);
+                let p1_mb = i16x8_add(p1, a2_mb);
+                let p0_mb = i16x8_add(p0, a1_mb);
+                let q0_mb = i16x8_sub(q0, a1_mb);
+                let q1_mb = i16x8_sub(q1, a2_mb);
+                let q2_mb = i16x8_sub(q2, a3_mb);
+                (
+                    v128_bitselect(p2, p2_mb, hv_mask),
+                    v128_bitselect(p1, p1_mb, hv_mask),
+                    v128_bitselect(p0_hv, p0_mb, hv_mask),
+                    v128_bitselect(q0_hv, q0_mb, hv_mask),
+                    v128_bitselect(q1, q1_mb, hv_mask),
+                    v128_bitselect(q2, q2_mb, hv_mask),
+                )
+            }
+        }
+    }
+
+    #[inline]
+    fn filter_lanes_16(
+        p3: v128,
+        p2: v128,
+        p1: v128,
+        p0: v128,
+        q0: v128,
+        q1: v128,
+        q2: v128,
+        q3: v128,
+        limit: i32,
+        interior: i32,
+        hev: i32,
+        taps: Taps,
+        only_low8: bool,
+    ) -> Option<(v128, v128, v128, v128, v128, v128)> {
+        let d_p0_q0 = abs_diff_u8(p0, q0);
+        let d_p1_q1 = abs_diff_u8(p1, q1);
+        let limit_2p1 = i16x8_splat((2 * limit + 1) as i16);
+        let edge_lo = edge_limit_mask_half(
+            u16x8_extend_low_u8x16(d_p0_q0),
+            u16x8_extend_low_u8x16(d_p1_q1),
+            limit_2p1,
+        );
+        let edge_hi = if only_low8 {
+            i16x8_splat(0)
+        } else {
+            edge_limit_mask_half(
+                u16x8_extend_high_u8x16(d_p0_q0),
+                u16x8_extend_high_u8x16(d_p1_q1),
+                limit_2p1,
+            )
+        };
+        let mut active_u8 = i8x16_narrow_i16x8(edge_lo, edge_hi);
+        if !matches!(taps, Taps::Simple) {
+            let max_d = u8x16_max(
+                u8x16_max(
+                    u8x16_max(abs_diff_u8(p3, p2), abs_diff_u8(p2, p1)),
+                    u8x16_max(abs_diff_u8(p1, p0), abs_diff_u8(q3, q2)),
+                ),
+                u8x16_max(abs_diff_u8(q2, q1), abs_diff_u8(q1, q0)),
+            );
+            let interior_ok = u8x16_le(max_d, u8x16_splat(interior as u8));
+            active_u8 = v128_and(active_u8, interior_ok);
+        }
+        if !v128_any_true(active_u8) {
+            return None;
+        }
+        // `u8x16_sub_sat(x, hev) > 0` iff `x > hev`.
+        let d_p1_p0 = abs_diff_u8(p1, p0);
+        let d_q1_q0 = abs_diff_u8(q1, q0);
+        let hev_v = u8x16_splat(hev as u8);
+        let hv_u8 = v128_or(u8x16_sub_sat(d_p1_p0, hev_v), u8x16_sub_sat(d_q1_q0, hev_v));
+        let zero = i16x8_splat(0);
+        let hv_lo = core::arch::wasm32::v128_not(u16x8_le(u16x8_extend_low_u8x16(hv_u8), zero));
+        let (np2_lo, np1_lo, np0_lo, nq0_lo, nq1_lo, nq2_lo) = filter_half_i16(
+            u16x8_extend_low_u8x16(p2),
+            u16x8_extend_low_u8x16(p1),
+            u16x8_extend_low_u8x16(p0),
+            u16x8_extend_low_u8x16(q0),
+            u16x8_extend_low_u8x16(q1),
+            u16x8_extend_low_u8x16(q2),
+            hv_lo,
+            taps,
+        );
+        if only_low8 {
+            let np2 = v128_bitselect(u8x16_narrow_i16x8(np2_lo, zero), p2, active_u8);
+            let np1 = v128_bitselect(u8x16_narrow_i16x8(np1_lo, zero), p1, active_u8);
+            let np0 = v128_bitselect(u8x16_narrow_i16x8(np0_lo, zero), p0, active_u8);
+            let nq0 = v128_bitselect(u8x16_narrow_i16x8(nq0_lo, zero), q0, active_u8);
+            let nq1 = v128_bitselect(u8x16_narrow_i16x8(nq1_lo, zero), q1, active_u8);
+            let nq2 = v128_bitselect(u8x16_narrow_i16x8(nq2_lo, zero), q2, active_u8);
+            return Some((np2, np1, np0, nq0, nq1, nq2));
+        }
+        let hv_hi = core::arch::wasm32::v128_not(u16x8_le(u16x8_extend_high_u8x16(hv_u8), zero));
+        let (np2_hi, np1_hi, np0_hi, nq0_hi, nq1_hi, nq2_hi) = filter_half_i16(
+            u16x8_extend_high_u8x16(p2),
+            u16x8_extend_high_u8x16(p1),
+            u16x8_extend_high_u8x16(p0),
+            u16x8_extend_high_u8x16(q0),
+            u16x8_extend_high_u8x16(q1),
+            u16x8_extend_high_u8x16(q2),
+            hv_hi,
+            taps,
+        );
+        let np2 = v128_bitselect(u8x16_narrow_i16x8(np2_lo, np2_hi), p2, active_u8);
+        let np1 = v128_bitselect(u8x16_narrow_i16x8(np1_lo, np1_hi), p1, active_u8);
+        let np0 = v128_bitselect(u8x16_narrow_i16x8(np0_lo, np0_hi), p0, active_u8);
+        let nq0 = v128_bitselect(u8x16_narrow_i16x8(nq0_lo, nq0_hi), q0, active_u8);
+        let nq1 = v128_bitselect(u8x16_narrow_i16x8(nq1_lo, nq1_hi), q1, active_u8);
+        let nq2 = v128_bitselect(u8x16_narrow_i16x8(nq2_lo, nq2_hi), q2, active_u8);
+        Some((np2, np1, np0, nq0, nq1, nq2))
+    }
+
+    #[inline]
+    fn transpose8x8(
+        r0: v128,
+        r1: v128,
+        r2: v128,
+        r3: v128,
+        r4: v128,
+        r5: v128,
+        r6: v128,
+        r7: v128,
+    ) -> (v128, v128, v128, v128, v128, v128, v128, v128) {
+        let t0 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r0, r1);
+        let t1 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r2, r3);
+        let t2 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r4, r5);
+        let t3 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r6, r7);
+        let u0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(t0, t1);
+        let u1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(t0, t1);
+        let u2 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(t2, t3);
+        let u3 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(t2, t3);
+        let c01 = i32x4_shuffle::<0, 4, 1, 5>(u0, u2);
+        let c23 = i32x4_shuffle::<2, 6, 3, 7>(u0, u2);
+        let c45 = i32x4_shuffle::<0, 4, 1, 5>(u1, u3);
+        let c67 = i32x4_shuffle::<2, 6, 3, 7>(u1, u3);
+        (
+            c01,
+            i64x2_shuffle::<1, 1>(c01, c01),
+            c23,
+            i64x2_shuffle::<1, 1>(c23, c23),
+            c45,
+            i64x2_shuffle::<1, 1>(c45, c45),
+            c67,
+            i64x2_shuffle::<1, 1>(c67, c67),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn filter_edge_h16(
+        data: &mut [u8],
+        x: usize,
+        y: usize,
+        stride: usize,
+        limit: i32,
+        interior: i32,
+        hev: i32,
+        taps: Taps,
+    ) {
+        let base = (y - 4) * stride + x;
+        assert!(base + 7 * stride + 16 <= data.len());
+        // SAFETY: Bounds asserted above; `v128_load`/`v128_store` allow unaligned addresses.
+        unsafe {
+            let ptr = data.as_ptr().add(base);
+            let p3 = v128_load(ptr.cast());
+            let p2 = v128_load(ptr.add(stride).cast());
+            let p1 = v128_load(ptr.add(2 * stride).cast());
+            let p0 = v128_load(ptr.add(3 * stride).cast());
+            let q0 = v128_load(ptr.add(4 * stride).cast());
+            let q1 = v128_load(ptr.add(5 * stride).cast());
+            let q2 = v128_load(ptr.add(6 * stride).cast());
+            let q3 = v128_load(ptr.add(7 * stride).cast());
+            let Some((np2, np1, np0, nq0, nq1, nq2)) =
+                filter_lanes_16(p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, false)
+            else {
+                return;
+            };
+            let wptr = data.as_mut_ptr().add(base);
+            if matches!(taps, Taps::Macroblock) {
+                v128_store(wptr.add(stride).cast(), np2);
+                v128_store(wptr.add(6 * stride).cast(), nq2);
+            }
+            if !matches!(taps, Taps::Simple) {
+                v128_store(wptr.add(2 * stride).cast(), np1);
+                v128_store(wptr.add(5 * stride).cast(), nq1);
+            }
+            v128_store(wptr.add(3 * stride).cast(), np0);
+            v128_store(wptr.add(4 * stride).cast(), nq0);
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn filter_edge_h8(
+        data: &mut [u8],
+        x: usize,
+        y: usize,
+        stride: usize,
+        limit: i32,
+        interior: i32,
+        hev: i32,
+        taps: Taps,
+    ) {
+        let base = (y - 4) * stride + x;
+        assert!(base + 7 * stride + 8 <= data.len());
+        // SAFETY: Bounds asserted above; 64-bit loads/stores allow unaligned addresses.
+        unsafe {
+            let ptr = data.as_ptr().add(base);
+            let p3 = v128_load64_zero(ptr.cast());
+            let p2 = v128_load64_zero(ptr.add(stride).cast());
+            let p1 = v128_load64_zero(ptr.add(2 * stride).cast());
+            let p0 = v128_load64_zero(ptr.add(3 * stride).cast());
+            let q0 = v128_load64_zero(ptr.add(4 * stride).cast());
+            let q1 = v128_load64_zero(ptr.add(5 * stride).cast());
+            let q2 = v128_load64_zero(ptr.add(6 * stride).cast());
+            let q3 = v128_load64_zero(ptr.add(7 * stride).cast());
+            let Some((np2, np1, np0, nq0, nq1, nq2)) =
+                filter_lanes_16(p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, true)
+            else {
+                return;
+            };
+            let wptr = data.as_mut_ptr().add(base);
+            if matches!(taps, Taps::Macroblock) {
+                v128_store64_lane::<0>(np2, wptr.add(stride).cast());
+                v128_store64_lane::<0>(nq2, wptr.add(6 * stride).cast());
+            }
+            if !matches!(taps, Taps::Simple) {
+                v128_store64_lane::<0>(np1, wptr.add(2 * stride).cast());
+                v128_store64_lane::<0>(nq1, wptr.add(5 * stride).cast());
+            }
+            v128_store64_lane::<0>(np0, wptr.add(3 * stride).cast());
+            v128_store64_lane::<0>(nq0, wptr.add(4 * stride).cast());
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn filter_edge_v8(
+        data: &mut [u8],
+        x: usize,
+        y: usize,
+        stride: usize,
+        limit: i32,
+        interior: i32,
+        hev: i32,
+        taps: Taps,
+    ) {
+        let base = y * stride + (x - 4);
+        assert!(base + 7 * stride + 8 <= data.len());
+        // SAFETY: Bounds asserted above; 64-bit loads/stores allow unaligned addresses.
+        unsafe {
+            let ptr = data.as_ptr().add(base);
+            let r0 = v128_load64_zero(ptr.cast());
+            let r1 = v128_load64_zero(ptr.add(stride).cast());
+            let r2 = v128_load64_zero(ptr.add(2 * stride).cast());
+            let r3 = v128_load64_zero(ptr.add(3 * stride).cast());
+            let r4 = v128_load64_zero(ptr.add(4 * stride).cast());
+            let r5 = v128_load64_zero(ptr.add(5 * stride).cast());
+            let r6 = v128_load64_zero(ptr.add(6 * stride).cast());
+            let r7 = v128_load64_zero(ptr.add(7 * stride).cast());
+            let (p3, p2, p1, p0, q0, q1, q2, q3) = transpose8x8(r0, r1, r2, r3, r4, r5, r6, r7);
+            let Some((np2, np1, np0, nq0, nq1, nq2)) =
+                filter_lanes_16(p3, p2, p1, p0, q0, q1, q2, q3, limit, interior, hev, taps, true)
+            else {
+                return;
+            };
+            let (o0, o1, o2, o3, o4, o5, o6, o7) =
+                transpose8x8(p3, np2, np1, np0, nq0, nq1, nq2, q3);
+            let wptr = data.as_mut_ptr().add(base);
+            v128_store64_lane::<0>(o0, wptr.cast());
+            v128_store64_lane::<0>(o1, wptr.add(stride).cast());
+            v128_store64_lane::<0>(o2, wptr.add(2 * stride).cast());
+            v128_store64_lane::<0>(o3, wptr.add(3 * stride).cast());
+            v128_store64_lane::<0>(o4, wptr.add(4 * stride).cast());
+            v128_store64_lane::<0>(o5, wptr.add(5 * stride).cast());
+            v128_store64_lane::<0>(o6, wptr.add(6 * stride).cast());
+            v128_store64_lane::<0>(o7, wptr.add(7 * stride).cast());
+        }
+    }
+}
+
 fn valid_plane(plane: &Plane<'_>, required_width: usize, required_height: usize) -> bool {
     plane.width >= required_width
         && plane.height >= required_height
@@ -230,6 +621,49 @@ fn valid_plane(plane: &Plane<'_>, required_width: usize, required_height: usize)
             .checked_mul(plane.height - 1)
             .and_then(|bytes| bytes.checked_add(plane.width))
             .is_some_and(|bytes| bytes <= plane.data.len())
+}
+
+/// Filter only U and V edges of one already-reconstructed macroblock when the
+/// filtered Y plane is known to be unchanged from the previous quality pass.
+pub(super) fn filter_macroblock_uv_only(
+    planes: &mut Planes<'_>,
+    mb_x: usize,
+    mb_y: usize,
+    params: FilterParams,
+) -> Result<(), FilterError> {
+    if params.level > 63 || params.sharpness > 7 {
+        return Err(FilterError::Control);
+    }
+    if params.simple || params.level == 0 {
+        return Ok(());
+    }
+    let cx = mb_x.checked_mul(8).ok_or(FilterError::Macroblock)?;
+    let cy = mb_y.checked_mul(8).ok_or(FilterError::Macroblock)?;
+    let cx_end = cx.checked_add(8).ok_or(FilterError::Macroblock)?;
+    let cy_end = cy.checked_add(8).ok_or(FilterError::Macroblock)?;
+    if !valid_plane(&planes.u, cx_end, cy_end) || !valid_plane(&planes.v, cx_end, cy_end) {
+        return Err(FilterError::Plane);
+    }
+    let (interior, inner_limit, hev) = thresholds(params.level, params.sharpness);
+    let mb_limit = inner_limit + 4;
+    let inner = params.i4 || params.has_coefficients;
+    if mb_x > 0 {
+        filter_edge(&mut planes.u, cx, cy, 8, Edge::Vertical, mb_limit, interior, hev, Taps::Macroblock);
+        filter_edge(&mut planes.v, cx, cy, 8, Edge::Vertical, mb_limit, interior, hev, Taps::Macroblock);
+    }
+    if inner {
+        filter_edge(&mut planes.u, cx + 4, cy, 8, Edge::Vertical, inner_limit, interior, hev, Taps::Inner);
+        filter_edge(&mut planes.v, cx + 4, cy, 8, Edge::Vertical, inner_limit, interior, hev, Taps::Inner);
+    }
+    if mb_y > 0 {
+        filter_edge(&mut planes.u, cx, cy, 8, Edge::Horizontal, mb_limit, interior, hev, Taps::Macroblock);
+        filter_edge(&mut planes.v, cx, cy, 8, Edge::Horizontal, mb_limit, interior, hev, Taps::Macroblock);
+    }
+    if inner {
+        filter_edge(&mut planes.u, cx, cy + 4, 8, Edge::Horizontal, inner_limit, interior, hev, Taps::Inner);
+        filter_edge(&mut planes.v, cx, cy + 4, 8, Edge::Horizontal, inner_limit, interior, hev, Taps::Inner);
+    }
+    Ok(())
 }
 
 /// Filter one already-reconstructed macroblock in raster order. `has_coefficients`

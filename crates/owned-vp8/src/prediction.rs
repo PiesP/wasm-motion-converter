@@ -37,31 +37,76 @@ fn predict_square<const N: usize, const LEN: usize>(
     assert!(!has_top || top.len() >= N);
     assert!(!has_left || left.len() >= N);
     let mut result = [0; LEN];
-    let dc = if !has_top && !has_left {
-        128
-    } else {
-        let mut sum = 0u32;
-        if has_top {
-            sum += top[..N].iter().map(|&v| u32::from(v)).sum::<u32>();
-        }
-        if has_left {
-            sum += left[..N].iter().map(|&v| u32::from(v)).sum::<u32>();
-        }
-        let count = N * (usize::from(has_top) + usize::from(has_left));
-        ((sum + (count / 2) as u32) / count as u32) as u8
-    };
-    for y in 0..N {
-        let l = if has_left { left[y] } else { 129 };
-        for x in 0..N {
-            let t = if has_top { top[x] } else { 127 };
-            result[y * N + x] = match mode {
-                LargeMode::Dc => dc,
-                LargeMode::Vertical => t,
-                LargeMode::Horizontal => l,
-                LargeMode::TrueMotion => {
-                    (i32::from(l) + i32::from(t) - i32::from(top_left)).clamp(0, 255) as u8
+    match mode {
+        LargeMode::Dc => {
+            let dc = if !has_top && !has_left {
+                128
+            } else {
+                let mut sum = 0u32;
+                if has_top {
+                    sum += top[..N].iter().map(|&v| u32::from(v)).sum::<u32>();
                 }
+                if has_left {
+                    sum += left[..N].iter().map(|&v| u32::from(v)).sum::<u32>();
+                }
+                let count = N * (usize::from(has_top) + usize::from(has_left));
+                ((sum + (count / 2) as u32) / count as u32) as u8
             };
+            result.fill(dc);
+        }
+        LargeMode::Vertical => {
+            if has_top {
+                let row = &top[..N];
+                for dst in result.chunks_exact_mut(N) {
+                    dst.copy_from_slice(row);
+                }
+            } else {
+                result.fill(127);
+            }
+        }
+        LargeMode::Horizontal => {
+            if has_left {
+                for (y, dst) in result.chunks_exact_mut(N).enumerate() {
+                    dst.fill(left[y]);
+                }
+            } else {
+                result.fill(129);
+            }
+        }
+        LargeMode::TrueMotion => {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                if N == 16 && LEN == 256 && has_top {
+                    use core::arch::wasm32::{
+                        i16x8_add, i16x8_splat, i16x8_sub, u16x8_extend_high_u8x16,
+                        u16x8_extend_low_u8x16, u8x16_narrow_i16x8, v128_load, v128_store,
+                    };
+                    // SAFETY: `has_top` guarantees `top.len() >= 16`; `v128_load` allows unaligned addresses.
+                    let top_v = unsafe { v128_load(top.as_ptr().cast()) };
+                    let tl = i16::from(top_left);
+                    let top_lo = i16x8_sub(u16x8_extend_low_u8x16(top_v), i16x8_splat(tl));
+                    let top_hi = i16x8_sub(u16x8_extend_high_u8x16(top_v), i16x8_splat(tl));
+                    for y in 0..16 {
+                        let l = i16x8_splat(i16::from(if has_left { left[y] } else { 129 }));
+                        let row = u8x16_narrow_i16x8(i16x8_add(l, top_lo), i16x8_add(l, top_hi));
+                        // SAFETY: `y < 16` and `result.len() == 256`.
+                        unsafe { v128_store(result.as_mut_ptr().add(y * 16).cast(), row) };
+                    }
+                    return result;
+                }
+            }
+            let tl = i32::from(top_left);
+            for y in 0..N {
+                let l = i32::from(if has_left { left[y] } else { 129 }) - tl;
+                let row = &mut result[y * N..y * N + N];
+                if has_top {
+                    for x in 0..N {
+                        row[x] = (l + i32::from(top[x])).clamp(0, 255) as u8;
+                    }
+                } else {
+                    row.fill((l + 127).clamp(0, 255) as u8);
+                }
+            }
         }
     }
     result
@@ -221,28 +266,41 @@ pub(crate) fn predict_i4(top: &[u8; 8], left: &[u8; 4], top_left: u8, mode: Smal
                 >> 3) as u8;
             return [dc; 16];
         }
-        SmallMode::TrueMotion | SmallMode::VerticalEdge | SmallMode::HorizontalEdge => {}
-    }
-    let mut result = [0u8; 16];
-    for y in 0..4 {
-        let previous_left = if y == 0 { top_left } else { left[y - 1] };
-        let next_left = left[(y + 1).min(3)];
-        for x in 0..4 {
-            result[y * 4 + x] = match mode {
-                SmallMode::TrueMotion => (i32::from(left[y]) + i32::from(top[x])
-                    - i32::from(top_left))
-                .clamp(0, 255) as u8,
-                SmallMode::VerticalEdge => avg3(
-                    if x == 0 { top_left } else { top[x - 1] },
-                    top[x],
-                    top[x + 1],
-                ),
-                SmallMode::HorizontalEdge => avg3(previous_left, left[y], next_left),
-                _ => unreachable!("other modes returned above"),
-            };
+        SmallMode::TrueMotion => {
+            let mut result = [0u8; 16];
+            let tl = i32::from(top_left);
+            for y in 0..4 {
+                let l = i32::from(left[y]) - tl;
+                let row = y * 4;
+                result[row] = (l + i32::from(top[0])).clamp(0, 255) as u8;
+                result[row + 1] = (l + i32::from(top[1])).clamp(0, 255) as u8;
+                result[row + 2] = (l + i32::from(top[2])).clamp(0, 255) as u8;
+                result[row + 3] = (l + i32::from(top[3])).clamp(0, 255) as u8;
+            }
+            return result;
+        }
+        SmallMode::VerticalEdge => {
+            let r = [
+                avg3(top_left, top[0], top[1]),
+                avg3(top[0], top[1], top[2]),
+                avg3(top[1], top[2], top[3]),
+                avg3(top[2], top[3], top[4]),
+            ];
+            return [
+                r[0], r[1], r[2], r[3], r[0], r[1], r[2], r[3], r[0], r[1], r[2], r[3], r[0], r[1],
+                r[2], r[3],
+            ];
+        }
+        SmallMode::HorizontalEdge => {
+            let c0 = avg3(top_left, left[0], left[1]);
+            let c1 = avg3(left[0], left[1], left[2]);
+            let c2 = avg3(left[1], left[2], left[3]);
+            let c3 = avg3(left[2], left[3], left[3]);
+            return [
+                c0, c0, c0, c0, c1, c1, c1, c1, c2, c2, c2, c2, c3, c3, c3, c3,
+            ];
         }
     }
-    result
 }
 
 #[cfg(test)]

@@ -128,95 +128,108 @@ pub(crate) fn quantize_fast(value: i32, step: i32) -> i16 {
 pub(crate) fn quantize_block(coefficients: &[i32; 16], steps: Steps) -> [i16; 16] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        if steps.dc > 0
-            && steps.ac > 0
-            && (steps.dc as usize) <= MAX_FAST_STEP
-            && (steps.ac as usize) <= MAX_FAST_STEP
-        {
-            use core::arch::wasm32::{
-                i16x8_extract_lane, i16x8_narrow_i32x4, i32x4, i32x4_abs, i32x4_add, i32x4_lt,
-                i32x4_min, i32x4_neg, i32x4_splat, i64x2_extmul_high_u32x4, i64x2_extmul_low_u32x4,
-                i64x2_shr, u32x4_gt, u32x4_shuffle, v128, v128_any_true, v128_bitselect, v128_or,
+        use core::arch::wasm32::{v128_load, v128_store};
+        // SAFETY: `coefficients` is 16 `i32`s (64 bytes); `v128_load` allows unaligned addresses.
+        let (v0, v1, v2, v3) = unsafe {
+            let ptr = coefficients.as_ptr();
+            (
+                v128_load(ptr.cast()),
+                v128_load(ptr.add(4).cast()),
+                v128_load(ptr.add(8).cast()),
+                v128_load(ptr.add(12).cast()),
+            )
+        };
+        let (lo, hi) = quantize_v128(v0, v1, v2, v3, steps);
+        let mut output = [0i16; 16];
+        // SAFETY: `output` is 16 `i16`s (32 bytes); `v128_store` allows unaligned addresses.
+        unsafe {
+            v128_store(output.as_mut_ptr().cast(), lo);
+            v128_store(output.as_mut_ptr().add(8).cast(), hi);
+        }
+        return output;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut output = [0; 16];
+        output[0] = quantize_fast(coefficients[0], steps.dc);
+        for index in 1..16 {
+            output[index] = quantize_fast(coefficients[index], steps.ac);
+        }
+        output
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+pub(crate) fn quantize_v128(
+    v0: core::arch::wasm32::v128,
+    v1: core::arch::wasm32::v128,
+    v2: core::arch::wasm32::v128,
+    v3: core::arch::wasm32::v128,
+    steps: Steps,
+) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+    use core::arch::wasm32::{
+        i16x8_narrow_i32x4, i16x8_replace_lane, i32x4_abs, i32x4_add, i32x4_extract_lane,
+        i32x4_lt, i32x4_min, i32x4_neg, i32x4_splat, i64x2_extmul_high_u32x4,
+        i64x2_extmul_low_u32x4, i64x2_shr, u32x4_gt, u32x4_shuffle, v128, v128_any_true,
+        v128_bitselect, v128_load, v128_or, v128_store,
+    };
+    if steps.dc > 0
+        && steps.ac > 0
+        && (steps.dc as usize) <= MAX_FAST_STEP
+        && (steps.ac as usize) <= MAX_FAST_STEP
+    {
+        let a0 = i32x4_abs(v0);
+        let a1 = i32x4_abs(v1);
+        let a2 = i32x4_abs(v2);
+        let a3 = i32x4_abs(v3);
+        let any_oob = v128_or(v128_or(a0, a1), v128_or(a2, a3));
+        if !v128_any_true(u32x4_gt(any_oob, i32x4_splat(4096))) {
+            let (m_ac, s_ac, lim_ac) = FAST_RECIP[steps.ac as usize];
+            let half_ac = i32x4_splat((steps.ac as u32 >> 1) as i32);
+            let recip_ac = i32x4_splat(m_ac as i32);
+            let limit_ac = i32x4_splat(i32::from(lim_ac));
+            let zero = i32x4_splat(0);
+            let s_ac = u32::from(s_ac);
+            let quant_quad = |val: v128, abs_val: v128| {
+                let n = i32x4_add(abs_val, half_ac);
+                let lo = i64x2_shr(i64x2_extmul_low_u32x4(n, recip_ac), s_ac);
+                let hi = i64x2_shr(i64x2_extmul_high_u32x4(n, recip_ac), s_ac);
+                let q = u32x4_shuffle::<0, 2, 4, 6>(lo, hi);
+                let lvl = i32x4_min(q, limit_ac);
+                v128_bitselect(i32x4_neg(lvl), lvl, i32x4_lt(val, zero))
             };
-            let v0 = i32x4(
-                coefficients[0],
-                coefficients[1],
-                coefficients[2],
-                coefficients[3],
-            );
-            let v1 = i32x4(
-                coefficients[4],
-                coefficients[5],
-                coefficients[6],
-                coefficients[7],
-            );
-            let v2 = i32x4(
-                coefficients[8],
-                coefficients[9],
-                coefficients[10],
-                coefficients[11],
-            );
-            let v3 = i32x4(
-                coefficients[12],
-                coefficients[13],
-                coefficients[14],
-                coefficients[15],
-            );
-            let a0 = i32x4_abs(v0);
-            let a1 = i32x4_abs(v1);
-            let a2 = i32x4_abs(v2);
-            let a3 = i32x4_abs(v3);
-            let any_oob = v128_or(v128_or(a0, a1), v128_or(a2, a3));
-            if !v128_any_true(u32x4_gt(any_oob, i32x4_splat(4096))) {
-                let (m_ac, s_ac, lim_ac) = FAST_RECIP[steps.ac as usize];
-                let half_ac = i32x4_splat((steps.ac as u32 >> 1) as i32);
-                let recip_ac = i32x4_splat(m_ac as i32);
-                let limit_ac = i32x4_splat(i32::from(lim_ac));
-                let zero = i32x4_splat(0);
-                let s_ac = u32::from(s_ac);
-                let quant_quad = |val: v128, abs_val: v128| {
-                    let n = i32x4_add(abs_val, half_ac);
-                    let lo = i64x2_shr(i64x2_extmul_low_u32x4(n, recip_ac), s_ac);
-                    let hi = i64x2_shr(i64x2_extmul_high_u32x4(n, recip_ac), s_ac);
-                    let q = u32x4_shuffle::<0, 2, 4, 6>(lo, hi);
-                    let lvl = i32x4_min(q, limit_ac);
-                    v128_bitselect(i32x4_neg(lvl), lvl, i32x4_lt(val, zero))
-                };
-                let q0 = quant_quad(v0, a0);
-                let q1 = quant_quad(v1, a1);
-                let q2 = quant_quad(v2, a2);
-                let q3 = quant_quad(v3, a3);
-                let lo = i16x8_narrow_i32x4(q0, q1);
-                let hi = i16x8_narrow_i32x4(q2, q3);
-                let mut output = [
-                    i16x8_extract_lane::<0>(lo),
-                    i16x8_extract_lane::<1>(lo),
-                    i16x8_extract_lane::<2>(lo),
-                    i16x8_extract_lane::<3>(lo),
-                    i16x8_extract_lane::<4>(lo),
-                    i16x8_extract_lane::<5>(lo),
-                    i16x8_extract_lane::<6>(lo),
-                    i16x8_extract_lane::<7>(lo),
-                    i16x8_extract_lane::<0>(hi),
-                    i16x8_extract_lane::<1>(hi),
-                    i16x8_extract_lane::<2>(hi),
-                    i16x8_extract_lane::<3>(hi),
-                    i16x8_extract_lane::<4>(hi),
-                    i16x8_extract_lane::<5>(hi),
-                    i16x8_extract_lane::<6>(hi),
-                    i16x8_extract_lane::<7>(hi),
-                ];
-                output[0] = quantize_fast(coefficients[0], steps.dc);
-                return output;
-            }
+            let q0 = quant_quad(v0, a0);
+            let q1 = quant_quad(v1, a1);
+            let q2 = quant_quad(v2, a2);
+            let q3 = quant_quad(v3, a3);
+            let lo = i16x8_narrow_i32x4(q0, q1);
+            let hi = i16x8_narrow_i32x4(q2, q3);
+            let dc = quantize_fast(i32x4_extract_lane::<0>(v0), steps.dc);
+            return (i16x8_replace_lane::<0>(lo, dc), hi);
         }
     }
-    let mut output = [0; 16];
-    output[0] = quantize_fast(coefficients[0], steps.dc);
-    for index in 1..16 {
-        output[index] = quantize_fast(coefficients[index], steps.ac);
+    let mut coeffs = [0i32; 16];
+    let mut output = [0i16; 16];
+    // SAFETY: `coeffs` is 16 `i32`s (64 bytes); `v128_store` allows unaligned addresses.
+    unsafe {
+        let ptr = coeffs.as_mut_ptr();
+        v128_store(ptr.cast(), v0);
+        v128_store(ptr.add(4).cast(), v1);
+        v128_store(ptr.add(8).cast(), v2);
+        v128_store(ptr.add(12).cast(), v3);
     }
-    output
+    output[0] = quantize_fast(coeffs[0], steps.dc);
+    for index in 1..16 {
+        output[index] = quantize_fast(coeffs[index], steps.ac);
+    }
+    // SAFETY: `output` is 16 `i16`s (32 bytes); `v128_load` allows unaligned addresses.
+    unsafe {
+        (
+            v128_load(output.as_ptr().cast()),
+            v128_load(output.as_ptr().add(8).cast()),
+        )
+    }
 }
 
 const MATRIX_PRECISION: u32 = 17;
@@ -306,88 +319,93 @@ impl Method4Matrix {
     ) -> [i16; 16] {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            use core::arch::wasm32::{
-                i16x8_extract_lane, i16x8_narrow_i32x4, i32x4, i32x4_abs, i32x4_add, i32x4_lt,
-                i32x4_min, i32x4_mul, i32x4_neg, i32x4_splat, u32x4_gt, u32x4_shr, v128_any_true,
-                v128_bitselect, v128_or,
+            use core::arch::wasm32::{v128_load, v128_store};
+            // SAFETY: `coefficients` is 16 `i32`s (64 bytes); `v128_load` allows unaligned addresses.
+            let (v0, v1, v2, v3) = unsafe {
+                let ptr = coefficients.as_ptr();
+                (
+                    v128_load(ptr.cast()),
+                    v128_load(ptr.add(4).cast()),
+                    v128_load(ptr.add(8).cast()),
+                    v128_load(ptr.add(12).cast()),
+                )
             };
-            let v0 = i32x4(
-                coefficients[0],
-                coefficients[1],
-                coefficients[2],
-                coefficients[3],
-            );
-            let v1 = i32x4(
-                coefficients[4],
-                coefficients[5],
-                coefficients[6],
-                coefficients[7],
-            );
-            let v2 = i32x4(
-                coefficients[8],
-                coefficients[9],
-                coefficients[10],
-                coefficients[11],
-            );
-            let v3 = i32x4(
-                coefficients[12],
-                coefficients[13],
-                coefficients[14],
-                coefficients[15],
-            );
-            let a0 = i32x4_abs(v0);
-            let a1 = i32x4_abs(v1);
-            let a2 = i32x4_abs(v2);
-            let a3 = i32x4_abs(v3);
-            let any_oob = v128_or(v128_or(a0, a1), v128_or(a2, a3));
-            if v128_any_true(u32x4_gt(any_oob, i32x4_splat(4096))) {
-                return self.quantize_block(coefficients, preserved_dc);
+            let (lo, hi) = self.quantize_v128(v0, v1, v2, v3, preserved_dc);
+            let mut levels = [0i16; 16];
+            // SAFETY: `levels` is 16 `i16`s (32 bytes); `v128_store` allows unaligned addresses.
+            unsafe {
+                v128_store(levels.as_mut_ptr().cast(), lo);
+                v128_store(levels.as_mut_ptr().add(8).cast(), hi);
             }
-            let ac_recip = i32x4_splat(self.ac.reciprocal as i32);
-            let ac_bias = i32x4_splat(self.ac.bias as i32);
-            let ac_limit = i32x4_splat(self.ac.level_limit as i32);
-            let zero = i32x4_splat(0);
-            let quant_quad = |val: _, abs_val: _, s0: u8, s1: u8, s2: u8, s3: u8| {
-                let mag = i32x4_add(
-                    abs_val,
-                    i32x4(i32::from(s0), i32::from(s1), i32::from(s2), i32::from(s3)),
-                );
-                let scaled = i32x4_add(i32x4_mul(mag, ac_recip), ac_bias);
-                let lvl = i32x4_min(u32x4_shr(scaled, MATRIX_PRECISION), ac_limit);
-                v128_bitselect(i32x4_neg(lvl), lvl, i32x4_lt(val, zero))
-            };
-            let s = &self.sharpen;
-            let q0 = quant_quad(v0, a0, s[0], s[1], s[2], s[3]);
-            let q1 = quant_quad(v1, a1, s[4], s[5], s[6], s[7]);
-            let q2 = quant_quad(v2, a2, s[8], s[9], s[10], s[11]);
-            let q3 = quant_quad(v3, a3, s[12], s[13], s[14], s[15]);
-            let lo = i16x8_narrow_i32x4(q0, q1);
-            let hi = i16x8_narrow_i32x4(q2, q3);
-            let mut levels = [
-                i16x8_extract_lane::<0>(lo),
-                i16x8_extract_lane::<1>(lo),
-                i16x8_extract_lane::<2>(lo),
-                i16x8_extract_lane::<3>(lo),
-                i16x8_extract_lane::<4>(lo),
-                i16x8_extract_lane::<5>(lo),
-                i16x8_extract_lane::<6>(lo),
-                i16x8_extract_lane::<7>(lo),
-                i16x8_extract_lane::<0>(hi),
-                i16x8_extract_lane::<1>(hi),
-                i16x8_extract_lane::<2>(hi),
-                i16x8_extract_lane::<3>(hi),
-                i16x8_extract_lane::<4>(hi),
-                i16x8_extract_lane::<5>(hi),
-                i16x8_extract_lane::<6>(hi),
-                i16x8_extract_lane::<7>(hi),
-            ];
-            levels[0] = preserved_dc.unwrap_or_else(|| self.dc.quantize(coefficients[0], 0));
             levels
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         {
             self.quantize_block(coefficients, preserved_dc)
         }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    pub(crate) fn quantize_v128(
+        &self,
+        v0: core::arch::wasm32::v128,
+        v1: core::arch::wasm32::v128,
+        v2: core::arch::wasm32::v128,
+        v3: core::arch::wasm32::v128,
+        preserved_dc: Option<i16>,
+    ) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+        use core::arch::wasm32::{
+            i16x8_narrow_i32x4, i16x8_replace_lane, i32x4, i32x4_abs, i32x4_add,
+            i32x4_extract_lane, i32x4_lt, i32x4_min, i32x4_mul, i32x4_neg, i32x4_splat,
+            u32x4_gt, u32x4_shr, v128_any_true, v128_bitselect, v128_load, v128_or, v128_store,
+        };
+        let a0 = i32x4_abs(v0);
+        let a1 = i32x4_abs(v1);
+        let a2 = i32x4_abs(v2);
+        let a3 = i32x4_abs(v3);
+        let any_oob = v128_or(v128_or(a0, a1), v128_or(a2, a3));
+        if v128_any_true(u32x4_gt(any_oob, i32x4_splat(4096))) {
+            let mut coeffs = [0i32; 16];
+            // SAFETY: `coeffs` is 16 `i32`s (64 bytes); `v128_store` allows unaligned addresses.
+            unsafe {
+                let ptr = coeffs.as_mut_ptr();
+                v128_store(ptr.cast(), v0);
+                v128_store(ptr.add(4).cast(), v1);
+                v128_store(ptr.add(8).cast(), v2);
+                v128_store(ptr.add(12).cast(), v3);
+            }
+            let levels = self.quantize_block(&coeffs, preserved_dc);
+            // SAFETY: `levels` is 16 `i16`s (32 bytes); `v128_load` allows unaligned addresses.
+            return unsafe {
+                (
+                    v128_load(levels.as_ptr().cast()),
+                    v128_load(levels.as_ptr().add(8).cast()),
+                )
+            };
+        }
+        let ac_recip = i32x4_splat(self.ac.reciprocal as i32);
+        let ac_bias = i32x4_splat(self.ac.bias as i32);
+        let ac_limit = i32x4_splat(self.ac.level_limit as i32);
+        let zero = i32x4_splat(0);
+        let quant_quad = |val: _, abs_val: _, s0: u8, s1: u8, s2: u8, s3: u8| {
+            let mag = i32x4_add(
+                abs_val,
+                i32x4(i32::from(s0), i32::from(s1), i32::from(s2), i32::from(s3)),
+            );
+            let scaled = i32x4_add(i32x4_mul(mag, ac_recip), ac_bias);
+            let lvl = i32x4_min(u32x4_shr(scaled, MATRIX_PRECISION), ac_limit);
+            v128_bitselect(i32x4_neg(lvl), lvl, i32x4_lt(val, zero))
+        };
+        let s = &self.sharpen;
+        let q0 = quant_quad(v0, a0, s[0], s[1], s[2], s[3]);
+        let q1 = quant_quad(v1, a1, s[4], s[5], s[6], s[7]);
+        let q2 = quant_quad(v2, a2, s[8], s[9], s[10], s[11]);
+        let q3 = quant_quad(v3, a3, s[12], s[13], s[14], s[15]);
+        let lo = i16x8_narrow_i32x4(q0, q1);
+        let hi = i16x8_narrow_i32x4(q2, q3);
+        let dc = preserved_dc.unwrap_or_else(|| self.dc.quantize(i32x4_extract_lane::<0>(v0), 0));
+        (i16x8_replace_lane::<0>(lo, dc), hi)
     }
 }
 
@@ -415,6 +433,22 @@ pub(crate) fn quantize_block_with_matrix(
     match matrix {
         Some(matrix) => matrix.quantize_transform_block(coefficients, None),
         None => quantize_block(coefficients, steps),
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+pub(crate) fn quantize_v128_with_matrix(
+    v0: core::arch::wasm32::v128,
+    v1: core::arch::wasm32::v128,
+    v2: core::arch::wasm32::v128,
+    v3: core::arch::wasm32::v128,
+    steps: Steps,
+    matrix: Option<&Method4Matrix>,
+) -> (core::arch::wasm32::v128, core::arch::wasm32::v128) {
+    match matrix {
+        Some(matrix) => matrix.quantize_v128(v0, v1, v2, v3, None),
+        None => quantize_v128(v0, v1, v2, v3, steps),
     }
 }
 

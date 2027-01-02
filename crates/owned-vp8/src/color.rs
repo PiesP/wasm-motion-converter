@@ -42,20 +42,37 @@ pub(crate) fn nearest_chroma_rgb_error(
     debug_assert!(visible_width <= 2 && visible_height <= 2);
     let d = i32::from(u) - 128;
     let e = i32::from(v) - 128;
+    let r_off = 409 * e + 128;
+    let g_off = -100 * d - 208 * e + 128;
+    let b_off = 516 * d + 128;
+    if visible_width == 2 && visible_height == 2 {
+        let mut sum = 0u64;
+        for index in 0..4 {
+            let y298 = 298 * (i32::from(luma[index]) - 16);
+            let pr = ((y298 + r_off) >> 8).clamp(0, 255);
+            let pg = ((y298 + g_off) >> 8).clamp(0, 255);
+            let pb = ((y298 + b_off) >> 8).clamp(0, 255);
+            let [sr, sg, sb] = rgb[index];
+            let dr = i32::from(sr) - pr;
+            let dg = i32::from(sg) - pg;
+            let db = i32::from(sb) - pb;
+            sum += (dr * dr + dg * dg + db * db) as u64;
+        }
+        return sum;
+    }
     let mut sum = 0u64;
     for dy in 0..visible_height {
         for dx in 0..visible_width {
             let index = dy * 2 + dx;
-            let c = i32::from(luma[index]) - 16;
-            let predicted = [
-                ((298 * c + 409 * e + 128) >> 8).clamp(0, 255),
-                ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255),
-                ((298 * c + 516 * d + 128) >> 8).clamp(0, 255),
-            ];
-            for (source, output) in rgb[index].into_iter().zip(predicted) {
-                let difference = i32::from(source) - output;
-                sum += (difference * difference) as u64;
-            }
+            let y298 = 298 * (i32::from(luma[index]) - 16);
+            let pr = ((y298 + r_off) >> 8).clamp(0, 255);
+            let pg = ((y298 + g_off) >> 8).clamp(0, 255);
+            let pb = ((y298 + b_off) >> 8).clamp(0, 255);
+            let [sr, sg, sb] = rgb[index];
+            let dr = i32::from(sr) - pr;
+            let dg = i32::from(sg) - pg;
+            let db = i32::from(sb) - pb;
+            sum += (dr * dr + dg * dg + db * db) as u64;
         }
     }
     sum

@@ -563,6 +563,144 @@ pub(crate) fn classify_with_curvature(
         size: usize,
         sums: Option<&mut [u64; 2]>,
     ) -> bool {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            if size == 16 || size == 8 {
+                use core::arch::wasm32::{
+                    i16x8_abs, i16x8_add, i16x8_shl, i16x8_shuffle, i16x8_splat, i16x8_sub,
+                    i32x4_add, i32x4_dot_i16x8, i32x4_shuffle, i32x4_splat,
+                    u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_gt, u32x4_extract_lane,
+                    v128, v128_any_true, v128_load, v128_load64_zero, v128_or,
+                };
+                let cutoff = i16x8_splat(CURVATURE_CUTOFF as i16);
+                let ones = i16x8_splat(1);
+                let mut h_acc = i32x4_splat(0);
+                let mut v_acc = i32x4_splat(0);
+                let mut smooth = true;
+                let collect = sums.is_some();
+                #[inline]
+                fn curv(a: v128, b: v128, c: v128) -> v128 {
+                    i16x8_abs(i16x8_add(i16x8_sub(a, i16x8_shl(b, 1)), c))
+                }
+                if size == 16 {
+                    // Horizontal: 14 interior columns per row = low 8 (cols 1..8) + next 6 (cols 9..14).
+                    let mask6 = core::arch::wasm32::i16x8(-1, -1, -1, -1, -1, -1, 0, 0);
+                    for row in 0..16 {
+                        let base = (y + row) * stride + x;
+                        assert!(base + 16 <= plane.len());
+                        // SAFETY: Bounds asserted above; `v128_load` allows unaligned addresses.
+                        let full = unsafe { v128_load(plane.as_ptr().add(base).cast()) };
+                        let lo = u16x8_extend_low_u8x16(full);
+                        let hi = u16x8_extend_high_u8x16(full);
+                        let m0 = i16x8_shuffle::<1, 2, 3, 4, 5, 6, 7, 8>(lo, hi);
+                        let r0 = i16x8_shuffle::<2, 3, 4, 5, 6, 7, 8, 9>(lo, hi);
+                        let m1 = i16x8_shuffle::<1, 2, 3, 4, 5, 6, 7, 7>(hi, hi);
+                        let r1 = i16x8_shuffle::<2, 3, 4, 5, 6, 7, 7, 7>(hi, hi);
+                        let c0 = curv(lo, m0, r0);
+                        let c1 = core::arch::wasm32::v128_and(curv(hi, m1, r1), mask6);
+                        if v128_any_true(v128_or(u16x8_gt(c0, cutoff), u16x8_gt(c1, cutoff))) {
+                            smooth = false;
+                            if !collect {
+                                return false;
+                            }
+                        }
+                        if collect {
+                            h_acc = i32x4_add(h_acc, i32x4_dot_i16x8(i16x8_add(c0, c1), ones));
+                        }
+                    }
+                    for row in 1..15 {
+                        let base = (y + row) * stride + x;
+                        assert!(base + stride + 16 <= plane.len() && base >= stride);
+                        // SAFETY: Bounds asserted above; `v128_load` allows unaligned addresses.
+                        let (up, mid, dn) = unsafe {
+                            let p = plane.as_ptr().add(base);
+                            (
+                                v128_load(p.sub(stride).cast()),
+                                v128_load(p.cast()),
+                                v128_load(p.add(stride).cast()),
+                            )
+                        };
+                        let cl = curv(
+                            u16x8_extend_low_u8x16(up),
+                            u16x8_extend_low_u8x16(mid),
+                            u16x8_extend_low_u8x16(dn),
+                        );
+                        let ch = curv(
+                            u16x8_extend_high_u8x16(up),
+                            u16x8_extend_high_u8x16(mid),
+                            u16x8_extend_high_u8x16(dn),
+                        );
+                        if v128_any_true(v128_or(u16x8_gt(cl, cutoff), u16x8_gt(ch, cutoff))) {
+                            smooth = false;
+                            if !collect {
+                                return false;
+                            }
+                        }
+                        if collect {
+                            v_acc = i32x4_add(v_acc, i32x4_dot_i16x8(i16x8_add(cl, ch), ones));
+                        }
+                    }
+                } else {
+                    // size == 8: 6 interior columns per row.
+                    let mask6 = core::arch::wasm32::i16x8(-1, -1, -1, -1, -1, -1, 0, 0);
+                    for row in 0..8 {
+                        let base = (y + row) * stride + x;
+                        assert!(base + 8 <= plane.len());
+                        // SAFETY: Bounds asserted above; `v128_load64_zero` allows unaligned addresses.
+                        let l = unsafe {
+                            u16x8_extend_low_u8x16(v128_load64_zero(
+                                plane.as_ptr().add(base).cast(),
+                            ))
+                        };
+                        let m = i16x8_shuffle::<1, 2, 3, 4, 5, 6, 7, 7>(l, l);
+                        let r = i16x8_shuffle::<2, 3, 4, 5, 6, 7, 7, 7>(l, l);
+                        let c = core::arch::wasm32::v128_and(curv(l, m, r), mask6);
+                        if v128_any_true(u16x8_gt(c, cutoff)) {
+                            smooth = false;
+                            if !collect {
+                                return false;
+                            }
+                        }
+                        if collect {
+                            h_acc = i32x4_add(h_acc, i32x4_dot_i16x8(c, ones));
+                        }
+                    }
+                    for row in 1..7 {
+                        let base = (y + row) * stride + x;
+                        assert!(base + stride + 8 <= plane.len() && base >= stride);
+                        // SAFETY: Bounds asserted above; `v128_load64_zero` allows unaligned addresses.
+                        let (up, mid, dn) = unsafe {
+                            let p = plane.as_ptr().add(base);
+                            (
+                                u16x8_extend_low_u8x16(v128_load64_zero(p.sub(stride).cast())),
+                                u16x8_extend_low_u8x16(v128_load64_zero(p.cast())),
+                                u16x8_extend_low_u8x16(v128_load64_zero(p.add(stride).cast())),
+                            )
+                        };
+                        let c = curv(up, mid, dn);
+                        if v128_any_true(u16x8_gt(c, cutoff)) {
+                            smooth = false;
+                            if !collect {
+                                return false;
+                            }
+                        }
+                        if collect {
+                            v_acc = i32x4_add(v_acc, i32x4_dot_i16x8(c, ones));
+                        }
+                    }
+                }
+                if let Some(sums) = sums {
+                    let hp = i32x4_add(h_acc, i32x4_shuffle::<2, 3, 0, 1>(h_acc, h_acc));
+                    let vp = i32x4_add(v_acc, i32x4_shuffle::<2, 3, 0, 1>(v_acc, v_acc));
+                    let horizontal =
+                        u64::from(u32x4_extract_lane::<0>(hp) + u32x4_extract_lane::<1>(hp));
+                    let vertical =
+                        u64::from(u32x4_extract_lane::<0>(vp) + u32x4_extract_lane::<1>(vp));
+                    *sums = [horizontal + vertical, horizontal];
+                }
+                return smooth;
+            }
+        }
         let mut tile_sum = 0u64;
         let mut smooth = true;
         for row in 0..size {
