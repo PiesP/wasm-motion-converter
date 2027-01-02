@@ -1788,10 +1788,13 @@ async function decode(
   };
 
   let streamedSourceDurationUs = 0;
-  chunkStream = (async function* iterateChunks(): AsyncGenerator<EncodedVideoChunk> {
-    yield* demux.chunks;
-  })();
-  const activeChunkStream = chunkStream;
+  const activeChunkStream: AsyncIterator<EncodedVideoChunk> | AsyncGenerator<EncodedVideoChunk> =
+    Symbol.asyncIterator in demux.chunks
+      ? (demux.chunks as AsyncIterable<EncodedVideoChunk>)[Symbol.asyncIterator]()
+      : (async function* iterateChunks(): AsyncGenerator<EncodedVideoChunk> {
+          yield* demux.chunks;
+        })();
+  chunkStream = activeChunkStream as AsyncGenerator<EncodedVideoChunk>;
   let primaryFailure: Error | null = null;
   let decodeResult: DecodeResult | null = null;
 

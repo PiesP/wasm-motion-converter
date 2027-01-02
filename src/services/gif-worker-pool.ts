@@ -3,6 +3,7 @@
 
 import { getErrorMessage } from '@piesp/browser-core/error';
 import { isRecord } from '@piesp/browser-core/util';
+import type { VideoRotation } from '@t/conversion-types';
 
 import { globalBufferPool } from './buffer-pool';
 import { compileGifScalarModule } from './gif-scalar-wasm';
@@ -108,23 +109,45 @@ export class GifWorkerPool {
     }
     if (workerCount < 2) return null;
 
+    const factory = options.workerFactory ?? createEncoderWorker;
+    const slots: GifWorkerSlot[] = [];
+    const terminateSlots = (): void => {
+      for (const slot of slots) {
+        try {
+          slot.worker.terminate();
+        } catch {
+          // Ignore teardown errors.
+        }
+      }
+    };
+    const modulePromise = options.precompiledModule ?? compileGifScalarModule(options.signal);
+    void modulePromise.catch(() => undefined);
+    // Spawn worker threads concurrently with WASM compilation.
+    for (let i = 0; i < workerCount; i++) {
+      try {
+        slots.push({ index: i, worker: factory(), busy: false });
+      } catch {
+        terminateSlots();
+        return null;
+      }
+    }
+
     let module: WebAssembly.Module;
     try {
-      module = await (options.precompiledModule ?? compileGifScalarModule(options.signal));
+      module = await modulePromise;
     } catch (err) {
+      terminateSlots();
       if (options.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
         throw err;
       }
       return null;
     }
-    if (options.signal?.aborted) return null;
+    if (options.signal?.aborted) {
+      terminateSlots();
+      return null;
+    }
 
-    const factory = options.workerFactory ?? createEncoderWorker;
-    const slots: GifWorkerSlot[] = [];
     try {
-      for (let i = 0; i < workerCount; i++) {
-        slots.push({ index: i, worker: factory(), busy: false });
-      }
       await Promise.all(
         slots.map(
           (slot) =>
@@ -150,13 +173,7 @@ export class GifWorkerPool {
         )
       );
     } catch {
-      for (const slot of slots) {
-        try {
-          slot.worker.terminate();
-        } catch {
-          // Ignore teardown errors.
-        }
-      }
+      terminateSlots();
       return null;
     }
 
@@ -336,6 +353,68 @@ export class GifWorkerPool {
       this.broadcastGlobalPalette(first.palette);
       await this.deliverChain;
       if (this.failure) throw this.failure;
+    }
+  }
+
+  async submitVideoFrame(
+    frame: VideoFrame,
+    width: number,
+    height: number,
+    maxColors: number,
+    ditherStrength: number,
+    frameNum: number,
+    presentation: PresentationInterval,
+    rotation: VideoRotation = 0
+  ): Promise<void> {
+    if (this.failure) {
+      frame.close();
+      throw this.failure;
+    }
+    let slot: GifWorkerSlot;
+    try {
+      slot = await this.acquireIdleSlot();
+    } catch (err) {
+      frame.close();
+      throw err;
+    }
+    const id = this.nextTaskId++;
+    const seq = this.nextSubmitSeq++;
+    slot.busy = true;
+    const taskPromise = new Promise<GifEncodedWorkerResult>((resolve, reject) => {
+      this.tasks.set(id, { seq, frameNum, presentation, resolve, reject });
+    });
+    if (seq > 0) void taskPromise.catch(() => undefined);
+
+    try {
+      slot.worker.postMessage(
+        {
+          type: 'gif-encode-frame',
+          id,
+          frame,
+          width,
+          height,
+          maxColors,
+          ditherStrength,
+          rotation,
+        },
+        [frame]
+      );
+    } catch (err) {
+      try {
+        frame.close();
+      } catch {
+        // Already closed or detached.
+      }
+      this.tasks.delete(id);
+      slot.busy = false;
+      const error = err instanceof Error ? err : new Error(getErrorMessage(err));
+      this.recordFailure(error);
+      throw error;
+    }
+
+    if (seq === 0) {
+      const first = await taskPromise;
+      this.broadcastGlobalPalette(first.palette);
     }
   }
 

@@ -996,7 +996,19 @@ export class OwnedDemuxSession {
   }
 
   async readPacket(packet: OwnedDemuxPacket, signal?: AbortSignal): Promise<ArrayBuffer> {
-    return this.readPacketInternal(packet, signal, false);
+    const data = await this.readPacketInternal(packet, signal, false, undefined, false);
+    return data instanceof ArrayBuffer ? data : data.slice().buffer;
+  }
+
+  /** Borrow a 64 KiB window subarray for synchronous consumption (e.g. EncodedVideoChunk). */
+  async withPacketBytes<T>(
+    packet: OwnedDemuxPacket,
+    signal: AbortSignal | undefined,
+    consume: (bytes: Uint8Array) => T
+  ): Promise<T> {
+    const data = await this.readPacketInternal(packet, signal, false, undefined, true);
+    const view = data instanceof Uint8Array ? data : new Uint8Array(data);
+    return consume(view);
   }
 
   async verifyVisibleVp9Key(packet: OwnedDemuxPacket, signal?: AbortSignal): Promise<boolean> {
@@ -1042,8 +1054,9 @@ export class OwnedDemuxSession {
     packet: OwnedDemuxPacket,
     signal: AbortSignal | undefined,
     fromSeek: boolean,
-    probe?: 'vp9-prefix' | 'vp9-suffix'
-  ): Promise<ArrayBuffer> {
+    probe?: 'vp9-prefix' | 'vp9-suffix',
+    allowBorrow = false
+  ): Promise<ArrayBuffer | Uint8Array> {
     if (
       !this.active ||
       !this.ready ||
@@ -1090,7 +1103,7 @@ export class OwnedDemuxSession {
       // It can never fill a window or read the full packet before admission.
       const data =
         probe === undefined
-          ? await this.readOrdinaryPacket(start, length, signal)
+          ? await this.readOrdinaryPacket(start, length, signal, allowBorrow)
           : await readOwnedRange(this.source, readStart, readStart + length, signal);
       if (probe === undefined) {
         this.packetReadBytes += data.byteLength;
@@ -1113,8 +1126,9 @@ export class OwnedDemuxSession {
   private async readOrdinaryPacket(
     start: number,
     length: number,
-    signal?: AbortSignal
-  ): Promise<ArrayBuffer> {
+    signal?: AbortSignal,
+    allowBorrow = false
+  ): Promise<ArrayBuffer | Uint8Array> {
     if (!this.packetWindowEnabled || length > PACKET_WINDOW_BYTES) {
       this.evictPacketWindow();
       const data = await readOwnedRange(this.source, start, start + length, signal);
@@ -1124,8 +1138,10 @@ export class OwnedDemuxSession {
     }
     {
       const window = this.packetWindow;
-      if (window && start >= window.start && start + length <= window.start + window.bytes.length)
-        return window.bytes.slice(start - window.start, start - window.start + length).buffer;
+      if (window && start >= window.start && start + length <= window.start + window.bytes.length) {
+        const sub = window.bytes.subarray(start - window.start, start - window.start + length);
+        return allowBorrow ? sub : sub.slice().buffer;
+      }
     }
 
     // The window and one independent small packet copy fit within the already

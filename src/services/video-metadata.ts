@@ -16,8 +16,8 @@ import type { VideoMetadata, VideoRotation } from '@t/conversion-types';
 import { DEFAULT_FPS } from '@utils/constants';
 import { logger } from '@utils/logger';
 
-import { resolveVideoDimensions } from './frame-utils';
 import { fingerprintOwnedDemuxSource } from './owned-demux-index-snapshot';
+import { resolveVideoDimensions } from './video-dimensions';
 
 /** Extract the first supported video track through bounded, local range reads. */
 export async function extractVideoMetadata(

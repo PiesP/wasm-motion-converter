@@ -62,7 +62,8 @@ export interface GifScalarQuantizer {
     frame: Pick<VideoFrame, 'allocationSize' | 'copyTo' | 'displayWidth' | 'displayHeight'>,
     width: number,
     height: number,
-    strength: number
+    strength: number,
+    allowNonRetained?: boolean
   ): Promise<Uint8Array | null>;
   prepare(rgba: Uint8Array, width: number, height: number, strength: number): void;
   quantizePrepared(colors: number): number[][];
@@ -330,18 +331,18 @@ export async function createGifScalarQuantizer(
     preparedInput = rgba;
     abort();
   }
-  quantizer.prepareNative = async (frame, width, height, strength) => {
+  quantizer.prepareNative = async (frame, width, height, strength, allowNonRetained = false) => {
     abort();
     const length = width * height * 4;
     if (!Number.isInteger(strength) || strength < 0 || strength > 255)
       throw new GifScalarAbiError('Invalid GIF dither strength');
     if (
       nativeInputUnsupported ||
-      !retainedEnabled ||
+      (!retainedEnabled && !allowNonRetained) ||
       !Number.isSafeInteger(length) ||
       width !== frame.displayWidth ||
       height !== frame.displayHeight ||
-      retainedPixelCount !== width * height
+      (retainedEnabled && retainedPixelCount !== width * height)
     )
       return null;
     const opts: VideoFrameCopyToOptions = {

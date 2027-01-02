@@ -19,8 +19,8 @@ vi.mock('@services/decoder-service', () => ({
   decodeFrames: vi.fn().mockImplementation(async (_demux, options) => {
     decoder.options = options;
     for (let frame = 0; frame < 2; frame++) {
-      const pixels = globalBufferPool.acquire(8 * 8 * 3);
-      pixels.fill(frame === 0 ? 30 : 180, 0, 8 * 8 * 3);
+      const pixels = globalBufferPool.acquire(8 * 8 * 4);
+      pixels.fill(frame === 0 ? 30 : 180, 0, 8 * 8 * 4);
       const target = await options.frameMemoryBudget.acquireTarget();
       await options.onFrameAvailable(
         pixels,
@@ -85,7 +85,11 @@ describe('owned VP8 product software route', () => {
     expect(Array.from(first.subarray(0, 4))).toEqual([82, 73, 70, 70]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(decoder.options).toEqual(
-      expect.objectContaining({ pixelFormat: 'rgb', stagedCopyLookahead: false })
+      expect.objectContaining({
+        pixelFormat: 'rgba',
+        skipAlphaNormalization: true,
+        stagedCopyLookahead: false,
+      })
     );
     expect(complete).toHaveBeenLastCalledWith(
       expect.objectContaining({

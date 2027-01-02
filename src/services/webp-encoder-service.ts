@@ -196,11 +196,55 @@ export async function encodeWebpOwned(
         pressureCadenceRatio: opts.pressureCadenceRatio,
         hwAccel: 'prefer-hardware',
         smartFrameSkip: opts.smartFrameSkip,
-        pixelFormat: 'rgb',
+        pixelFormat: 'rgba',
+        skipAlphaNormalization: true,
         frameMemoryBudget,
         profileOperation: opts.profileOperation,
         profileCopyPath: opts.profileCopyPath,
         stagedCopyLookahead: false,
+        ...(activePool &&
+        (opts.smartFrameSkip ?? 'off') === 'off' &&
+        typeof VideoFrame !== 'undefined'
+          ? {
+              onSelectedVideoFrame: async (
+                frame,
+                _frameDurationMs,
+                frameNum,
+                memoryHandoff,
+                timing
+              ) => {
+                if (signal?.aborted) {
+                  frame.close();
+                  throw new DOMException('Cancelled', 'AbortError');
+                }
+                if (decimationController.shouldSkip(frameNum)) {
+                  frame.close();
+                  return;
+                }
+                const target = memoryHandoff?.take();
+                if (!target) {
+                  frame.close();
+                  throw new OwnedVp8MemoryAdmissionError('Owned VP8 target reservation is missing');
+                }
+                await activePool.submitVideoFrame(
+                  frame,
+                  target,
+                  timing,
+                  {
+                    width: w,
+                    height: h,
+                    stride: w * 4,
+                    layout: 2,
+                    quality,
+                    outputLimit: outputLimits.maxOutputBytes,
+                    externalLiveBytes: broker.frameLiveBytes,
+                    retainedOutputBytes: muxer.retainedBytes,
+                  },
+                  demux.rotation ?? 0
+                );
+              },
+            }
+          : {}),
         onFrameDecoded: (frameNum, total) => {
           opts.onFrameDecoded?.(frameNum, total);
           totalInputFrames = total;
@@ -243,8 +287,8 @@ export async function encodeWebpOwned(
             await activePool.submitFrame(rgbData, target, timing, {
               width: w,
               height: h,
-              stride: w * 3,
-              layout: 4,
+              stride: w * 4,
+              layout: 2,
               quality,
               outputLimit: outputLimits.maxOutputBytes,
               externalLiveBytes: broker.frameLiveBytes,
@@ -260,12 +304,12 @@ export async function encodeWebpOwned(
             try {
               const encodingStart = opts.profileOperation ? performance.now() : null;
               const stats = await activeEncoder!.encode(
-                rgbData.subarray(0, w * h * 3),
+                rgbData.subarray(0, w * h * 4),
                 {
                   width: w,
                   height: h,
-                  stride: w * 3,
-                  layout: 4,
+                  stride: w * 4,
+                  layout: 2,
                   quality,
                   outputLimit: outputLimits.maxOutputBytes,
                   externalLiveBytes: broker.frameLiveBytes,

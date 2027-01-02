@@ -3,13 +3,16 @@
 
 import { schedulerYield } from '@piesp/browser-core/util';
 
+import {
+  getCompiledOwnedDemuxModule,
+  setCompiledOwnedDemuxModule,
+} from './owned-demux-module-state';
 import { OwnedDemuxSession, type OwnedDemuxTrack } from './owned-demux-session';
 
 const MAX_WASM_ASSET_BYTES = 256 * 1024;
 const MAX_WASM_INITIAL_PAGES = 64;
 const MAX_WASM_PAGES = 1024;
 const PACKET_STATS_TIMEOUT_MS = 2_000;
-let compiledModule: WebAssembly.Module | undefined;
 
 export class OwnedDemuxLoadError extends Error {
   override name = 'OwnedDemuxLoadError';
@@ -162,7 +165,8 @@ async function readBoundedAsset(response: Response, signal?: AbortSignal): Promi
 /** Only a successfully compiled and non-aborted module is cached in this realm. */
 export async function loadOwnedDemuxModule(signal?: AbortSignal): Promise<WebAssembly.Module> {
   signal?.throwIfAborted();
-  if (compiledModule) return compiledModule;
+  const cached = getCompiledOwnedDemuxModule();
+  if (cached) return cached;
   let response: Response;
   try {
     response = await awaitAbortable(
@@ -200,7 +204,7 @@ export async function loadOwnedDemuxModule(signal?: AbortSignal): Promise<WebAss
   signal?.throwIfAborted();
   if (WebAssembly.Module.imports(module).length !== 0)
     throw new OwnedDemuxAbiError('Owned demux WASM has unexpected imports');
-  compiledModule = module;
+  setCompiledOwnedDemuxModule(module);
   return module;
 }
 

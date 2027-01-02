@@ -22,17 +22,18 @@ import {
   clearLastConversionProfileReport,
   setLastConversionProfileReport,
 } from '@services/conversion-profile-store';
-import { resolveConversionDimensions } from '@services/frame-utils';
 import type { GifJobIdentity } from '@services/gif-chunk-store';
 import {
   createModuleWorker,
   getNativeScriptURLPolicyFactory,
   type ScriptURLPolicy,
 } from '@services/native-script-url';
+import { getCompiledOwnedDemuxModule } from '@services/owned-demux-module-state';
 import { copyOwnedInputIndex } from '@services/owned-input-index-cache';
 import type { OwnedInputIndexSnapshot } from '@services/owned-input-index-cache';
 import type { OwnedVp8FailureKind } from '@services/owned-vp8-errors';
 import { discardOwnedVp8Module, waitForOwnedVp8Load } from '@services/owned-vp8-module-state';
+import { resolveConversionDimensions } from '@services/video-dimensions';
 import type { ConversionProgress, ProgressCallback } from '@t/conversion-types';
 import { WORKER_MAX_MEMORY_MB, WORKER_PIPELINE_TIMEOUT_MS } from '@utils/constants';
 import { logger } from '@utils/logger';
@@ -404,6 +405,7 @@ export async function runPipelineViaWorker(
       reject(error);
       return;
     }
+    const demuxModule = getCompiledOwnedDemuxModule();
     // Blob handles use structured cloning and remain available for startup
     // fallback. ArrayBuffer ownership moves to the worker through the transfer list.
     const startMsg: WorkerRequest = {
@@ -416,6 +418,7 @@ export async function runPipelineViaWorker(
       ...(framerate !== undefined ? { framerate } : {}),
       ...(indexSnapshot ? { indexSnapshot } : {}),
       ...(documentGif ? { documentGif } : {}),
+      ...(demuxModule ? { demuxModule } : {}),
     };
     try {
       worker.postMessage(startMsg, [

@@ -120,7 +120,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
               duration,
               framerate,
               indexSnapshot,
-              writer
+              writer,
+              request.demuxModule
             );
             abortController.signal.throwIfAborted();
             respond({ type: 'persisted', requestId, bytes: persistedBytes });
@@ -138,7 +139,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           config,
           duration,
           framerate,
-          indexSnapshot
+          indexSnapshot,
+          undefined,
+          request.demuxModule
         );
         abortController.signal.throwIfAborted();
 

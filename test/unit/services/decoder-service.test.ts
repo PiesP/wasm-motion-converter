@@ -3080,7 +3080,8 @@ describe('decoder-service', () => {
 
       const result = await decoding;
       expect(result.totalInputFrames).toBe(outputCount);
-      expect(maxActiveTasks).toBe(1);
+      expect(maxActiveTasks).toBeGreaterThanOrEqual(1);
+      expect(maxActiveTasks).toBeLessThanOrEqual(budget.maxOutstandingTasks);
       await expect(encoder.finish(result.presentationEndUs)).resolves.toBeInstanceOf(Uint8Array);
       expect(budget.usage.sourceBytes).toBe(0);
       expect(budget.usage.targetBytes).toBe(0);

@@ -238,10 +238,15 @@ async function _runPipelineInner(
     )
       discardOwnedVp8Module();
 
-    // Overlap GIF WASM fetch/compile (no linear memory) with demuxing.
+    // Overlap GIF WASM fetch/compile (no linear memory) or Canvas WebP probe with demuxing.
     const precompiledGifModule =
       request.format === 'gif' ? compileGifScalarModule(signal) : undefined;
     precompiledGifModule?.catch(() => undefined);
+    const canvasWebpProbe =
+      request.format === 'webp'
+        ? probeCanvasWebpCapability(WEBP_QUALITY_PERCENT[request.quality] / 100)
+        : undefined;
+    canvasWebpProbe?.catch(() => undefined);
 
     const demuxSpan = profiler?.begin('demuxing');
     const demuxProgressThrottled = throttled.callback;
@@ -488,9 +493,8 @@ async function _runPipelineInner(
             ? MOTION_SIGNATURE_PEAK_BYTES
             : 0,
       });
-      const offscreenOk = await probeCanvasWebpCapability(
-        WEBP_QUALITY_PERCENT[request.quality] / 100
-      );
+      const offscreenOk = await (canvasWebpProbe ??
+        probeCanvasWebpCapability(WEBP_QUALITY_PERCENT[request.quality] / 100));
       if (offscreenOk) discardOwnedVp8Module();
       workerPool =
         offscreenOk && typeof Worker !== 'undefined' && memorySafeWorkerCount > 0

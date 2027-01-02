@@ -70,7 +70,12 @@ const GIF_PALETTE_COMPARISON_BYTES = 32 * 1024;
 const GIF_SCALAR_PALETTE_BYTES = 32 * 1024;
 
 export interface GifChunkSink {
-  append(chunk: Blob, offset: number, signal?: AbortSignal): Promise<void>;
+  append(
+    chunk: Blob,
+    offset: number,
+    signal?: AbortSignal,
+    precomputedBytes?: Uint8Array
+  ): Promise<void>;
   publish(totalBytes: number, signal?: AbortSignal): Promise<void>;
 }
 
@@ -212,11 +217,11 @@ export async function encodeGif(
     output !== undefined
   );
   let persistedBytes = 0;
-  async function persistChunk(chunk: Blob): Promise<void> {
+  async function persistChunk(chunk: Blob, precomputedBytes?: Uint8Array): Promise<void> {
     signal?.throwIfAborted();
     if (opts.maxOutputBytes !== undefined && persistedBytes + chunk.size > opts.maxOutputBytes)
       throw new OutputLimitError('gif', 'byte', opts.maxOutputBytes);
-    await sink!.append(chunk, persistedBytes, signal);
+    await sink!.append(chunk, persistedBytes, signal, precomputedBytes);
     persistedBytes += chunk.size;
   }
 
@@ -226,8 +231,12 @@ export async function encodeGif(
     }
     return quantizePalette;
   };
-  const sharedModulePromise = opts.precompiledModule ?? compileGifScalarModule(signal);
-  void sharedModulePromise.catch(() => undefined);
+  const sharedModulePromise =
+    opts.precompiledModule ??
+    (typeof Worker !== 'undefined' && !sourcePlan && estimatedFrames >= 4
+      ? compileGifScalarModule(signal)
+      : undefined);
+  void sharedModulePromise?.catch(() => undefined);
   // A refused prospective reservation keeps the entire conversion on the
   // existing JS-index route. A failed actual growth remains terminal.
   let parallelPool: GifWorkerPool | null = null;
@@ -770,7 +779,7 @@ export async function encodeGif(
         estimatedFrames,
         assertMemory: (additionalBytes) =>
           assertGifWorkingMemory(encoder.retainedBytes, liveIndexedBytes + additionalBytes),
-        precompiledModule: sharedModulePromise,
+        precompiledModule: sharedModulePromise ?? compileGifScalarModule(signal),
         onOrderedResult: consumeOrderedWorkerResult,
         signal,
       });
@@ -893,6 +902,7 @@ export async function encodeGif(
         pixelFormat: 'rgba',
         directCanvasScale: true,
         skipAlphaNormalization: true,
+        stagedCopyLookahead: Boolean(activeParallelPool),
         profileOperation: opts.profileOperation,
         profileCopyPath: opts.profileCopyPath,
         onFrameDecoded: (nativeFrameCount, total) => {
@@ -902,6 +912,38 @@ export async function encodeGif(
         },
         onFrameAvailable: parallelConsume,
         gifPrecompiledModule: sharedModulePromise,
+        ...(activeParallelPool &&
+        (opts.smartFrameSkip ?? 'off') === 'off' &&
+        typeof VideoFrame !== 'undefined'
+          ? {
+              onSelectedVideoFrame: async (
+                frame,
+                _frameDurationMs,
+                frameNum,
+                _memoryHandoff,
+                presentation
+              ) => {
+                if (signal?.aborted) {
+                  frame.close();
+                  throw new DOMException('Cancelled', 'AbortError');
+                }
+                if (decimationController.shouldSkip(frameNum)) {
+                  frame.close();
+                  return;
+                }
+                await activeParallelPool.submitVideoFrame(
+                  frame,
+                  w,
+                  h,
+                  maxColors,
+                  ditherStrength,
+                  frameNum,
+                  presentation,
+                  demux.rotation ?? 0
+                );
+              },
+            }
+          : {}),
         ...(!activeParallelPool && retained && typeof quantizePalette?.prepareNative === 'function'
           ? { onSelectedGifFrame: consume }
           : {}),
