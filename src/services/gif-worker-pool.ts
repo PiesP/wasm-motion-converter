@@ -306,7 +306,7 @@ export class GifWorkerPool {
     if (seq > 0) void taskPromise.catch(() => undefined);
 
     const payloadPixels = rgbaData.buffer instanceof ArrayBuffer ? rgbaData : rgbaData.slice();
-    const transferBuffer = payloadPixels.buffer;
+    const transferBuffer = payloadPixels.buffer as ArrayBuffer;
     try {
       slot.worker.postMessage(
         {
@@ -320,6 +320,7 @@ export class GifWorkerPool {
         },
         [transferBuffer]
       );
+      globalBufferPool.releaseTransferred(transferBuffer);
     } catch (err) {
       this.tasks.delete(id);
       slot.busy = false;

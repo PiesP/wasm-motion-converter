@@ -303,7 +303,7 @@ export class OwnedVp8WorkerPool {
     void taskPromise.catch(() => undefined);
 
     const payloadPixels = rgbData.buffer instanceof ArrayBuffer ? rgbData : rgbData.slice();
-    const transferBuffer = payloadPixels.buffer;
+    const transferBuffer = payloadPixels.buffer as ArrayBuffer;
     try {
       slot.worker.postMessage(
         {
@@ -321,6 +321,7 @@ export class OwnedVp8WorkerPool {
         },
         [transferBuffer]
       );
+      globalBufferPool.releaseTransferred(transferBuffer);
     } catch (err) {
       this.tasks.delete(id);
       slot.busy = false;

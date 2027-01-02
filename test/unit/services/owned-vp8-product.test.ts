@@ -288,7 +288,7 @@ describe('owned VP8 product software route', () => {
                           steps: 10,
                           hostTaskYields: 0,
                         },
-                        recycledBuffer: pixels.buffer,
+                        recycledBuffer: pixels.buffer.slice(0),
                       },
                     } as MessageEvent);
                   }, delayMs);
@@ -326,6 +326,7 @@ describe('owned VP8 product software route', () => {
         );
       }
       await pool!.flush();
+      expect(globalBufferPool.totalActiveMemory).toBe(0);
       pool!.retire();
       parallelMuxer.finishPresentation(frames.length * 50_000);
       const parallelBytes = await parallelMuxer.finish();

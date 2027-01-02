@@ -83,6 +83,8 @@ export interface OwnedVp8EncoderOptions {
   signal?: AbortSignal;
   generation?: number;
   isCurrent?: () => boolean;
+  /** Disable cooperative host yields and chunked input writes for dedicated workers. */
+  workerMode?: boolean;
   accounting: OwnedVp8Accounting;
 }
 
@@ -712,14 +714,23 @@ export class OwnedVp8Encoder {
         throw new OwnedVp8AbiError('Owned VP8 input lease does not match the request');
       const destination = this.view(record.inputPointer, record.inputLength);
       const inputBuffer = destination.buffer;
-      for (let at = 0; at < sourceLength; at += COPY_CHUNK_BYTES) {
+      const workerMode = this.options.workerMode === true;
+      if (workerMode) {
         this.active();
         checkSource();
-        destination.set(pixels.subarray(at, at + COPY_CHUNK_BYTES), at);
+        destination.set(pixels, 0);
         if (api.memory.buffer !== inputBuffer)
           throw new OwnedVp8AbiError('Owned VP8 memory grew during an input write');
-        const pendingYield = this.yieldIfDue(deadline, taskStats);
-        if (pendingYield !== undefined) await pendingYield;
+      } else {
+        for (let at = 0; at < sourceLength; at += COPY_CHUNK_BYTES) {
+          this.active();
+          checkSource();
+          destination.set(pixels.subarray(at, at + COPY_CHUNK_BYTES), at);
+          if (api.memory.buffer !== inputBuffer)
+            throw new OwnedVp8AbiError('Owned VP8 memory grew during an input write');
+          const pendingYield = this.yieldIfDue(deadline, taskStats);
+          if (pendingYield !== undefined) await pendingYield;
+        }
       }
       this.active();
       checkSource();
@@ -729,10 +740,11 @@ export class OwnedVp8Encoder {
       if (admission !== undefined) await admission;
 
       const useStepBatch = typeof api.vp8_v2_step_batch === 'function';
+      const stepBatchSize = workerMode ? 256 : 64;
       for (;;) {
         this.active();
         const code = useStepBatch
-          ? api.vp8_v2_step_batch!(this.generation, frame, 64)
+          ? api.vp8_v2_step_batch!(this.generation, frame, stepBatchSize)
           : api.vp8_v2_step(this.generation, frame);
         steps +=
           useStepBatch && typeof api.vp8_v2_last_batch_steps === 'function'
@@ -741,8 +753,10 @@ export class OwnedVp8Encoder {
         if (code === WORKING) {
           const pending = this.checkWorking(api);
           if (pending !== false) await pending;
-          const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
-          if (pendingYield !== undefined) await pendingYield;
+          if (!workerMode) {
+            const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
+            if (pendingYield !== undefined) await pendingYield;
+          }
           continue;
         }
         record = this.status(code, [WORKING, OUTPUT_READY]);
@@ -750,8 +764,10 @@ export class OwnedVp8Encoder {
         admission = this.admit(record); // The output plan is reserved before the following step.
         if (admission !== undefined) await admission;
         if (record.status === OUTPUT_READY) break;
-        const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
-        if (pendingYield !== undefined) await pendingYield;
+        if (!workerMode) {
+          const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
+          if (pendingYield !== undefined) await pendingYield;
+        }
       }
       if (
         record.outputPointer === 0 ||

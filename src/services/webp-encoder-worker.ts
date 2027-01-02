@@ -298,6 +298,7 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
       vp8LinearCapacityBytes = 0;
       const compiled = { module, initialPages, sourceBytes: 0 };
       vp8Encoder = await instantiateOwnedVp8FromModule(compiled, {
+        workerMode: true,
         accounting: {
           assertModuleLoad: () => undefined,
           reserve: (linear) => {

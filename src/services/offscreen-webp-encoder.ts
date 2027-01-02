@@ -26,7 +26,7 @@ import type { BaseEncoderOptions } from './encoder-common';
 import { selectedDurationMs } from './output-limits';
 import { withPooledBuffer } from './pooled-buffer';
 import { StreamingWebpMuxer } from './streaming-webp-encoder';
-import { extractCanvasWebp } from './webp-bitstream';
+import { takeCanvasWebpForTransfer } from './webp-bitstream';
 
 /**
  * Check if OffscreenCanvas is available in the current context.
@@ -52,12 +52,26 @@ function isOffscreenCanvasAvailable(): boolean {
  * @param signal - Abort signal for cancellation
  * @returns Uint8Array containing the complete animated WebP file
  */
-export async function encodeWebpOffscreen(
+export function encodeWebpOffscreen(
   demux: DemuxResult,
   opts: BaseEncoderOptions,
   onProgress?: ProgressCallback,
   signal?: AbortSignal
-): Promise<Uint8Array> {
+): Promise<Uint8Array>;
+export function encodeWebpOffscreen(
+  demux: DemuxResult,
+  opts: BaseEncoderOptions,
+  onProgress: ProgressCallback | undefined,
+  signal: AbortSignal | undefined,
+  output: 'blob'
+): Promise<Blob>;
+export async function encodeWebpOffscreen(
+  demux: DemuxResult,
+  opts: BaseEncoderOptions,
+  onProgress?: ProgressCallback,
+  signal?: AbortSignal,
+  output?: 'blob'
+): Promise<Uint8Array | Blob> {
   const srcW = opts.width;
   const srcH = opts.height;
   const w = Math.max(1, Math.floor(srcW * opts.scale));
@@ -170,15 +184,11 @@ export async function encodeWebpOffscreen(
           if (encodingStart !== null)
             opts.profileOperation?.('webpEncoding', performance.now() - encodingStart);
 
-          // Read blob as ArrayBuffer
-          const webpBuffer = new Uint8Array(await blob.arrayBuffer());
+          // Extract VP8 bitstream from the fresh single-frame WebP buffer and
+          // hand ownership directly to the muxer (zero extra payload copy).
+          const { bitstream, iccProfile } = takeCanvasWebpForTransfer(await blob.arrayBuffer());
 
-          // Extract VP8 bitstream from the single-frame WebP.
-          // Always use the full parser — convertToBlob may produce VP8X
-          // format for any frame, not just the first.
-          const { bitstream, iccProfile } = extractCanvasWebp(webpBuffer);
-
-          muxer.addPresentationFrame(bitstream, timing, iccProfile);
+          muxer.addPresentationFrame(bitstream, timing, iccProfile, true);
           encodeIdx++;
           opts.onOutputSizeWarning?.(muxer.projectsOverBudget(clipMs));
           opts.onFrameEncoded?.(encodeIdx, demux.totalFrames);
@@ -195,7 +205,8 @@ export async function encodeWebpOffscreen(
   muxer.finishPresentation(presentationEndUs);
 
   // Mux all encoded frames into animated WebP container
-  const result = await muxer.finish(signal);
+  const result = output === 'blob' ? muxer.finishBlob(signal) : await muxer.finish(signal);
+  const outputBytes = result instanceof Blob ? result.size : result.length;
   const totalElapsed = (performance.now() - startTime) / 1000;
 
   onProgress?.({
@@ -222,7 +233,7 @@ export async function encodeWebpOffscreen(
     keptFrames: muxer.frames,
     totalFrames: demux.totalFrames,
     frameDecimation,
-    outputBytes: result.length,
+    outputBytes,
     fps: Math.round(muxer.frames / totalElapsed),
     duration: `${totalElapsed.toFixed(2)}s`,
     resolution: `${w}×${h}`,
@@ -233,7 +244,7 @@ export async function encodeWebpOffscreen(
   });
   logger.info('encoders', '  │  └─ WebP: OffscreenCanvas encode finished', {
     keptFrames: muxer.frames,
-    outputBytes: result.length,
+    outputBytes,
     duration: `${totalElapsed.toFixed(2)}s`,
     frameDecimation,
     skippedByDecimation: totalSkipped,

@@ -342,6 +342,39 @@ describe('frame memory reservations', () => {
     ).toBe(1);
   });
 
+  it('allows concurrent targets during decoder flush when budget permits and caps when full', async () => {
+    const budget = new WebpFrameMemoryBudget({
+      codedWidth: 640,
+      codedHeight: 360,
+      displayWidth: 640,
+      displayHeight: 360,
+      targetWidth: 640,
+      targetHeight: 360,
+      workerCount: 2,
+    });
+    expect(budget.canFlushWithoutDrain()).toBe(true);
+    budget.beginDecoderFlush();
+    const first = await budget.acquireTarget();
+    const second = await budget.acquireTarget();
+    expect(budget.usage.totalBytes).toBeLessThanOrEqual(FRAME_PIPELINE_MEMORY_BUDGET_BYTES);
+    first.release();
+    second.release();
+    budget.completeDecoderFlush();
+    budget.dispose();
+
+    const highRes = new WebpFrameMemoryBudget({
+      codedWidth: 3840,
+      codedHeight: 2160,
+      displayWidth: 3840,
+      displayHeight: 2160,
+      targetWidth: 1920,
+      targetHeight: 1080,
+      workerCount: 2,
+    });
+    expect(highRes.canFlushWithoutDrain()).toBe(false);
+    highRes.dispose();
+  });
+
   it('selects the serial fallback when motion analysis exceeds a full Worker budget', () => {
     const options = {
       codedWidth: 4096,

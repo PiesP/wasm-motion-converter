@@ -102,18 +102,33 @@ async function fetchGifScalarWasm(signal?: AbortSignal): Promise<Response> {
   return response;
 }
 
+const resolvedModuleCache = new WeakMap<typeof fetch, WebAssembly.Module>();
+
 /** Compile without allocating linear memory so loading can overlap demuxing. */
-export async function compileGifScalarModule(signal?: AbortSignal): Promise<WebAssembly.Module> {
-  const response = await fetchGifScalarWasm(signal);
-  let module: WebAssembly.Module;
-  try {
-    module = await WebAssembly.compileStreaming(response);
-  } catch (error) {
-    if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
-    throw new GifScalarLoadError('GIF scalar WASM compilation failed', { cause: error });
+export function compileGifScalarModule(signal?: AbortSignal): Promise<WebAssembly.Module> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Conversion cancelled', 'AbortError'));
   }
-  if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
-  return module;
+  const fetchImpl = globalThis.fetch;
+  if (typeof fetchImpl === 'function') {
+    const cached = resolvedModuleCache.get(fetchImpl);
+    if (cached) return Promise.resolve(cached);
+  }
+  return (async () => {
+    const response = await fetchGifScalarWasm(signal);
+    let module: WebAssembly.Module;
+    try {
+      module = await WebAssembly.compileStreaming(response);
+    } catch (error) {
+      if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
+      throw new GifScalarLoadError('GIF scalar WASM compilation failed', { cause: error });
+    }
+    if (signal?.aborted) throw new DOMException('Conversion cancelled', 'AbortError');
+    if (typeof fetchImpl === 'function') {
+      resolvedModuleCache.set(fetchImpl, module);
+    }
+    return module;
+  })();
 }
 
 /** One module instance belongs to one encodeGif call on either existing route. */

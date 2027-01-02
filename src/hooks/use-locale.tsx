@@ -103,15 +103,26 @@ export const LocaleProvider: Component<LocaleProviderProps> = (props) => {
   const initialLocale = props.initialLocale ?? detectInitialLocale(LOCALE_STORAGE_KEY);
   const initialSetting = resolveInitialSetting(LOCALE_STORAGE_KEY);
 
+  const initialBundle = translationCache.get(initialLocale);
   const [settingLocale, setSettingLocale] = createSignal<SettingLocale>(initialSetting);
   const [locale, setLocaleSignal] = createSignal<Locale>(initialLocale);
-  const [bundle, setBundle] = createSignal<TranslationBundle>();
+  const [bundle, setBundle] = createSignal<TranslationBundle | undefined>(initialBundle);
 
-  // The loading screen is English. Keep the mounted UI and its language
-  // together during a switch, even if an optional bundle is unavailable.
-  updateDocumentLang(DEFAULT_LOCALE, defaultBundle.info.dir);
+  // Match the initially rendered bundle (or English fallback while loading).
+  updateDocumentLang(
+    initialBundle?.info.code ?? DEFAULT_LOCALE,
+    initialBundle?.info.dir ?? defaultBundle.info.dir
+  );
   createEffect(() => {
     const requested = locale();
+    const cached = translationCache.get(requested);
+    if (cached) {
+      if (bundle()?.info.code !== cached.info.code) {
+        updateDocumentLang(cached.info.code, cached.info.dir);
+        setBundle(cached);
+      }
+      return;
+    }
     let current = true;
     onCleanup(() => {
       current = false;
