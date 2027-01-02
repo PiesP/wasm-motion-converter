@@ -19,6 +19,7 @@ mod presets;
 mod probability;
 mod qindices;
 mod rate;
+mod resample;
 mod residual;
 mod segmentation;
 mod textured;

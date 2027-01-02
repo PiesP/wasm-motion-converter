@@ -88,6 +88,13 @@ export interface OwnedVp8EncoderOptions {
   accounting: OwnedVp8Accounting;
 }
 
+export interface OwnedVp8InputTransform {
+  srcWidth: number;
+  srcHeight: number;
+  rotation: 0 | 90 | 180 | 270;
+  swapRb: boolean;
+}
+
 export interface OwnedVp8Stats {
   frame: number;
   sourceCopyBytes: number;
@@ -119,6 +126,16 @@ interface Vp8Exports {
   vp8_v2_last_batch_steps?: (() => number) | undefined;
   vp8_v2_abort(generation: number, frame: number): number;
   vp8_v2_release_input(generation: number, frame: number): number;
+  vp8_v2_transform_input?:
+    | ((
+        generation: number,
+        frame: number,
+        srcWidth: number,
+        srcHeight: number,
+        rotation: number,
+        swapRb: number
+      ) => number)
+    | undefined;
   vp8_v2_release_output(generation: number, frame: number): number;
   vp8_v2_retire(): number;
 }
@@ -622,6 +639,276 @@ export class OwnedVp8Encoder {
     if (!this.busy) this.dispose();
   }
 
+  private async reserveInputLease(
+    api: Vp8Exports,
+    frozen: OwnedVp8Settings,
+    sourceLength: number,
+    frame: number,
+    leaseState: { current: 'none' | 'input' | 'output' },
+    deadline: { at: number; countdown: number },
+    taskStats: { yields: number }
+  ): Promise<ResponseRecord> {
+    const values = [
+      ABI_VERSION,
+      frozen.width,
+      frozen.height,
+      frozen.stride,
+      frozen.layout,
+      frozen.quality,
+      sourceLength,
+      frozen.outputLimit,
+      this.generation,
+      frame,
+      frozen.externalLiveBytes,
+      frozen.retainedOutputBytes,
+    ];
+    values.forEach((value, index) => fixedWord(value, `request word ${index}`));
+    const requestPointer = api.vp8_v2_request_ptr();
+    const words = new DataView(
+      this.checkedBuffer(requestPointer, REQUEST_BYTES),
+      requestPointer,
+      REQUEST_BYTES
+    );
+    values.forEach((value, index) => words.setUint32(index * 4, value, true));
+    let admission = this.admit(this.status(api.vp8_v2_plan(), [0], true));
+    if (admission !== undefined) await admission;
+
+    let record: ResponseRecord;
+    if (typeof api.vp8_v2_reserve_all === 'function') {
+      this.active();
+      record = this.status(api.vp8_v2_reserve_all(this.generation, frame), [0]);
+      leaseState.current = 'input';
+      admission = this.admit(record);
+      if (admission !== undefined) await admission;
+    } else {
+      for (;;) {
+        this.active();
+        const code = api.vp8_v2_reserve_step(this.generation, frame);
+        if (code === WORKING) {
+          const pending = this.checkWorking(api);
+          if (pending !== false) await pending;
+          const pendingYield = this.yieldIfDue(deadline, taskStats, false);
+          if (pendingYield !== undefined) await pendingYield;
+          continue;
+        }
+        record = this.status(code, [0, WORKING]);
+        if (record.status === 0) leaseState.current = 'input';
+        admission = this.admit(record);
+        if (admission !== undefined) await admission;
+        if (record.status === 0) break;
+        const pendingYield = this.yieldIfDue(deadline, taskStats, false);
+        if (pendingYield !== undefined) await pendingYield;
+      }
+    }
+    return record;
+  }
+
+  private async runBeginAndEncode(
+    api: Vp8Exports,
+    frozen: OwnedVp8Settings,
+    sourceLength: number,
+    frame: number,
+    leaseState: { current: 'none' | 'input' | 'output' },
+    deadline: { at: number; countdown: number },
+    taskStats: { yields: number },
+    consumeFinalizedRawVp8: ConsumeFinalizedRawVp8
+  ): Promise<OwnedVp8Stats> {
+    let record = this.status(api.vp8_v2_begin(this.generation, frame), [WORKING]);
+    leaseState.current = 'none';
+    let admission = this.admit(record);
+    if (admission !== undefined) await admission;
+
+    const workerMode = this.options.workerMode === true;
+    const useStepBatch = typeof api.vp8_v2_step_batch === 'function';
+    const stepBatchSize = workerMode ? 256 : 64;
+    let steps = 0;
+    for (;;) {
+      this.active();
+      const code = useStepBatch
+        ? api.vp8_v2_step_batch!(this.generation, frame, stepBatchSize)
+        : api.vp8_v2_step(this.generation, frame);
+      steps +=
+        useStepBatch && typeof api.vp8_v2_last_batch_steps === 'function'
+          ? Math.max(1, api.vp8_v2_last_batch_steps())
+          : 1;
+      if (code === WORKING) {
+        const pending = this.checkWorking(api);
+        if (pending !== false) await pending;
+        if (!workerMode) {
+          const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
+          if (pendingYield !== undefined) await pendingYield;
+        }
+        continue;
+      }
+      record = this.status(code, [WORKING, OUTPUT_READY]);
+      if (record.status === OUTPUT_READY) leaseState.current = 'output';
+      admission = this.admit(record); // The output plan is reserved before the following step.
+      if (admission !== undefined) await admission;
+      if (record.status === OUTPUT_READY) break;
+      if (!workerMode) {
+        const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
+        if (pendingYield !== undefined) await pendingYield;
+      }
+    }
+    if (
+      record.outputPointer === 0 ||
+      record.outputLength <= 10 ||
+      record.outputLength !== record.frameBytes ||
+      record.hostOutputCopyBytes !== record.outputLength
+    )
+      throw new OwnedVp8AbiError('Owned VP8 finalized output extent is invalid');
+    const rawVp8 = this.view(record.outputPointer, record.outputLength);
+    const tag = rawVp8[0]! | (rawVp8[1]! << 8) | (rawVp8[2]! << 16);
+    // ABI2 emits version-zero displayed keyframes with unscaled dimensions.
+    const width = rawVp8[6]! | (rawVp8[7]! << 8);
+    const height = rawVp8[8]! | (rawVp8[9]! << 8);
+    if (
+      (tag & 0x1f) !== 0x10 ||
+      tag >>> 5 === 0 ||
+      (tag >>> 5) + 10 >= rawVp8.byteLength ||
+      rawVp8[3] !== 0x9d ||
+      rawVp8[4] !== 0x01 ||
+      rawVp8[5] !== 0x2a ||
+      width !== frozen.width ||
+      height !== frozen.height
+    )
+      throw new OwnedVp8AbiError('Owned VP8 raw keyframe header or geometry is invalid');
+    this.active();
+    // Await the physical consumer. Abort/retire cannot release this WASM lease
+    // while the consumer still reads or copies its borrowed byte view.
+    await consumeFinalizedRawVp8(rawVp8);
+    this.active();
+    if (rawVp8.buffer !== api.memory.buffer)
+      throw new OwnedVp8AbiError('Owned VP8 memory grew while output was leased');
+    const releaseStatus = api.vp8_v2_release_output(this.generation, frame);
+    if (releaseStatus === 0) leaseState.current = 'none';
+    this.status(releaseStatus, [0]);
+    this.observePhysicalCapacity(api);
+    return {
+      frame,
+      sourceCopyBytes: sourceLength,
+      finalizedVp8Bytes: record.outputLength,
+      hostOutputCopyReservedBytes: this.reservedHostCopy,
+      actualLinearCapacityBytes: api.memory.buffer.byteLength,
+      reservedLinearCapacityBytes: this.reservedLinear,
+      aggregateAdmittedBytes: record.aggregateBytes,
+      steps,
+      hostTaskYields: taskStats.yields,
+    };
+  }
+
+  private handleEncodeFailure(
+    api: Vp8Exports,
+    frame: number,
+    leaseState: { current: 'none' | 'input' | 'output' },
+    error: unknown
+  ): Error {
+    const failure = classifyFailure(error);
+    // All writes above are synchronous and the output consumer has settled.
+    // Do not race an in-flight consume Promise with cancellation cleanup.
+    try {
+      api.vp8_v2_abort(this.generation, frame);
+    } catch {
+      // Continue trying to release a lease after an abort trap.
+    }
+    try {
+      if (leaseState.current === 'input') api.vp8_v2_release_input(this.generation, frame);
+      if (leaseState.current === 'output') api.vp8_v2_release_output(this.generation, frame);
+    } catch {
+      // No physical write remains pending; the instance is retired below.
+    }
+    try {
+      this.observePhysicalCapacity(api);
+    } catch {
+      // Preserve the original error after attempting physical release.
+    }
+    this.retired = true;
+    return failure;
+  }
+
+  /** Write input directly into the reserved WASM linear-memory lease (e.g. VideoFrame.copyTo).
+   * Returning `false` from `writeInput` cleanly releases the input lease and returns `null`
+   * so the same encoder instance can try another format or fallback. */
+  async encodeWithInputWriter(
+    sourceLength: number,
+    settings: OwnedVp8Settings,
+    writeInput: (destination: Uint8Array) => boolean | Promise<boolean>,
+    consumeFinalizedRawVp8: ConsumeFinalizedRawVp8,
+    transform?: OwnedVp8InputTransform
+  ): Promise<OwnedVp8Stats | null> {
+    if (this.busy) throw new OwnedVp8BusyError('Owned VP8 instance already has an active frame');
+    this.active();
+    if (this.frame === U32_MAX) throw new OwnedVp8AbiError('Owned VP8 frame ticket exhausted');
+    if (!Number.isInteger(sourceLength) || sourceLength <= 0 || sourceLength > U32_MAX)
+      throw new OwnedVp8InvalidInputError('Owned VP8 input length is invalid');
+    if (transform !== undefined && typeof this.currentApi().vp8_v2_transform_input !== 'function') {
+      return null;
+    }
+    this.busy = true;
+    const frame = ++this.frame;
+    const api = this.currentApi();
+    const leaseState: { current: 'none' | 'input' | 'output' } = { current: 'none' };
+    const taskStats = { yields: 0 };
+    const deadline = { at: performance.now() + TASK_BUDGET_MS, countdown: 16 };
+    try {
+      const frozen = { ...settings };
+      const record = await this.reserveInputLease(
+        api,
+        frozen,
+        sourceLength,
+        frame,
+        leaseState,
+        deadline,
+        taskStats
+      );
+      if (record.inputLength !== sourceLength || record.inputPointer === 0)
+        throw new OwnedVp8AbiError('Owned VP8 input lease does not match the request');
+      const destination = this.view(record.inputPointer, record.inputLength);
+      const inputBuffer = destination.buffer;
+      const written = await writeInput(destination);
+      if (api.memory.buffer !== inputBuffer)
+        throw new OwnedVp8AbiError('Owned VP8 memory grew during an input write');
+      if (!written) {
+        this.active();
+        const releaseStatus = api.vp8_v2_release_input(this.generation, frame);
+        if (releaseStatus === 0) leaseState.current = 'none';
+        this.status(releaseStatus, [0]);
+        this.observePhysicalCapacity(api);
+        return null;
+      }
+      this.active();
+      if (transform !== undefined) {
+        const status = api.vp8_v2_transform_input!(
+          this.generation,
+          frame,
+          transform.srcWidth,
+          transform.srcHeight,
+          transform.rotation,
+          transform.swapRb ? 1 : 0
+        );
+        this.status(status, [0]);
+        if (api.memory.buffer !== inputBuffer)
+          throw new OwnedVp8AbiError('Owned VP8 memory grew during an input transform');
+        this.observePhysicalCapacity(api);
+      }
+      return await this.runBeginAndEncode(
+        api,
+        frozen,
+        sourceLength,
+        frame,
+        leaseState,
+        deadline,
+        taskStats,
+        consumeFinalizedRawVp8
+      );
+    } catch (error) {
+      throw this.handleEncodeFailure(api, frame, leaseState, error);
+    } finally {
+      this.busy = false;
+      if (this.retired) this.dispose();
+    }
+  }
+
   /** Keep source bytes immutable and its backing buffer attached until this settles. */
   async encode(
     pixels: Uint8Array,
@@ -634,8 +921,7 @@ export class OwnedVp8Encoder {
     this.busy = true;
     const frame = ++this.frame;
     const api = this.currentApi();
-    let lease: 'none' | 'input' | 'output' = 'none';
-    let steps = 0;
+    const leaseState: { current: 'none' | 'input' | 'output' } = { current: 'none' };
     const taskStats = { yields: 0 };
     const deadline = { at: performance.now() + TASK_BUDGET_MS, countdown: 16 };
     try {
@@ -657,58 +943,15 @@ export class OwnedVp8Encoder {
         )
           throw new OwnedVp8InvalidInputError('Owned VP8 source backing changed during input copy');
       };
-      const values = [
-        ABI_VERSION,
-        frozen.width,
-        frozen.height,
-        frozen.stride,
-        frozen.layout,
-        frozen.quality,
+      const record = await this.reserveInputLease(
+        api,
+        frozen,
         sourceLength,
-        frozen.outputLimit,
-        this.generation,
         frame,
-        frozen.externalLiveBytes,
-        frozen.retainedOutputBytes,
-      ];
-      values.forEach((value, index) => fixedWord(value, `request word ${index}`));
-      const requestPointer = api.vp8_v2_request_ptr();
-      const words = new DataView(
-        this.checkedBuffer(requestPointer, REQUEST_BYTES),
-        requestPointer,
-        REQUEST_BYTES
+        leaseState,
+        deadline,
+        taskStats
       );
-      values.forEach((value, index) => words.setUint32(index * 4, value, true));
-      let admission = this.admit(this.status(api.vp8_v2_plan(), [0], true));
-      if (admission !== undefined) await admission;
-
-      let record: ResponseRecord;
-      if (typeof api.vp8_v2_reserve_all === 'function') {
-        this.active();
-        record = this.status(api.vp8_v2_reserve_all(this.generation, frame), [0]);
-        lease = 'input';
-        admission = this.admit(record);
-        if (admission !== undefined) await admission;
-      } else {
-        for (;;) {
-          this.active();
-          const code = api.vp8_v2_reserve_step(this.generation, frame);
-          if (code === WORKING) {
-            const pending = this.checkWorking(api);
-            if (pending !== false) await pending;
-            const pendingYield = this.yieldIfDue(deadline, taskStats, false);
-            if (pendingYield !== undefined) await pendingYield;
-            continue;
-          }
-          record = this.status(code, [0, WORKING]);
-          if (record.status === 0) lease = 'input';
-          admission = this.admit(record);
-          if (admission !== undefined) await admission;
-          if (record.status === 0) break;
-          const pendingYield = this.yieldIfDue(deadline, taskStats, false);
-          if (pendingYield !== undefined) await pendingYield;
-        }
-      }
       checkSource();
       if (record.inputLength !== sourceLength || record.inputPointer === 0)
         throw new OwnedVp8AbiError('Owned VP8 input lease does not match the request');
@@ -734,109 +977,18 @@ export class OwnedVp8Encoder {
       }
       this.active();
       checkSource();
-      record = this.status(api.vp8_v2_begin(this.generation, frame), [WORKING]);
-      lease = 'none';
-      admission = this.admit(record);
-      if (admission !== undefined) await admission;
-
-      const useStepBatch = typeof api.vp8_v2_step_batch === 'function';
-      const stepBatchSize = workerMode ? 256 : 64;
-      for (;;) {
-        this.active();
-        const code = useStepBatch
-          ? api.vp8_v2_step_batch!(this.generation, frame, stepBatchSize)
-          : api.vp8_v2_step(this.generation, frame);
-        steps +=
-          useStepBatch && typeof api.vp8_v2_last_batch_steps === 'function'
-            ? Math.max(1, api.vp8_v2_last_batch_steps())
-            : 1;
-        if (code === WORKING) {
-          const pending = this.checkWorking(api);
-          if (pending !== false) await pending;
-          if (!workerMode) {
-            const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
-            if (pendingYield !== undefined) await pendingYield;
-          }
-          continue;
-        }
-        record = this.status(code, [WORKING, OUTPUT_READY]);
-        if (record.status === OUTPUT_READY) lease = 'output';
-        admission = this.admit(record); // The output plan is reserved before the following step.
-        if (admission !== undefined) await admission;
-        if (record.status === OUTPUT_READY) break;
-        if (!workerMode) {
-          const pendingYield = this.yieldIfDue(deadline, taskStats, useStepBatch);
-          if (pendingYield !== undefined) await pendingYield;
-        }
-      }
-      if (
-        record.outputPointer === 0 ||
-        record.outputLength <= 10 ||
-        record.outputLength !== record.frameBytes ||
-        record.hostOutputCopyBytes !== record.outputLength
-      )
-        throw new OwnedVp8AbiError('Owned VP8 finalized output extent is invalid');
-      const rawVp8 = this.view(record.outputPointer, record.outputLength);
-      const tag = rawVp8[0]! | (rawVp8[1]! << 8) | (rawVp8[2]! << 16);
-      // ABI2 emits version-zero displayed keyframes with unscaled dimensions.
-      const width = rawVp8[6]! | (rawVp8[7]! << 8);
-      const height = rawVp8[8]! | (rawVp8[9]! << 8);
-      if (
-        (tag & 0x1f) !== 0x10 ||
-        tag >>> 5 === 0 ||
-        (tag >>> 5) + 10 >= rawVp8.byteLength ||
-        rawVp8[3] !== 0x9d ||
-        rawVp8[4] !== 0x01 ||
-        rawVp8[5] !== 0x2a ||
-        width !== frozen.width ||
-        height !== frozen.height
-      )
-        throw new OwnedVp8AbiError('Owned VP8 raw keyframe header or geometry is invalid');
-      this.active();
-      // Await the physical consumer. Abort/retire cannot release this WASM lease
-      // while the consumer still reads or copies its borrowed byte view.
-      await consumeFinalizedRawVp8(rawVp8);
-      this.active();
-      if (rawVp8.buffer !== api.memory.buffer)
-        throw new OwnedVp8AbiError('Owned VP8 memory grew while output was leased');
-      const releaseStatus = api.vp8_v2_release_output(this.generation, frame);
-      if (releaseStatus === 0) lease = 'none';
-      this.status(releaseStatus, [0]);
-      this.observePhysicalCapacity(api);
-      const stats: OwnedVp8Stats = {
+      return await this.runBeginAndEncode(
+        api,
+        frozen,
+        sourceLength,
         frame,
-        sourceCopyBytes: sourceLength,
-        finalizedVp8Bytes: record.outputLength,
-        hostOutputCopyReservedBytes: this.reservedHostCopy,
-        actualLinearCapacityBytes: api.memory.buffer.byteLength,
-        reservedLinearCapacityBytes: this.reservedLinear,
-        aggregateAdmittedBytes: record.aggregateBytes,
-        steps,
-        hostTaskYields: taskStats.yields,
-      };
-      return stats;
+        leaseState,
+        deadline,
+        taskStats,
+        consumeFinalizedRawVp8
+      );
     } catch (error) {
-      const failure = classifyFailure(error);
-      // All writes above are synchronous and the output consumer has settled.
-      // Do not race an in-flight consume Promise with cancellation cleanup.
-      try {
-        api.vp8_v2_abort(this.generation, frame);
-      } catch {
-        // Continue trying to release a lease after an abort trap.
-      }
-      try {
-        if (lease === 'input') api.vp8_v2_release_input(this.generation, frame);
-        if (lease === 'output') api.vp8_v2_release_output(this.generation, frame);
-      } catch {
-        // No physical write remains pending; the instance is retired below.
-      }
-      try {
-        this.observePhysicalCapacity(api);
-      } catch {
-        // Preserve the original error after attempting physical release.
-      }
-      this.retired = true;
-      throw failure;
+      throw this.handleEncodeFailure(api, frame, leaseState, error);
     } finally {
       this.busy = false;
       if (this.retired) this.dispose();

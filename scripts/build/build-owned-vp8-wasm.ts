@@ -65,6 +65,7 @@ const requiredExports = [
   'vp8_v2_last_batch_steps',
   'vp8_v2_abort',
   'vp8_v2_release_input',
+  'vp8_v2_transform_input',
   'vp8_v2_release_output',
   'vp8_v2_retire',
 ] as const;

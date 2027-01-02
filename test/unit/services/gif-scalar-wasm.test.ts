@@ -667,11 +667,20 @@ describe('conversion-owned WASM glue', () => {
       displayWidth: 2,
       displayHeight: 2,
       allocationSize: () => 16,
-      copyTo(destination: AllowSharedBufferSource) {
+      copyTo(destination: AllowSharedBufferSource, opts?: VideoFrameCopyToOptions) {
         if (!(destination instanceof Uint8Array)) throw Error('Expected a byte view');
         return new Promise<PlaneLayout[]>((resolve) => {
           complete = () => {
-            destination.set(original);
+            if (opts?.format === 'BGRA' || opts?.format === 'BGRX') {
+              for (let i = 0; i < original.length; i += 4) {
+                destination[i] = original[i + 2]!;
+                destination[i + 1] = original[i + 1]!;
+                destination[i + 2] = original[i]!;
+                destination[i + 3] = original[i + 3]!;
+              }
+            } else {
+              destination.set(original);
+            }
             resolve([{ offset: 0, stride: 8 }]);
           };
         });
@@ -1173,5 +1182,307 @@ describe('conversion-owned WASM glue', () => {
         Promise.reject(new GifScalarLoadError('boom'))
       )
     ).rejects.toBeInstanceOf(GifScalarLoadError);
+  });
+
+  it('prepare_bgrx matches prepare_rgba bit-for-bit across strengths and locks BGRX native fallback', async () => {
+    const freshWasmBytes = readFileSync(
+      new URL('../../../src/services/gif-scalar-quantizer.wasm', import.meta.url)
+    );
+    const width = 13;
+    const height = 9;
+    const len = width * height * 4;
+    const bgrx = new Uint8Array(len);
+    for (let i = 0; i < width * height; i++) {
+      const r = (i * 37 + 13) & 255;
+      const g = (i * 73 + 41) & 255;
+      const b = (i * 19 + 199) & 255;
+      const x = (i * 11 + 7) & 255;
+      bgrx.set([b, g, r, x], i * 4);
+    }
+
+    for (const strength of [0, 8, 12, 255]) {
+      for (const testWidth of [1, 3, 4, 5, 7, 8, 9, 13, 16, 17]) {
+        const testLen = testWidth * height * 4;
+        const rIn = new Uint8Array(testLen);
+        const bIn = new Uint8Array(testLen);
+        for (let i = 0; i < testWidth * height; i++) {
+          const r = (i * 37 + 13) & 255;
+          const g = (i * 73 + 41) & 255;
+          const b = (i * 19 + 199) & 255;
+          const x = (i * 11 + 7) & 255;
+          rIn.set([r, g, b, x], i * 4);
+          bIn.set([b, g, r, x], i * 4);
+        }
+        const a = new WebAssembly.Instance(new WebAssembly.Module(freshWasmBytes), {}).exports as {
+          memory: WebAssembly.Memory;
+          input_ptr(): number;
+          reserve_input(l: number): number;
+          prepare_rgba(l: number, w: number, h: number, s: number): number;
+          prepare_bgrx(l: number, w: number, h: number, s: number): number;
+        };
+        const b = new WebAssembly.Instance(new WebAssembly.Module(freshWasmBytes), {})
+          .exports as typeof a;
+        expect(a.reserve_input(testLen)).toBe(0);
+        expect(b.reserve_input(testLen)).toBe(0);
+        new Uint8Array(a.memory.buffer, a.input_ptr(), testLen).set(rIn);
+        new Uint8Array(b.memory.buffer, b.input_ptr(), testLen).set(bIn);
+        expect(a.prepare_rgba(testLen, testWidth, height, strength)).toBe(0);
+        expect(b.prepare_bgrx(testLen, testWidth, height, strength)).toBe(0);
+        expect(new Uint8Array(b.memory.buffer, b.input_ptr(), testLen)).toEqual(
+          new Uint8Array(a.memory.buffer, a.input_ptr(), testLen)
+        );
+      }
+    }
+
+    // Native readback prefers BGRA, falls back BGRA -> BGRX -> RGBX, and locks the winning format.
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response(freshWasmBytes, { headers: { 'content-type': 'application/wasm' } })
+    );
+    const recorded: Array<{ ms: number; format: string }> = [];
+    const q = await createGifScalarQuantizer(
+      () => {},
+      () => {},
+      undefined,
+      (ms, format) => {
+        recorded.push({ ms, format });
+      }
+    );
+    expect(q.enableRetained(width * height)).toBe(true);
+    const attemptedFormats: string[] = [];
+    const frame = {
+      displayWidth: width,
+      displayHeight: height,
+      allocationSize: () => len,
+      copyTo: vi.fn(async (dest: AllowSharedBufferSource, opts?: VideoFrameCopyToOptions) => {
+        const format = String(opts?.format);
+        attemptedFormats.push(format);
+        if (format === 'BGRA') throw new DOMException('no BGRA', 'NotSupportedError');
+        (dest as Uint8Array).set(bgrx);
+        return [{ offset: 0, stride: width * 4 }];
+      }),
+    };
+    const first = await q.prepareNative!(frame, width, height, 8);
+    expect(first).not.toBeNull();
+    expect(attemptedFormats).toEqual(['BGRA', 'BGRX']);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]!.format).toBe('BGRX');
+    const c1 = q.quantizePreparedRetained(32);
+    const h1 = q.mapRetained(first!, c1);
+    q.releaseRetained(h1);
+
+    attemptedFormats.length = 0;
+    const second = await q.prepareNative!(frame, width, height, 8);
+    expect(second).not.toBeNull();
+    expect(attemptedFormats).toEqual(['BGRX']);
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1]!.format).toBe('BGRX');
+  });
+
+  it('prepare_scaled_rotated matches reference box2x, bilinear, and 90/180/270 rotations and works via prepareNativeTransform', async () => {
+    const freshWasmBytes = readFileSync(
+      new URL('../../../src/services/gif-scalar-quantizer.wasm', import.meta.url)
+    );
+    const makeExports = () => {
+      const exports = new WebAssembly.Instance(new WebAssembly.Module(freshWasmBytes), {})
+        .exports as {
+        memory: WebAssembly.Memory;
+        input_ptr(): number;
+        reserve_input(l: number): number;
+        prepare_scaled_rotated(
+          srcOffset: number,
+          srcW: number,
+          srcH: number,
+          dstW: number,
+          dstH: number,
+          rotation: number,
+          swapRb: number,
+          strength: number
+        ): number;
+      };
+      return exports;
+    };
+    const ensureMem = (ex: ReturnType<typeof makeExports>, end: number) => {
+      if (end > ex.memory.buffer.byteLength) {
+        ex.memory.grow(Math.ceil((end - ex.memory.buffer.byteLength) / 65536));
+      }
+    };
+    const makeBgrx = (w: number, h: number) => {
+      const buf = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const r = (x * 19 + y * 37 + 5) & 255;
+          const g = (x * 11 + y * 53 + 17) & 255;
+          const b = (x * 29 + y * 13 + 91) & 255;
+          buf[i] = b;
+          buf[i + 1] = g;
+          buf[i + 2] = r;
+          buf[i + 3] = 200;
+        }
+      }
+      return buf;
+    };
+
+    // 1. Exact 2x2 box downscale in-place (18x12 -> 9x6, exercises both SIMD and scalar tail).
+    {
+      const srcW = 18;
+      const srcH = 12;
+      const dstW = 9;
+      const dstH = 6;
+      const src = makeBgrx(srcW, srcH);
+      const ex = makeExports();
+      const inputPtr = ex.input_ptr();
+      ensureMem(ex, inputPtr + src.byteLength);
+      expect(ex.reserve_input(dstW * dstH * 4)).toBe(0);
+      new Uint8Array(ex.memory.buffer, inputPtr, src.byteLength).set(src);
+      expect(ex.prepare_scaled_rotated(inputPtr, srcW, srcH, dstW, dstH, 0, 1, 0)).toBe(0);
+      const out = new Uint8Array(ex.memory.buffer, inputPtr, dstW * dstH * 4);
+      for (let dy = 0; dy < dstH; dy++) {
+        for (let dx = 0; dx < dstW; dx++) {
+          const avg = (ch: number) => {
+            const p00 = src[(dy * 2 * srcW + dx * 2) * 4 + ch]!;
+            const p01 = src[(dy * 2 * srcW + dx * 2 + 1) * 4 + ch]!;
+            const p10 = src[((dy * 2 + 1) * srcW + dx * 2) * 4 + ch]!;
+            const p11 = src[((dy * 2 + 1) * srcW + dx * 2 + 1) * 4 + ch]!;
+            return (p00 + p01 + p10 + p11 + 2) >> 2;
+          };
+          const oi = (dy * dstW + dx) * 4;
+          expect([out[oi], out[oi + 1], out[oi + 2], out[oi + 3]]).toEqual([
+            avg(2),
+            avg(1),
+            avg(0),
+            255,
+          ]);
+        }
+      }
+    }
+
+    // 2. General bilinear downscale in-place (15x9 -> 10x6).
+    {
+      const srcW = 15;
+      const srcH = 9;
+      const dstW = 10;
+      const dstH = 6;
+      const src = makeBgrx(srcW, srcH);
+      const ex = makeExports();
+      const inputPtr = ex.input_ptr();
+      ensureMem(ex, inputPtr + src.byteLength);
+      expect(ex.reserve_input(dstW * dstH * 4)).toBe(0);
+      new Uint8Array(ex.memory.buffer, inputPtr, src.byteLength).set(src);
+      expect(ex.prepare_scaled_rotated(inputPtr, srcW, srcH, dstW, dstH, 0, 1, 0)).toBe(0);
+      const out = new Uint8Array(ex.memory.buffer, inputPtr, dstW * dstH * 4);
+      for (let dy = 0; dy < dstH; dy++) {
+        const yQ8 = Math.max(
+          0,
+          Math.min((srcH - 1) * 256, Math.floor(((2 * dy + 1) * srcH * 256) / (2 * dstH)) - 128)
+        );
+        const sy0 = yQ8 >> 8;
+        const sy1 = Math.min(srcH - 1, sy0 + 1);
+        const wy = yQ8 & 255;
+        for (let dx = 0; dx < dstW; dx++) {
+          const xQ8 = Math.max(
+            0,
+            Math.min((srcW - 1) * 256, Math.floor(((2 * dx + 1) * srcW * 256) / (2 * dstW)) - 128)
+          );
+          const sx0 = xQ8 >> 8;
+          const sx1 = Math.min(srcW - 1, sx0 + 1);
+          const wx = xQ8 & 255;
+          const interp = (ch: number) => {
+            const w00 = (256 - wx) * (256 - wy);
+            const w01 = wx * (256 - wy);
+            const w10 = (256 - wx) * wy;
+            const w11 = wx * wy;
+            const c00 = src[(sy0 * srcW + sx0) * 4 + ch]!;
+            const c01 = src[(sy0 * srcW + sx1) * 4 + ch]!;
+            const c10 = src[(sy1 * srcW + sx0) * 4 + ch]!;
+            const c11 = src[(sy1 * srcW + sx1) * 4 + ch]!;
+            return (w00 * c00 + w01 * c01 + w10 * c10 + w11 * c11 + 32768) >> 16;
+          };
+          const oi = (dy * dstW + dx) * 4;
+          expect([out[oi], out[oi + 1], out[oi + 2], out[oi + 3]]).toEqual([
+            interp(2),
+            interp(1),
+            interp(0),
+            255,
+          ]);
+        }
+      }
+    }
+
+    // 3. Exact 90/180/270 rotations (12x8) matching Canvas coordinate transforms.
+    for (const rot of [90, 180, 270] as const) {
+      const srcW = 12;
+      const srcH = 8;
+      const dstW = rot === 180 ? srcW : srcH;
+      const dstH = rot === 180 ? srcH : srcW;
+      const src = makeBgrx(srcW, srcH);
+      const ex = makeExports();
+      const inputPtr = ex.input_ptr();
+      const dstLen = dstW * dstH * 4;
+      const srcOffset = (inputPtr + dstLen + 15) & ~15;
+      ensureMem(ex, srcOffset + src.byteLength);
+      expect(ex.reserve_input(dstLen)).toBe(0);
+      new Uint8Array(ex.memory.buffer, srcOffset, src.byteLength).set(src);
+      expect(ex.prepare_scaled_rotated(srcOffset, srcW, srcH, dstW, dstH, rot, 1, 0)).toBe(0);
+      const out = new Uint8Array(ex.memory.buffer, inputPtr, dstLen);
+      for (let sy = 0; sy < srcH; sy++) {
+        for (let sx = 0; sx < srcW; sx++) {
+          const dx = rot === 90 ? srcH - 1 - sy : rot === 180 ? srcW - 1 - sx : sy;
+          const dy = rot === 90 ? sx : rot === 180 ? srcH - 1 - sy : srcW - 1 - sx;
+          const si = (sy * srcW + sx) * 4;
+          const di = (dy * dstW + dx) * 4;
+          expect([out[di], out[di + 1], out[di + 2], out[di + 3]]).toEqual([
+            src[si + 2],
+            src[si + 1],
+            src[si],
+            255,
+          ]);
+        }
+      }
+    }
+
+    // 4. Reject upscale, overlap, and invalid rotation.
+    {
+      const ex = makeExports();
+      const inputPtr = ex.input_ptr();
+      expect(ex.reserve_input(8 * 8 * 4)).toBe(0);
+      expect(ex.prepare_scaled_rotated(inputPtr, 4, 4, 8, 8, 0, 0, 0)).toBe(-1);
+      expect(ex.prepare_scaled_rotated(inputPtr, 8, 8, 8, 8, 90, 0, 0)).toBe(-1);
+      expect(ex.prepare_scaled_rotated(inputPtr, 8, 8, 8, 8, 45, 0, 0)).toBe(-1);
+    }
+
+    // 5. prepareNativeTransform end-to-end with stubbed VideoFrame (BGRA -> 90deg + 0.5x).
+    {
+      vi.stubGlobal(
+        'fetch',
+        async () =>
+          new Response(freshWasmBytes, { headers: { 'content-type': 'application/wasm' } })
+      );
+      const q = await createGifScalarQuantizer(
+        () => {},
+        () => {}
+      );
+      const srcW = 16;
+      const srcH = 12;
+      const src = makeBgrx(srcW, srcH);
+      const dstW = 6;
+      const dstH = 8;
+      const frame = {
+        displayWidth: srcW,
+        displayHeight: srcH,
+        allocationSize: () => src.byteLength,
+        copyTo: vi.fn(async (dest: AllowSharedBufferSource) => {
+          (dest as Uint8Array).set(src);
+          return [{ offset: 0, stride: srcW * 4 }];
+        }),
+      };
+      const out = await q.prepareNativeTransform!(frame, dstW, dstH, 90, 8, true);
+      expect(out).not.toBeNull();
+      expect(out!.byteLength).toBe(dstW * dstH * 4);
+      const encoded = q.encodeWorkerPrepared!(32, 0);
+      expect(encoded).not.toBeNull();
+      expect(encoded!.indexed.byteLength).toBe(dstW * dstH);
+    }
   });
 });

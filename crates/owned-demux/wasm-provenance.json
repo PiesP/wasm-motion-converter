@@ -28,7 +28,7 @@
     "crates/owned-demux/src/snapshot.rs": "c001ca49568bc65724d57edacf53428dd015b0672a0758ccbd73400dd7721658",
     "crates/owned-demux/src/ts.rs": "bd3753291822d54dbb6a7bf2bebae33d39ad1f558ae738efcf104e643062842a",
     "scripts/build/build-owned-demux-wasm.ts": "1dd38ea5ac6abb3b932178e3878f6a257f0694458d0225c82319d481ab1c2945",
-    "scripts/build/build-gif-scalar-wasm.ts": "6a68ab5bbaad8376b17d0d2d4f2203e937d94798b0e455ee93b072472aa8372d"
+    "scripts/build/build-gif-scalar-wasm.ts": "858a33711e607d336eea2b48a3634a21a47c94e1e0b667cd8adfab646de17b38"
   },
   "artifact": {
     "sha256": "9e00fd16ea64ea81d96024b1b8a1c0af309283b3101c458e689aaf55af371c1e",

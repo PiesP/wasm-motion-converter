@@ -251,8 +251,7 @@ pub extern "C" fn retained_result_ptr() -> u32 {
 // Apply the locked JS 8x8 Bayer threshold after the host has made its one
 // admitted RGBA copy. Signed integer division truncates toward zero, matching
 // the Int8 LUT's `(value * strength / 64) | 0` for every supported strength.
-#[no_mangle]
-pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength: u32) -> i32 {
+fn prepare_input(input_len: u32, width: u32, height: u32, strength: u32, swap_rb: bool) -> i32 {
     if input_len == 0
         || input_len as usize > isize::MAX as usize
         || width == 0
@@ -281,11 +280,740 @@ pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength
     // No input borrow survives this synchronous ABI call.
     let rgba =
         unsafe { core::slice::from_raw_parts_mut(input_start() as *mut u8, input_len as usize) };
-    if strength != 0 {
+    if swap_rb {
+        prepare_bgrx_pixels(rgba, width as usize, strength);
+    } else if strength != 0 {
         apply_bayer_dither(rgba, width as usize, strength);
     }
     state.input_prepared = true;
     0
+}
+
+#[no_mangle]
+pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength: u32) -> i32 {
+    prepare_input(input_len, width, height, strength, false)
+}
+
+#[no_mangle]
+pub extern "C" fn prepare_bgrx(input_len: u32, width: u32, height: u32, strength: u32) -> i32 {
+    prepare_input(input_len, width, height, strength, true)
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn prepare_scaled_rotated(
+    src_offset: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    rotation: u32,
+    swap_rb: u32,
+    strength: u32,
+) -> i32 {
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || !matches!(rotation, 0 | 90 | 180 | 270)
+        || swap_rb > 1
+        || strength > 255
+        || (src_offset & 3) != 0
+    {
+        return -1;
+    }
+    let (rot_src_w, rot_src_h) = if rotation == 90 || rotation == 270 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    if dst_w > rot_src_w || dst_h > rot_src_h {
+        return -1;
+    }
+    let Some(src_pixels) = src_w.checked_mul(src_h) else {
+        return -1;
+    };
+    let Some(src_len_u32) = src_pixels.checked_mul(4) else {
+        return -1;
+    };
+    let Some(dst_pixels) = dst_w.checked_mul(dst_h) else {
+        return -1;
+    };
+    let Some(dst_len_u32) = dst_pixels.checked_mul(4) else {
+        return -1;
+    };
+    let (src_len, dst_len) = (src_len_u32 as usize, dst_len_u32 as usize);
+    if src_len > isize::MAX as usize || dst_len > isize::MAX as usize {
+        return -1;
+    }
+    let state = unsafe { &mut *STATE.0.get() };
+    if state.reserved_input_len != dst_len_u32 || state.input_was_mapped || state.input_prepared {
+        return -1;
+    }
+    let dst_start = input_start();
+    let Some(dst_end) = dst_start.checked_add(dst_len) else {
+        return -1;
+    };
+    let src_start = src_offset as usize;
+    let Some(src_end) = src_start.checked_add(src_len) else {
+        return -1;
+    };
+    let in_place = src_start == dst_start;
+    if in_place {
+        if rotation != 0 || dst_w > src_w || dst_h > src_h {
+            return -1;
+        }
+    } else {
+        let min_src = if state.retained_enabled {
+            let Some(ret_end) = retained_end(dst_len_u32) else {
+                return -1;
+            };
+            ret_end
+        } else {
+            dst_end
+        };
+        if src_start < min_src {
+            return -1;
+        }
+    }
+    let mem_bytes = memory_size::<0>() * PAGE_BYTES;
+    if dst_end > mem_bytes || src_end > mem_bytes {
+        return -2;
+    }
+
+    let swap = swap_rb == 1;
+    if in_place {
+        // SAFETY: `in_place` guarantees dst_len <= src_len and both lie within
+        // linear memory starting at input_start(), disjoint from static State.
+        let buf = unsafe { core::slice::from_raw_parts_mut(dst_start as *mut u8, src_len) };
+        if dst_w == src_w && dst_h == src_h {
+            if swap {
+                prepare_bgrx_pixels(buf, dst_w as usize, strength);
+            } else {
+                for px in buf.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+                if strength != 0 {
+                    apply_bayer_dither(buf, dst_w as usize, strength);
+                }
+            }
+        } else {
+            downscale_in_place(
+                buf,
+                src_w as usize,
+                src_h as usize,
+                dst_w as usize,
+                dst_h as usize,
+                swap,
+            );
+            if strength != 0 {
+                apply_bayer_dither(&mut buf[..dst_len], dst_w as usize, strength);
+            }
+        }
+    } else {
+        // SAFETY: src and dst ranges are strictly disjoint and within linear memory.
+        let src_buf = unsafe { core::slice::from_raw_parts_mut(src_start as *mut u8, src_len) };
+        let dst_buf = unsafe { core::slice::from_raw_parts_mut(dst_start as *mut u8, dst_len) };
+        if rotation == 0 {
+            if dst_w == src_w && dst_h == src_h {
+                copy_opaque_rgba(src_buf, dst_buf, swap);
+            } else {
+                downscale_to(
+                    src_buf,
+                    src_w as usize,
+                    src_h as usize,
+                    dst_buf,
+                    dst_w as usize,
+                    dst_h as usize,
+                    swap,
+                );
+            }
+        } else {
+            let (mid_w, mid_h) = if rotation == 90 || rotation == 270 {
+                (dst_h as usize, dst_w as usize)
+            } else {
+                (dst_w as usize, dst_h as usize)
+            };
+            let (rot_src, rot_swap) = if mid_w != src_w as usize || mid_h != src_h as usize {
+                downscale_in_place(src_buf, src_w as usize, src_h as usize, mid_w, mid_h, swap);
+                (&src_buf[..mid_w * mid_h * 4], false)
+            } else {
+                (&src_buf[..src_len], swap)
+            };
+            rotate_opaque_rgba(rot_src, mid_w, mid_h, dst_buf, rotation, rot_swap);
+        }
+        if strength != 0 {
+            apply_bayer_dither(dst_buf, dst_w as usize, strength);
+        }
+    }
+
+    state.input_prepared = true;
+    0
+}
+
+#[inline(always)]
+fn load_opaque_u32(px: &[u8], swap_rb: bool) -> u32 {
+    if swap_rb {
+        u32::from_le_bytes([px[2], px[1], px[0], 255])
+    } else {
+        u32::from_le_bytes([px[0], px[1], px[2], 255])
+    }
+}
+
+fn copy_opaque_rgba(src: &[u8], dst: &mut [u8], swap_rb: bool) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        let word = load_opaque_u32(s, swap_rb).to_le_bytes();
+        d.copy_from_slice(&word);
+    }
+}
+
+fn downscale_in_place(
+    buf: &mut [u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    swap_rb: bool,
+) {
+    if src_w == dst_w * 2 && src_h == dst_h * 2 {
+        box2x_in_place(buf, src_w, dst_w, dst_h, swap_rb);
+    } else {
+        bilinear_in_place(buf, src_w, src_h, dst_w, dst_h, swap_rb);
+    }
+}
+
+fn downscale_to(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    swap_rb: bool,
+) {
+    if src_w == dst_w * 2 && src_h == dst_h * 2 {
+        box2x_to(src, src_w, dst, dst_w, dst_h, swap_rb);
+    } else {
+        bilinear_to(src, src_w, src_h, dst, dst_w, dst_h, swap_rb);
+    }
+}
+
+#[cfg(target_feature = "simd128")]
+#[inline(always)]
+unsafe fn box2x_4px_simd(
+    r0: *const u8,
+    r1: *const u8,
+    dst: *mut u8,
+    swap_rb: bool,
+    swap_mask: core::arch::wasm32::v128,
+    alpha_mask: core::arch::wasm32::v128,
+    two: core::arch::wasm32::v128,
+) {
+    use core::arch::wasm32::{
+        i32x4_shuffle, u16x8_add, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_shr,
+        u8x16_narrow_i16x8, u8x16_swizzle, v128_load, v128_or, v128_store,
+    };
+    let mut a0 = v128_load(r0.cast());
+    let mut a1 = v128_load(r0.add(16).cast());
+    let mut b0 = v128_load(r1.cast());
+    let mut b1 = v128_load(r1.add(16).cast());
+    if swap_rb {
+        a0 = u8x16_swizzle(a0, swap_mask);
+        a1 = u8x16_swizzle(a1, swap_mask);
+        b0 = u8x16_swizzle(b0, swap_mask);
+        b1 = u8x16_swizzle(b1, swap_mask);
+    }
+    let ae = i32x4_shuffle::<0, 2, 4, 6>(a0, a1);
+    let ao = i32x4_shuffle::<1, 3, 5, 7>(a0, a1);
+    let be = i32x4_shuffle::<0, 2, 4, 6>(b0, b1);
+    let bo = i32x4_shuffle::<1, 3, 5, 7>(b0, b1);
+
+    let lo = u16x8_shr(
+        u16x8_add(
+            u16x8_add(
+                u16x8_add(u16x8_extend_low_u8x16(ae), u16x8_extend_low_u8x16(ao)),
+                u16x8_add(u16x8_extend_low_u8x16(be), u16x8_extend_low_u8x16(bo)),
+            ),
+            two,
+        ),
+        2,
+    );
+    let hi = u16x8_shr(
+        u16x8_add(
+            u16x8_add(
+                u16x8_add(u16x8_extend_high_u8x16(ae), u16x8_extend_high_u8x16(ao)),
+                u16x8_add(u16x8_extend_high_u8x16(be), u16x8_extend_high_u8x16(bo)),
+            ),
+            two,
+        ),
+        2,
+    );
+    v128_store(dst.cast(), v128_or(u8x16_narrow_i16x8(lo, hi), alpha_mask));
+}
+
+#[inline(always)]
+unsafe fn box2x_1px_scalar(r0: *const u8, r1: *const u8, dst: *mut u8, swap_rb: bool) {
+    let (c0, c2) = if swap_rb { (2, 0) } else { (0, 2) };
+    let avg = |ch: usize| -> u8 {
+        ((u16::from(*r0.add(ch))
+            + u16::from(*r0.add(4 + ch))
+            + u16::from(*r1.add(ch))
+            + u16::from(*r1.add(4 + ch))
+            + 2)
+            >> 2) as u8
+    };
+    let r = avg(c0);
+    let g = avg(1);
+    let b = avg(c2);
+    *dst = r;
+    *dst.add(1) = g;
+    *dst.add(2) = b;
+    *dst.add(3) = 255;
+}
+
+fn box2x_in_place(buf: &mut [u8], src_w: usize, dst_w: usize, dst_h: usize, swap_rb: bool) {
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    let base = buf.as_mut_ptr();
+    #[cfg(target_feature = "simd128")]
+    let (swap_mask, alpha_mask, two) = {
+        use core::arch::wasm32::{i8x16, u16x8_splat, u32x4_splat};
+        (
+            i8x16(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15),
+            u32x4_splat(0xff00_0000),
+            u16x8_splat(2),
+        )
+    };
+    for dy in 0..dst_h {
+        // SAFETY: `dy * dst_stride + dx * 4 <= dy * 2 * src_stride + dx * 8`
+        // for every row/pixel; row-major order reads strictly ahead of writes.
+        unsafe {
+            let r0 = base.add((dy * 2) * src_stride);
+            let r1 = r0.add(src_stride);
+            let out_row = base.add(dy * dst_stride);
+            let mut dx = 0usize;
+            #[cfg(target_feature = "simd128")]
+            while dx + 4 <= dst_w {
+                box2x_4px_simd(
+                    r0.add(dx * 8),
+                    r1.add(dx * 8),
+                    out_row.add(dx * 4),
+                    swap_rb,
+                    swap_mask,
+                    alpha_mask,
+                    two,
+                );
+                dx += 4;
+            }
+            while dx < dst_w {
+                box2x_1px_scalar(r0.add(dx * 8), r1.add(dx * 8), out_row.add(dx * 4), swap_rb);
+                dx += 1;
+            }
+        }
+    }
+}
+
+fn box2x_to(src: &[u8], src_w: usize, dst: &mut [u8], dst_w: usize, dst_h: usize, swap_rb: bool) {
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    #[cfg(target_feature = "simd128")]
+    let (swap_mask, alpha_mask, two) = {
+        use core::arch::wasm32::{i8x16, u16x8_splat, u32x4_splat};
+        (
+            i8x16(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15),
+            u32x4_splat(0xff00_0000),
+            u16x8_splat(2),
+        )
+    };
+    for dy in 0..dst_h {
+        // SAFETY: caller guarantees `src` and `dst` are disjoint and hold full planes.
+        unsafe {
+            let r0 = src_ptr.add((dy * 2) * src_stride);
+            let r1 = r0.add(src_stride);
+            let out_row = dst_ptr.add(dy * dst_stride);
+            let mut dx = 0usize;
+            #[cfg(target_feature = "simd128")]
+            while dx + 4 <= dst_w {
+                box2x_4px_simd(
+                    r0.add(dx * 8),
+                    r1.add(dx * 8),
+                    out_row.add(dx * 4),
+                    swap_rb,
+                    swap_mask,
+                    alpha_mask,
+                    two,
+                );
+                dx += 4;
+            }
+            while dx < dst_w {
+                box2x_1px_scalar(r0.add(dx * 8), r1.add(dx * 8), out_row.add(dx * 4), swap_rb);
+                dx += 1;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn bilinear_pixel(
+    r0: *const u8,
+    r1: *const u8,
+    sx0: usize,
+    sx1: usize,
+    wx: u32,
+    wy: u32,
+    out: *mut u8,
+    swap_rb: bool,
+) {
+    let iwx = 256 - wx;
+    let iwy = 256 - wy;
+    let w00 = iwx * iwy;
+    let w01 = wx * iwy;
+    let w10 = iwx * wy;
+    let w11 = wx * wy;
+    let p00 = r0.add(sx0 * 4);
+    let p01 = r0.add(sx1 * 4);
+    let p10 = r1.add(sx0 * 4);
+    let p11 = r1.add(sx1 * 4);
+    let (c0, c2) = if swap_rb { (2, 0) } else { (0, 2) };
+    let interp = |ch: usize| -> u8 {
+        ((w00 * u32::from(*p00.add(ch))
+            + w01 * u32::from(*p01.add(ch))
+            + w10 * u32::from(*p10.add(ch))
+            + w11 * u32::from(*p11.add(ch))
+            + 32_768)
+            >> 16) as u8
+    };
+    let r = interp(c0);
+    let g = interp(1);
+    let b = interp(c2);
+    *out = r;
+    *out.add(1) = g;
+    *out.add(2) = b;
+    *out.add(3) = 255;
+}
+
+fn bilinear_in_place(
+    buf: &mut [u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    swap_rb: bool,
+) {
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    let max_x = ((src_w - 1) * 256) as i64;
+    let max_y = ((src_h - 1) * 256) as i64;
+    let y_step_num = (src_h as u64) * 256;
+    let x_step_num = (src_w as u64) * 256;
+    let y_step_q = y_step_num / (dst_h as u64);
+    let y_step_r = y_step_num % (dst_h as u64);
+    let x_step_q = x_step_num / (dst_w as u64);
+    let x_step_r = x_step_num % (dst_w as u64);
+    let base = buf.as_mut_ptr();
+
+    let mut y_q = ((src_h as u64) * 128) / (dst_h as u64);
+    let mut y_r = ((src_h as u64) * 128) % (dst_h as u64);
+    for dy in 0..dst_h {
+        let y_q8 = (y_q as i64 - 128).clamp(0, max_y) as usize;
+        let sy0 = y_q8 >> 8;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let wy = (y_q8 & 255) as u32;
+        let mut x_q = ((src_w as u64) * 128) / (dst_w as u64);
+        let mut x_r = ((src_w as u64) * 128) % (dst_w as u64);
+        // SAFETY: For dst <= src, centered sampling yields sy0 >= dy and sx0 >= dx,
+        // so row-major writes never clobber any still-needed source pixel.
+        unsafe {
+            let r0 = base.add(sy0 * src_stride);
+            let r1 = base.add(sy1 * src_stride);
+            let out_row = base.add(dy * dst_stride);
+            for dx in 0..dst_w {
+                let x_q8 = (x_q as i64 - 128).clamp(0, max_x) as usize;
+                let sx0 = x_q8 >> 8;
+                let sx1 = (sx0 + 1).min(src_w - 1);
+                let wx = (x_q8 & 255) as u32;
+                bilinear_pixel(r0, r1, sx0, sx1, wx, wy, out_row.add(dx * 4), swap_rb);
+                x_q += x_step_q;
+                x_r += x_step_r;
+                if x_r >= dst_w as u64 {
+                    x_r -= dst_w as u64;
+                    x_q += 1;
+                }
+            }
+        }
+        y_q += y_step_q;
+        y_r += y_step_r;
+        if y_r >= dst_h as u64 {
+            y_r -= dst_h as u64;
+            y_q += 1;
+        }
+    }
+}
+
+fn bilinear_to(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    swap_rb: bool,
+) {
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    let max_x = ((src_w - 1) * 256) as i64;
+    let max_y = ((src_h - 1) * 256) as i64;
+    let y_step_num = (src_h as u64) * 256;
+    let x_step_num = (src_w as u64) * 256;
+    let y_step_q = y_step_num / (dst_h as u64);
+    let y_step_r = y_step_num % (dst_h as u64);
+    let x_step_q = x_step_num / (dst_w as u64);
+    let x_step_r = x_step_num % (dst_w as u64);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    let mut y_q = ((src_h as u64) * 128) / (dst_h as u64);
+    let mut y_r = ((src_h as u64) * 128) % (dst_h as u64);
+    for dy in 0..dst_h {
+        let y_q8 = (y_q as i64 - 128).clamp(0, max_y) as usize;
+        let sy0 = y_q8 >> 8;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let wy = (y_q8 & 255) as u32;
+        let mut x_q = ((src_w as u64) * 128) / (dst_w as u64);
+        let mut x_r = ((src_w as u64) * 128) % (dst_w as u64);
+        // SAFETY: caller guarantees `src` and `dst` are disjoint and hold full planes.
+        unsafe {
+            let r0 = src_ptr.add(sy0 * src_stride);
+            let r1 = src_ptr.add(sy1 * src_stride);
+            let out_row = dst_ptr.add(dy * dst_stride);
+            for dx in 0..dst_w {
+                let x_q8 = (x_q as i64 - 128).clamp(0, max_x) as usize;
+                let sx0 = x_q8 >> 8;
+                let sx1 = (sx0 + 1).min(src_w - 1);
+                let wx = (x_q8 & 255) as u32;
+                bilinear_pixel(r0, r1, sx0, sx1, wx, wy, out_row.add(dx * 4), swap_rb);
+                x_q += x_step_q;
+                x_r += x_step_r;
+                if x_r >= dst_w as u64 {
+                    x_r -= dst_w as u64;
+                    x_q += 1;
+                }
+            }
+        }
+        y_q += y_step_q;
+        y_r += y_step_r;
+        if y_r >= dst_h as u64 {
+            y_r -= dst_h as u64;
+            y_q += 1;
+        }
+    }
+}
+
+fn rotate_opaque_rgba(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    rotation: u32,
+    swap_rb: bool,
+) {
+    let src_px = src.as_chunks::<4>().0;
+    let dst_px = dst.as_chunks_mut::<4>().0;
+    match rotation {
+        180 => {
+            let total = src_w * src_h;
+            for i in 0..total {
+                let word = load_opaque_u32(&src_px[i], swap_rb).to_le_bytes();
+                dst_px[total - 1 - i].copy_from_slice(&word);
+            }
+        }
+        90 => {
+            const TILE: usize = 16;
+            let dst_w = src_h;
+            let mut tile = [[0u8; 4]; TILE * TILE];
+            for by in (0..src_h).step_by(TILE) {
+                let th = (src_h - by).min(TILE);
+                for bx in (0..src_w).step_by(TILE) {
+                    let tw = (src_w - bx).min(TILE);
+                    for ty in 0..th {
+                        let srow = (by + ty) * src_w + bx;
+                        for tx in 0..tw {
+                            tile[tx * TILE + (th - 1 - ty)] =
+                                load_opaque_u32(&src_px[srow + tx], swap_rb).to_le_bytes();
+                        }
+                    }
+                    let base_dx = src_h - by - th;
+                    for tx in 0..tw {
+                        let drow = (bx + tx) * dst_w + base_dx;
+                        dst_px[drow..drow + th].copy_from_slice(&tile[tx * TILE..tx * TILE + th]);
+                    }
+                }
+            }
+        }
+        270 => {
+            const TILE: usize = 16;
+            let dst_w = src_h;
+            let mut tile = [[0u8; 4]; TILE * TILE];
+            for by in (0..src_h).step_by(TILE) {
+                let th = (src_h - by).min(TILE);
+                for bx in (0..src_w).step_by(TILE) {
+                    let tw = (src_w - bx).min(TILE);
+                    for ty in 0..th {
+                        let srow = (by + ty) * src_w + bx;
+                        for tx in 0..tw {
+                            tile[(tw - 1 - tx) * TILE + ty] =
+                                load_opaque_u32(&src_px[srow + tx], swap_rb).to_le_bytes();
+                        }
+                    }
+                    for r in 0..tw {
+                        let dy = src_w - bx - tw + r;
+                        let drow = dy * dst_w + by;
+                        dst_px[drow..drow + th].copy_from_slice(&tile[r * TILE..r * TILE + th]);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_feature = "simd128")]
+fn prepare_bgrx_pixels(rgba: &mut [u8], width: usize, strength: u32) {
+    use core::arch::wasm32::{
+        i8x16, u32x4, u8x16_add_sat, u8x16_sub_sat, u8x16_swizzle, v128, v128_load, v128_store,
+    };
+
+    let swap_mask = i8x16(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    if strength == 0 {
+        let (blocks, tail) = rgba.as_chunks_mut::<16>();
+        for block in blocks {
+            // SAFETY: block holds 16 bytes; wasm32 v128_load/v128_store accept any alignment.
+            unsafe {
+                let ptr = block.as_mut_ptr();
+                v128_store(ptr.cast(), u8x16_swizzle(v128_load(ptr.cast()), swap_mask));
+            }
+        }
+        for px in tail.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        return;
+    }
+
+    let pack_rgb = |v: u8| u32::from_le_bytes([v, v, v, 0]);
+    let mut row_pos = [[u32x4(0, 0, 0, 0); 2]; 8];
+    let mut row_neg = [[u32x4(0, 0, 0, 0); 2]; 8];
+    let mut row_offsets = [[0i32; 8]; 8];
+    for ry in 0..8 {
+        let mut p = [0u8; 8];
+        let mut n = [0u8; 8];
+        for rx in 0..8 {
+            let d = i32::from(BAYER_8X8[ry * 8 + rx] - 32) * strength as i32 / 64;
+            row_offsets[ry][rx] = d;
+            p[rx] = d.max(0) as u8;
+            n[rx] = (-d).max(0) as u8;
+        }
+        row_pos[ry][0] = u32x4(
+            pack_rgb(p[0]),
+            pack_rgb(p[1]),
+            pack_rgb(p[2]),
+            pack_rgb(p[3]),
+        );
+        row_pos[ry][1] = u32x4(
+            pack_rgb(p[4]),
+            pack_rgb(p[5]),
+            pack_rgb(p[6]),
+            pack_rgb(p[7]),
+        );
+        row_neg[ry][0] = u32x4(
+            pack_rgb(n[0]),
+            pack_rgb(n[1]),
+            pack_rgb(n[2]),
+            pack_rgb(n[3]),
+        );
+        row_neg[ry][1] = u32x4(
+            pack_rgb(n[4]),
+            pack_rgb(n[5]),
+            pack_rgb(n[6]),
+            pack_rgb(n[7]),
+        );
+    }
+
+    #[inline(always)]
+    fn swizzle_dither(ptr: *mut u8, mask: v128, pos: v128, neg: v128) {
+        // SAFETY: caller guarantees ptr points to at least 16 mutable bytes.
+        unsafe {
+            let swapped = u8x16_swizzle(v128_load(ptr.cast()), mask);
+            v128_store(ptr.cast(), u8x16_sub_sat(u8x16_add_sat(swapped, pos), neg));
+        }
+    }
+
+    for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
+        let ry = y & 7;
+        let [pos0, pos1] = row_pos[ry];
+        let [neg0, neg1] = row_neg[ry];
+        let (blocks, tail) = row.as_chunks_mut::<32>();
+        for block in blocks {
+            let ptr = block.as_mut_ptr();
+            swizzle_dither(ptr, swap_mask, pos0, neg0);
+            // SAFETY: block holds 32 bytes.
+            unsafe {
+                swizzle_dither(ptr.add(16), swap_mask, pos1, neg1);
+            }
+        }
+        let offsets = &row_offsets[ry];
+        let (scalar_tail, phase_start) =
+            if let Some((first_half, rest)) = tail.split_at_mut_checked(16) {
+                swizzle_dither(first_half.as_mut_ptr(), swap_mask, pos0, neg0);
+                (rest, 4)
+            } else {
+                (tail, 0)
+            };
+        for (px, &d) in scalar_tail
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&offsets[phase_start..])
+        {
+            px.swap(0, 2);
+            if d != 0 {
+                for c in &mut px[..3] {
+                    *c = (i32::from(*c) + d).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_feature = "simd128"))]
+fn prepare_bgrx_pixels(rgba: &mut [u8], width: usize, strength: u32) {
+    if strength == 0 {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        return;
+    }
+    let clamp = core::array::from_fn::<_, 512, _>(|i| (i as i32 - 128).clamp(0, 255) as u8);
+    let offsets = BAYER_8X8.map(|b| (128 + i32::from(b - 32) * strength as i32 / 64) as usize);
+    for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
+        let phases = &offsets[(y & 7) * 8..(y & 7) * 8 + 8];
+        for block in row.chunks_mut(8 * 4) {
+            for (px, &offset) in block.as_chunks_mut::<4>().0.iter_mut().zip(phases) {
+                px.swap(0, 2);
+                if offset != 128 {
+                    for c in &mut px[..3] {
+                        *c = clamp[usize::from(*c) + offset];
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_feature = "simd128")]
