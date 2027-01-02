@@ -944,4 +944,127 @@ describe('owned VP8 conversion-owned host adapter', () => {
     expect(stats.steps).toBe(10);
     expect(seen).toEqual([sampleVp8]);
   });
+
+  it('encodes via encodeWithInputWriter identically to encode and supports clean recoverable miss', async () => {
+    const core = await import('@services/owned-vp8-core');
+    const wasmBytes = readFileSync(
+      new URL('../../../crates/owned-vp8/owned-vp8.wasm', import.meta.url)
+    );
+    const compiled = {
+      module: new WebAssembly.Module(wasmBytes),
+      initialPages: 19,
+      sourceBytes: wasmBytes.byteLength,
+    };
+    const w = 16;
+    const h = 16;
+    const src = new Uint8Array(w * h * 4);
+    for (let i = 0; i < src.length; i += 4) {
+      src[i] = (i * 3) & 255;
+      src[i + 1] = (i * 5) & 255;
+      src[i + 2] = (i * 7) & 255;
+      src[i + 3] = 255;
+    }
+    const frameSettings = {
+      width: w,
+      height: h,
+      stride: w * 4,
+      layout: 2,
+      quality: 75 as const,
+      outputLimit: 1024 * 1024,
+      externalLiveBytes: src.byteLength,
+      retainedOutputBytes: 0,
+    };
+
+    const refEncoder = await core.instantiateOwnedVp8FromModule(compiled, {
+      accounting: accounting(),
+      workerMode: true,
+    });
+    let refBytes = new Uint8Array(0);
+    await refEncoder.encode(src, frameSettings, (raw) => {
+      refBytes = raw.slice();
+    });
+    refEncoder.retire();
+
+    const directEncoder = await core.instantiateOwnedVp8FromModule(compiled, {
+      accounting: accounting(),
+      workerMode: true,
+    });
+    const missResult = await directEncoder.encodeWithInputWriter(
+      src.byteLength,
+      frameSettings,
+      async () => false,
+      () => {
+        throw new Error('should not consume on miss');
+      }
+    );
+    expect(missResult).toBeNull();
+
+    // Same encoder instance must remain reusable after recoverable false return.
+    let directBytes = new Uint8Array(0);
+    const stats = await directEncoder.encodeWithInputWriter(
+      src.byteLength,
+      frameSettings,
+      async (destination) => {
+        destination.set(src);
+        return true;
+      },
+      (raw) => {
+        directBytes = raw.slice();
+      }
+    );
+    expect(stats).not.toBeNull();
+    expect(directBytes).toEqual(refBytes);
+    directEncoder.retire();
+  });
+
+  it('waits for pending encodeWithInputWriter writeInput to settle before aborting', async () => {
+    const core = await import('@services/owned-vp8-core');
+    const wasmBytes = readFileSync(
+      new URL('../../../crates/owned-vp8/owned-vp8.wasm', import.meta.url)
+    );
+    const compiled = {
+      module: new WebAssembly.Module(wasmBytes),
+      initialPages: 19,
+      sourceBytes: wasmBytes.byteLength,
+    };
+    const w = 16;
+    const h = 16;
+    const inputBytes = w * h * 4;
+    const controller = new AbortController();
+    const acc = accounting();
+    const encoder = await core.instantiateOwnedVp8FromModule(compiled, {
+      accounting: acc,
+      signal: controller.signal,
+      workerMode: true,
+    });
+    const gate = Promise.withResolvers<boolean>();
+    let destination: Uint8Array | undefined;
+    const pending = encoder.encodeWithInputWriter(
+      inputBytes,
+      {
+        width: w,
+        height: h,
+        stride: w * 4,
+        layout: 2,
+        quality: 75,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: inputBytes,
+        retainedOutputBytes: 0,
+      },
+      (dest) => {
+        destination = dest;
+        return gate.promise;
+      },
+      () => {}
+    );
+    while (!destination) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    controller.abort();
+    expect(acc.release).not.toHaveBeenCalled();
+    destination.fill(255);
+    gate.resolve(true);
+    await expect(pending).rejects.toBeInstanceOf(core.OwnedVp8CancelledError);
+    expect(acc.release).toHaveBeenCalledOnce();
+  });
 });

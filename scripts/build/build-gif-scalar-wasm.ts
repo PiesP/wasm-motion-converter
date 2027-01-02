@@ -117,6 +117,7 @@ function inspectWasm(bytes: Buffer): { sha256: string; rawBytes: number; gzipByt
     ['input_ptr', 'function'],
     ['reserve_input', 'function'],
     ['prepare_rgba', 'function'],
+    ['prepare_bgrx', 'function'],
     ['palette_ptr', 'function'],
     ['quantize', 'function'],
     ['indices_ptr', 'function'],

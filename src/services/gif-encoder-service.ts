@@ -797,9 +797,9 @@ export async function encodeGif(
         },
         signal,
         opts.profileOperation || opts.profileCopyPath
-          ? (milliseconds) => {
+          ? (milliseconds, format) => {
               opts.profileOperation?.('pixelCopy', milliseconds);
-              opts.profileCopyPath?.('RGBX');
+              opts.profileCopyPath?.(format);
             }
           : undefined,
         sharedModulePromise

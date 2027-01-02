@@ -1174,4 +1174,99 @@ describe('conversion-owned WASM glue', () => {
       )
     ).rejects.toBeInstanceOf(GifScalarLoadError);
   });
+
+  it('prepare_bgrx matches prepare_rgba bit-for-bit across strengths and locks BGRX native fallback', async () => {
+    const freshWasmBytes = readFileSync(
+      new URL('../../../src/services/gif-scalar-quantizer.wasm', import.meta.url)
+    );
+    const width = 13;
+    const height = 9;
+    const len = width * height * 4;
+    const bgrx = new Uint8Array(len);
+    for (let i = 0; i < width * height; i++) {
+      const r = (i * 37 + 13) & 255;
+      const g = (i * 73 + 41) & 255;
+      const b = (i * 19 + 199) & 255;
+      const x = (i * 11 + 7) & 255;
+      bgrx.set([b, g, r, x], i * 4);
+    }
+
+    for (const strength of [0, 8, 12, 255]) {
+      for (const testWidth of [1, 3, 4, 5, 7, 8, 9, 13, 16, 17]) {
+        const testLen = testWidth * height * 4;
+        const rIn = new Uint8Array(testLen);
+        const bIn = new Uint8Array(testLen);
+        for (let i = 0; i < testWidth * height; i++) {
+          const r = (i * 37 + 13) & 255;
+          const g = (i * 73 + 41) & 255;
+          const b = (i * 19 + 199) & 255;
+          const x = (i * 11 + 7) & 255;
+          rIn.set([r, g, b, x], i * 4);
+          bIn.set([b, g, r, x], i * 4);
+        }
+        const a = new WebAssembly.Instance(new WebAssembly.Module(freshWasmBytes), {}).exports as {
+          memory: WebAssembly.Memory;
+          input_ptr(): number;
+          reserve_input(l: number): number;
+          prepare_rgba(l: number, w: number, h: number, s: number): number;
+          prepare_bgrx(l: number, w: number, h: number, s: number): number;
+        };
+        const b = new WebAssembly.Instance(new WebAssembly.Module(freshWasmBytes), {})
+          .exports as typeof a;
+        expect(a.reserve_input(testLen)).toBe(0);
+        expect(b.reserve_input(testLen)).toBe(0);
+        new Uint8Array(a.memory.buffer, a.input_ptr(), testLen).set(rIn);
+        new Uint8Array(b.memory.buffer, b.input_ptr(), testLen).set(bIn);
+        expect(a.prepare_rgba(testLen, testWidth, height, strength)).toBe(0);
+        expect(b.prepare_bgrx(testLen, testWidth, height, strength)).toBe(0);
+        expect(new Uint8Array(b.memory.buffer, b.input_ptr(), testLen)).toEqual(
+          new Uint8Array(a.memory.buffer, a.input_ptr(), testLen)
+        );
+      }
+    }
+
+    // Native readback falls back from RGBX NotSupportedError to BGRX and locks BGRX.
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response(freshWasmBytes, { headers: { 'content-type': 'application/wasm' } })
+    );
+    const recorded: Array<{ ms: number; format: string }> = [];
+    const q = await createGifScalarQuantizer(
+      () => {},
+      () => {},
+      undefined,
+      (ms, format) => {
+        recorded.push({ ms, format });
+      }
+    );
+    expect(q.enableRetained(width * height)).toBe(true);
+    const attemptedFormats: string[] = [];
+    const frame = {
+      displayWidth: width,
+      displayHeight: height,
+      allocationSize: () => len,
+      copyTo: vi.fn(async (dest: AllowSharedBufferSource, opts?: VideoFrameCopyToOptions) => {
+        const format = String(opts?.format);
+        attemptedFormats.push(format);
+        if (format === 'RGBX') throw new DOMException('no RGBX', 'NotSupportedError');
+        (dest as Uint8Array).set(bgrx);
+        return [{ offset: 0, stride: width * 4 }];
+      }),
+    };
+    const first = await q.prepareNative!(frame, width, height, 8);
+    expect(first).not.toBeNull();
+    expect(attemptedFormats).toEqual(['RGBX', 'BGRX']);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]!.format).toBe('BGRX');
+    const c1 = q.quantizePreparedRetained(32);
+    const h1 = q.mapRetained(first!, c1);
+    q.releaseRetained(h1);
+
+    attemptedFormats.length = 0;
+    const second = await q.prepareNative!(frame, width, height, 8);
+    expect(second).not.toBeNull();
+    expect(attemptedFormats).toEqual(['BGRX']);
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1]!.format).toBe('BGRX');
+  });
 });

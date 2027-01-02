@@ -251,8 +251,7 @@ pub extern "C" fn retained_result_ptr() -> u32 {
 // Apply the locked JS 8x8 Bayer threshold after the host has made its one
 // admitted RGBA copy. Signed integer division truncates toward zero, matching
 // the Int8 LUT's `(value * strength / 64) | 0` for every supported strength.
-#[no_mangle]
-pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength: u32) -> i32 {
+fn prepare_input(input_len: u32, width: u32, height: u32, strength: u32, swap_rb: bool) -> i32 {
     if input_len == 0
         || input_len as usize > isize::MAX as usize
         || width == 0
@@ -281,11 +280,155 @@ pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength
     // No input borrow survives this synchronous ABI call.
     let rgba =
         unsafe { core::slice::from_raw_parts_mut(input_start() as *mut u8, input_len as usize) };
-    if strength != 0 {
+    if swap_rb {
+        prepare_bgrx_pixels(rgba, width as usize, strength);
+    } else if strength != 0 {
         apply_bayer_dither(rgba, width as usize, strength);
     }
     state.input_prepared = true;
     0
+}
+
+#[no_mangle]
+pub extern "C" fn prepare_rgba(input_len: u32, width: u32, height: u32, strength: u32) -> i32 {
+    prepare_input(input_len, width, height, strength, false)
+}
+
+#[no_mangle]
+pub extern "C" fn prepare_bgrx(input_len: u32, width: u32, height: u32, strength: u32) -> i32 {
+    prepare_input(input_len, width, height, strength, true)
+}
+
+#[cfg(target_feature = "simd128")]
+fn prepare_bgrx_pixels(rgba: &mut [u8], width: usize, strength: u32) {
+    use core::arch::wasm32::{
+        i8x16, u32x4, u8x16_add_sat, u8x16_sub_sat, u8x16_swizzle, v128, v128_load, v128_store,
+    };
+
+    let swap_mask = i8x16(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    if strength == 0 {
+        let (blocks, tail) = rgba.as_chunks_mut::<16>();
+        for block in blocks {
+            // SAFETY: block holds 16 bytes; wasm32 v128_load/v128_store accept any alignment.
+            unsafe {
+                let ptr = block.as_mut_ptr();
+                v128_store(ptr.cast(), u8x16_swizzle(v128_load(ptr.cast()), swap_mask));
+            }
+        }
+        for px in tail.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        return;
+    }
+
+    let pack_rgb = |v: u8| u32::from_le_bytes([v, v, v, 0]);
+    let mut row_pos = [[u32x4(0, 0, 0, 0); 2]; 8];
+    let mut row_neg = [[u32x4(0, 0, 0, 0); 2]; 8];
+    let mut row_offsets = [[0i32; 8]; 8];
+    for ry in 0..8 {
+        let mut p = [0u8; 8];
+        let mut n = [0u8; 8];
+        for rx in 0..8 {
+            let d = i32::from(BAYER_8X8[ry * 8 + rx] - 32) * strength as i32 / 64;
+            row_offsets[ry][rx] = d;
+            p[rx] = d.max(0) as u8;
+            n[rx] = (-d).max(0) as u8;
+        }
+        row_pos[ry][0] = u32x4(
+            pack_rgb(p[0]),
+            pack_rgb(p[1]),
+            pack_rgb(p[2]),
+            pack_rgb(p[3]),
+        );
+        row_pos[ry][1] = u32x4(
+            pack_rgb(p[4]),
+            pack_rgb(p[5]),
+            pack_rgb(p[6]),
+            pack_rgb(p[7]),
+        );
+        row_neg[ry][0] = u32x4(
+            pack_rgb(n[0]),
+            pack_rgb(n[1]),
+            pack_rgb(n[2]),
+            pack_rgb(n[3]),
+        );
+        row_neg[ry][1] = u32x4(
+            pack_rgb(n[4]),
+            pack_rgb(n[5]),
+            pack_rgb(n[6]),
+            pack_rgb(n[7]),
+        );
+    }
+
+    #[inline(always)]
+    fn swizzle_dither(ptr: *mut u8, mask: v128, pos: v128, neg: v128) {
+        // SAFETY: caller guarantees ptr points to at least 16 mutable bytes.
+        unsafe {
+            let swapped = u8x16_swizzle(v128_load(ptr.cast()), mask);
+            v128_store(ptr.cast(), u8x16_sub_sat(u8x16_add_sat(swapped, pos), neg));
+        }
+    }
+
+    for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
+        let ry = y & 7;
+        let [pos0, pos1] = row_pos[ry];
+        let [neg0, neg1] = row_neg[ry];
+        let (blocks, tail) = row.as_chunks_mut::<32>();
+        for block in blocks {
+            let ptr = block.as_mut_ptr();
+            swizzle_dither(ptr, swap_mask, pos0, neg0);
+            // SAFETY: block holds 32 bytes.
+            unsafe {
+                swizzle_dither(ptr.add(16), swap_mask, pos1, neg1);
+            }
+        }
+        let offsets = &row_offsets[ry];
+        let (scalar_tail, phase_start) =
+            if let Some((first_half, rest)) = tail.split_at_mut_checked(16) {
+                swizzle_dither(first_half.as_mut_ptr(), swap_mask, pos0, neg0);
+                (rest, 4)
+            } else {
+                (tail, 0)
+            };
+        for (px, &d) in scalar_tail
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&offsets[phase_start..])
+        {
+            px.swap(0, 2);
+            if d != 0 {
+                for c in &mut px[..3] {
+                    *c = (i32::from(*c) + d).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_feature = "simd128"))]
+fn prepare_bgrx_pixels(rgba: &mut [u8], width: usize, strength: u32) {
+    if strength == 0 {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        return;
+    }
+    let clamp = core::array::from_fn::<_, 512, _>(|i| (i as i32 - 128).clamp(0, 255) as u8);
+    let offsets = BAYER_8X8.map(|b| (128 + i32::from(b - 32) * strength as i32 / 64) as usize);
+    for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
+        let phases = &offsets[(y & 7) * 8..(y & 7) * 8 + 8];
+        for block in row.chunks_mut(8 * 4) {
+            for (px, &offset) in block.as_chunks_mut::<4>().0.iter_mut().zip(phases) {
+                px.swap(0, 2);
+                if offset != 128 {
+                    for c in &mut px[..3] {
+                        *c = clamp[usize::from(*c) + offset];
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_feature = "simd128")]

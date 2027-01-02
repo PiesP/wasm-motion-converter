@@ -14,6 +14,7 @@ interface QuantizerExports {
   input_ptr(): number;
   reserve_input(length: number): number;
   prepare_rgba(length: number, width: number, height: number, strength: number): number;
+  prepare_bgrx?(length: number, width: number, height: number, strength: number): number;
   palette_ptr(): number;
   quantize(length: number, colors: number): number;
   indices_ptr(): number;
@@ -154,7 +155,7 @@ export async function createGifScalarQuantizer(
   assertCapacity: (oldBytes: number, newBytes: number) => void,
   setCapacity: (bytes: number) => void,
   signal?: AbortSignal,
-  recordNativeReadback?: (milliseconds: number) => void,
+  recordNativeReadback?: (milliseconds: number, format: 'RGBX' | 'BGRX') => void,
   precompiledModule?: Promise<WebAssembly.Module>
 ): Promise<GifScalarQuantizer> {
   // Instantiate may allocate its initial memory before its exports are visible.
@@ -226,6 +227,7 @@ export async function createGifScalarQuantizer(
   let retainedPixelCount = 0;
   let pendingInput = false;
   let nativeInputUnsupported = false;
+  let nativeCopyFormat: 'RGBX' | 'BGRX' | null = null;
   const rememberUnsupportedNativeInput = (error: unknown): void => {
     if (
       error instanceof TypeError ||
@@ -233,6 +235,9 @@ export async function createGifScalarQuantizer(
     )
       nativeInputUnsupported = true;
   };
+  const isUnsupportedNativeFormatError = (error: unknown): boolean =>
+    error instanceof TypeError ||
+    (error instanceof DOMException && error.name === 'NotSupportedError');
   function assertInputAvailable() {
     if (pendingInput) throw new GifScalarAbiError('GIF input readback is pending');
   }
@@ -338,8 +343,17 @@ export async function createGifScalarQuantizer(
     }
     return checkedView(pointer, length);
   }
-  function finishInput(rgba: Uint8Array, width: number, height: number, strength: number) {
-    const prepared = wasm.prepare_rgba(rgba.byteLength, width, height, strength);
+  function finishInput(
+    rgba: Uint8Array,
+    width: number,
+    height: number,
+    strength: number,
+    format: 'RGBX' | 'BGRX' = 'RGBX'
+  ) {
+    const prepared =
+      format === 'BGRX'
+        ? wasm.prepare_bgrx!(rgba.byteLength, width, height, strength)
+        : wasm.prepare_rgba(rgba.byteLength, width, height, strength);
     if (prepared !== 0) throwStatus(prepared, 'RGBA preparation');
     if (wasm.memory.buffer.byteLength !== capacity) {
       throw new GifScalarMemoryError('GIF scalar WASM memory grew during RGBA preparation');
@@ -362,46 +376,71 @@ export async function createGifScalarQuantizer(
       (retainedEnabled && retainedPixelCount !== width * height)
     )
       return null;
-    const opts: VideoFrameCopyToOptions = {
-      format: 'RGBX',
-      rect: { x: 0, y: 0, width, height },
-      layout: [{ offset: 0, stride: width * 4 }],
-    };
-    try {
-      if (frame.allocationSize(opts) !== length) return null;
-    } catch (error) {
-      rememberUnsupportedNativeInput(error);
-      return null;
+    const candidates: ReadonlyArray<'RGBX' | 'BGRX'> =
+      nativeCopyFormat !== null
+        ? [nativeCopyFormat]
+        : typeof wasm.prepare_bgrx === 'function'
+          ? ['RGBX', 'BGRX']
+          : ['RGBX'];
+    let unsupportedCount = 0;
+    for (const format of candidates) {
+      const opts: VideoFrameCopyToOptions = {
+        format,
+        rect: { x: 0, y: 0, width, height },
+        layout: [{ offset: 0, stride: width * 4 }],
+      };
+      try {
+        if (frame.allocationSize(opts) !== length) return null;
+      } catch (error) {
+        if (isUnsupportedNativeFormatError(error)) {
+          unsupportedCount++;
+          continue;
+        }
+        return null;
+      }
+      lastInput = null;
+      preparedInput = null;
+      const destination = reserveRgba(length);
+      let copied: PlaneLayout[] | undefined;
+      let copyError: unknown = null;
+      pendingInput = true;
+      const readStart = recordNativeReadback ? performance.now() : null;
+      let readMilliseconds = 0;
+      try {
+        copied = await frame.copyTo(destination, opts);
+        if (readStart !== null) readMilliseconds = Math.max(0, performance.now() - readStart);
+      } catch (error) {
+        copyError = error;
+        copied = undefined;
+      } finally {
+        pendingInput = false;
+      }
+      abort();
+      if (destination.buffer !== wasm.memory.buffer || wasm.memory.buffer.byteLength !== capacity)
+        throw new GifScalarMemoryError('GIF input memory changed during frame readback');
+      if (copyError !== null) {
+        if (isUnsupportedNativeFormatError(copyError)) {
+          unsupportedCount++;
+          continue;
+        }
+        return null;
+      }
+      if (
+        !copied ||
+        copied.length !== 1 ||
+        copied[0]?.offset !== 0 ||
+        copied[0]?.stride !== width * 4
+      )
+        return null;
+      nativeCopyFormat = format;
+      recordNativeReadback?.(readMilliseconds, format);
+      finishInput(destination, width, height, strength, format);
+      return destination;
     }
-    lastInput = null;
-    preparedInput = null;
-    const destination = reserveRgba(length);
-    let copied: PlaneLayout[] | undefined;
-    pendingInput = true;
-    const readStart = recordNativeReadback ? performance.now() : null;
-    let readMilliseconds = 0;
-    try {
-      copied = await frame.copyTo(destination, opts);
-      if (readStart !== null) readMilliseconds = Math.max(0, performance.now() - readStart);
-    } catch (error) {
-      rememberUnsupportedNativeInput(error);
-      copied = undefined;
-    } finally {
-      pendingInput = false;
+    if (unsupportedCount === candidates.length) {
+      rememberUnsupportedNativeInput(new TypeError('Native RGBX/BGRX readback unsupported'));
     }
-    abort();
-    if (destination.buffer !== wasm.memory.buffer || wasm.memory.buffer.byteLength !== capacity)
-      throw new GifScalarMemoryError('GIF input memory changed during frame readback');
-    if (
-      !copied ||
-      copied.length !== 1 ||
-      copied[0]?.offset !== 0 ||
-      copied[0]?.stride !== width * 4
-    )
-      return null;
-    recordNativeReadback?.(readMilliseconds);
-    finishInput(destination, width, height, strength);
-    return destination;
+    return null;
   };
   quantizer.quantizePrepared = (colors) => {
     abort();

@@ -434,4 +434,169 @@ describe('WebP encoder worker message security', () => {
       source: null,
     } as unknown as MessageEvent);
   });
+
+  it('uses zero-copy native RGBX/BGRX fallback and closes VideoFrame before VP8 encode finishes', async () => {
+    const vp8Bytes = readFileSync(
+      new URL('../../../crates/owned-vp8/owned-vp8.wasm', import.meta.url)
+    );
+    const vp8Module = new WebAssembly.Module(vp8Bytes);
+
+    class StubVideoFrame {
+      displayWidth = 16;
+      displayHeight = 16;
+      codedWidth = 16;
+      codedHeight = 16;
+      closed = false;
+      allocationSizeImpl: (opts: VideoFrameCopyToOptions) => number;
+      copyToImpl: (
+        dest: AllowSharedBufferSource,
+        opts: VideoFrameCopyToOptions
+      ) => Promise<PlaneLayout[]>;
+      constructor(
+        allocationSizeImpl: (opts: VideoFrameCopyToOptions) => number,
+        copyToImpl: (
+          dest: AllowSharedBufferSource,
+          opts: VideoFrameCopyToOptions
+        ) => Promise<PlaneLayout[]>
+      ) {
+        this.allocationSizeImpl = allocationSizeImpl;
+        this.copyToImpl = copyToImpl;
+      }
+      allocationSize(opts: VideoFrameCopyToOptions): number {
+        return this.allocationSizeImpl(opts);
+      }
+      copyTo(dest: AllowSharedBufferSource, opts: VideoFrameCopyToOptions): Promise<PlaneLayout[]> {
+        return this.copyToImpl(dest, opts);
+      }
+      close(): void {
+        this.closed = true;
+      }
+    }
+
+    vi.stubGlobal('VideoFrame', StubVideoFrame);
+    const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
+    vi.stubGlobal('self', workerScope);
+    await import('@services/webp-encoder-worker');
+
+    await workerScope.onmessage?.({
+      data: { type: 'vp8-init', id: 1, module: vp8Module, initialPages: 19 },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'vp8-init-ok', id: 1 })
+    );
+
+    const bgrxFormats: string[] = [];
+    const frame1 = new StubVideoFrame(
+      () => 16 * 16 * 4,
+      async (dest, opts) => {
+        bgrxFormats.push(String(opts.format));
+        if (opts.format === 'RGBX') {
+          throw new DOMException('RGBX unsupported', 'NotSupportedError');
+        }
+        (dest as Uint8Array).fill(128);
+        return [{ offset: 0, stride: 16 * 4 }];
+      }
+    );
+    await workerScope.onmessage?.({
+      data: {
+        type: 'vp8-encode-frame',
+        id: 2,
+        frame: frame1,
+        width: 16,
+        height: 16,
+        quality: 75,
+        rotation: 0,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: 16 * 16 * 4,
+        retainedOutputBytes: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(bgrxFormats).toEqual(['RGBX', 'BGRX']);
+    expect(frame1.closed).toBe(true);
+    const msg1 = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(msg1.type).toBe('vp8-encoded');
+    expect(msg1.bitstream).toBeInstanceOf(Uint8Array);
+
+    // Second frame reuses locked BGRX strategy directly (no RGBX retry).
+    const frame2Formats: string[] = [];
+    const frame2 = new StubVideoFrame(
+      () => 16 * 16 * 4,
+      async (dest, opts) => {
+        frame2Formats.push(String(opts.format));
+        (dest as Uint8Array).fill(96);
+        return [{ offset: 0, stride: 16 * 4 }];
+      }
+    );
+    await workerScope.onmessage?.({
+      data: {
+        type: 'vp8-encode-frame',
+        id: 3,
+        frame: frame2,
+        width: 16,
+        height: 16,
+        quality: 75,
+        rotation: 0,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: 16 * 16 * 4,
+        retainedOutputBytes: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(frame2Formats).toEqual(['BGRX']);
+    expect(frame2.closed).toBe(true);
+    const msg2 = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(msg2.type).toBe('vp8-encoded');
+
+    // Fallback to Canvas when native copy fails on a frame.
+    const drawImage = vi.fn();
+    const getImageData = vi.fn(() => ({
+      data: new Uint8ClampedArray(16 * 16 * 4).fill(64),
+    }));
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        width: number;
+        height: number;
+        constructor(w: number, h: number) {
+          this.width = w;
+          this.height = h;
+        }
+        getContext() {
+          return { drawImage, getImageData, setTransform() {}, translate() {}, rotate() {} };
+        }
+      }
+    );
+    const frame3 = new StubVideoFrame(
+      () => 16 * 16 * 4,
+      async () => {
+        throw new DOMException('All native failed', 'NotSupportedError');
+      }
+    );
+    await workerScope.onmessage?.({
+      data: {
+        type: 'vp8-encode-frame',
+        id: 4,
+        frame: frame3,
+        width: 16,
+        height: 16,
+        quality: 75,
+        rotation: 0,
+        outputLimit: 1024 * 1024,
+        externalLiveBytes: 16 * 16 * 4,
+        retainedOutputBytes: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(drawImage).toHaveBeenCalledOnce();
+    expect(frame3.closed).toBe(true);
+    const msg3 = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(msg3.type).toBe('vp8-encoded');
+
+    await workerScope.onmessage?.({
+      data: { type: 'vp8-retire' },
+      source: null,
+    } as unknown as MessageEvent);
+  });
 });
