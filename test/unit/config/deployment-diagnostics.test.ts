@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { request } from 'playwright';
+import { request } from '@playwright/test';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import type { DeploymentState } from '../../../scripts/build/deployment-state';

@@ -60,7 +60,6 @@ updates:
       playwright:
         patterns:
           - "@playwright/test"
-          - "playwright"
         update-types:
           - "minor"
           - "patch"
