@@ -49,37 +49,44 @@ interface ActiveObservation {
 const gifCopyMessage = 'wmc-test:gif-progress-copy';
 const gifCopyCleanup = `${gifCopyMessage}:cleanup`;
 
-function paceGifFrameCopies(onHold: () => void): () => void {
+function paceGifFrameCopies(onHold: () => void, waitGate?: () => Promise<void>): () => void {
   const descriptor = Object.getOwnPropertyDescriptor(VideoFrame.prototype, 'copyTo');
   if (!descriptor) throw new Error('Missing native VideoFrame.copyTo');
   const nativeCopy = VideoFrame.prototype.copyTo;
   const { promise: released, resolve: release } = Promise.withResolvers<void>();
   let remaining = 7;
   let active = true;
+  const defaultWait = async (): Promise<void> => {
+    if (remaining > 0) {
+      // Give the real producer time to report intermediate progress across
+      // its 100 ms throttle. The seventh copy prevents terminal progress
+      // until the page has observed a genuine intermediate DOM update.
+      if (--remaining === 0) {
+        onHold();
+        await released;
+      } else {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            released,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 120);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    } else {
+      await released;
+    }
+  };
   Object.defineProperty(VideoFrame.prototype, 'copyTo', {
     ...descriptor,
     value: async function (this: VideoFrame, ...args: Parameters<VideoFrame['copyTo']>) {
       const planes = await nativeCopy.apply(this, args);
-      if (active && remaining > 0) {
-        // Give the real producer time to report intermediate progress across
-        // its 100 ms throttle. The seventh copy prevents terminal progress
-        // until the page has observed a genuine intermediate DOM update.
-        if (--remaining === 0) {
-          onHold();
-          await released;
-        } else {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              released,
-              new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, 120);
-              }),
-            ]);
-          } finally {
-            clearTimeout(timer);
-          }
-        }
+      if (active) {
+        await (waitGate ? waitGate() : defaultWait());
       }
       return planes;
     },
@@ -96,16 +103,112 @@ export function installGifProgressWorkerCopyGate(): void {
   const DedicatedScope = Reflect.get(globalThis, 'DedicatedWorkerGlobalScope');
   if (typeof DedicatedScope !== 'function' || !(globalThis instanceof DedicatedScope))
     throw new Error('GIF copy gate requires a dedicated Worker scope');
-  const release = paceGifFrameCopies(() => {
+  const { promise: released, resolve: releaseAll } = Promise.withResolvers<void>();
+  let remaining = 7;
+  let held = false;
+  let active = true;
+  let cancelled = false;
+  const notifyHold = (): void => {
+    if (held || !active) return;
+    held = true;
     self.postMessage({ type: gifCopyMessage, state: 'held' });
-  });
+  };
+  const gateCopy = async (): Promise<void> => {
+    if (!active) return;
+    if (remaining > 0 && --remaining > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          released,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 120);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+      return;
+    }
+    notifyHold();
+    await released;
+  };
+
+  const originalWorkerDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+  const NativeWorker = globalThis.Worker;
+  const nativeOnMessageDescriptor =
+    typeof NativeWorker === 'function'
+      ? Object.getOwnPropertyDescriptor(NativeWorker.prototype, 'onmessage')
+      : undefined;
+  let workerWrapped = false;
+  if (typeof NativeWorker === 'function' && nativeOnMessageDescriptor?.set) {
+    const setOnMessage = nativeOnMessageDescriptor.set;
+    type OnMessageHandler = ((this: AbstractWorker, ev: MessageEvent<unknown>) => unknown) | null;
+    class GatedNestedWorker extends NativeWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        const worker = this;
+        let currentHandler: OnMessageHandler = null;
+        let wrappedHandler: OnMessageHandler = null;
+        Object.defineProperty(worker, 'onmessage', {
+          configurable: true,
+          get() {
+            return currentHandler;
+          },
+          set(handler: OnMessageHandler) {
+            currentHandler = typeof handler === 'function' ? handler : null;
+            if (!currentHandler) {
+              wrappedHandler = null;
+              setOnMessage.call(worker, null);
+              return;
+            }
+            const nextHandler = currentHandler;
+            wrappedHandler = (event: MessageEvent<unknown>) => {
+              if (
+                active &&
+                event.data &&
+                typeof event.data === 'object' &&
+                (event.data as Record<string, unknown>).type === 'gif-encoded'
+              ) {
+                void gateCopy().then(() => {
+                  if (!cancelled && currentHandler === nextHandler) {
+                    nextHandler.call(worker, event);
+                  }
+                });
+                return;
+              }
+              nextHandler.call(worker, event);
+            };
+            setOnMessage.call(worker, wrappedHandler);
+          },
+        });
+      }
+    }
+    Object.defineProperty(globalThis, 'Worker', {
+      configurable: true,
+      writable: true,
+      value: GatedNestedWorker,
+    });
+    workerWrapped = true;
+  }
+
+  const release = paceGifFrameCopies(notifyHold, gateCopy);
   const onMessage = (event: MessageEvent<unknown>) => {
     // The owner's implicit port delivers trusted events with empty origin and null source.
     if (!event.isTrusted || event.origin !== '' || event.source !== null) return;
     if (event.data !== gifCopyMessage && event.data !== gifCopyCleanup) return;
     event.stopImmediatePropagation();
     self.removeEventListener('message', onMessage);
+    active = false;
+    cancelled = event.data === gifCopyCleanup;
+    releaseAll();
     release();
+    if (workerWrapped) {
+      if (originalWorkerDescriptor) {
+        Object.defineProperty(globalThis, 'Worker', originalWorkerDescriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, 'Worker');
+      }
+    }
     if (event.data === gifCopyMessage)
       self.postMessage({ type: gifCopyMessage, state: 'released' });
   };
