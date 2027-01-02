@@ -52,7 +52,7 @@
     "crates/owned-vp8/src/textured.rs": "fd15b00075eb2e23176b2876d16a7149198caf6e30cda177ccc1dd46231605ab",
     "crates/owned-vp8/src/transform.rs": "446f5c974ee706ee2d887636c05cbd882726b3d02ddfb5800c66a5e8f75b3e6c",
     "scripts/build/build-owned-vp8-wasm.ts": "688d9f215ed484abb643e1b42088987d77cdaae695f93c3c3e7b727030c255d3",
-    "scripts/build/build-gif-scalar-wasm.ts": "51608f108bf63138fa911d6b911357e7106e370c7ef7fc9a5cd94de1cd504723"
+    "scripts/build/build-gif-scalar-wasm.ts": "858a33711e607d336eea2b48a3634a21a47c94e1e0b667cd8adfab646de17b38"
   },
   "artifact": {
     "sha256": "986cab30af8b698ae3badf89fd06040d1993707ab2c5945c10c6f35729e391d3",

@@ -239,7 +239,59 @@ async function handleDirectFrameEncode(
 
 let vp8Encoder: OwnedVp8Encoder | null = null;
 let vp8LinearCapacityBytes = 0;
-let vp8CopyStrategy: 'RGBX' | 'BGRX' | 'canvas' | null = null;
+let vp8CopyStrategy: 'BGRA' | 'BGRX' | 'RGBX' | 'canvas' | null = null;
+
+function isDefaultColorSpace(frame: VideoFrame): boolean {
+  const space = frame.colorSpace;
+  return (
+    space.primaries == null &&
+    space.matrix == null &&
+    space.transfer == null &&
+    space.fullRange === false
+  );
+}
+
+function canCopyNativeVp8Frame(frame: VideoFrame, width: number, height: number): boolean {
+  if (frame.displayWidth !== width || frame.displayHeight !== height) return false;
+  if ((frame.codedWidth ?? width) === width && (frame.codedHeight ?? height) === height) {
+    return true;
+  }
+  const rect = frame.visibleRect;
+  return (
+    Boolean(rect) &&
+    rect!.x === 0 &&
+    rect!.y === 0 &&
+    rect!.width === width &&
+    rect!.height === height &&
+    isDefaultColorSpace(frame)
+  );
+}
+
+function canReadGifSourceFrame(frame: VideoFrame): boolean {
+  if (
+    frame.format !== 'I420' &&
+    frame.format !== 'I422' &&
+    frame.format !== 'I444' &&
+    frame.format !== 'NV12'
+  )
+    return false;
+  const width = frame.displayWidth;
+  const height = frame.displayHeight;
+  if (width <= 0 || height <= 0) return false;
+  const rect = frame.visibleRect;
+  if (
+    !rect ||
+    rect.x !== 0 ||
+    rect.y !== 0 ||
+    rect.width !== width ||
+    rect.height !== height ||
+    ('rotation' in frame && frame.rotation !== 0) ||
+    ('flip' in frame && frame.flip)
+  )
+    return false;
+  if (frame.codedWidth === width && frame.codedHeight === height) return true;
+  return isDefaultColorSpace(frame);
+}
 
 function canReadGifFrame(frame: VideoFrame, width: number, height: number): boolean {
   if (
@@ -532,17 +584,12 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
       return true;
     }
     const canCopyNative =
-      rotation === 0 &&
-      frame.displayWidth === width &&
-      frame.displayHeight === height &&
-      (frame.codedWidth ?? width) === width &&
-      (frame.codedHeight ?? height) === height &&
-      vp8CopyStrategy !== 'canvas';
+      rotation === 0 && vp8CopyStrategy !== 'canvas' && canCopyNativeVp8Frame(frame, width, height);
     if (canCopyNative) {
-      const candidates: ReadonlyArray<'RGBX' | 'BGRX'> =
-        vp8CopyStrategy === 'RGBX' || vp8CopyStrategy === 'BGRX'
+      const candidates: ReadonlyArray<'BGRA' | 'BGRX' | 'RGBX'> =
+        vp8CopyStrategy === 'BGRA' || vp8CopyStrategy === 'BGRX' || vp8CopyStrategy === 'RGBX'
           ? [vp8CopyStrategy]
-          : ['RGBX', 'BGRX'];
+          : ['BGRA', 'BGRX', 'RGBX'];
       try {
         for (const fmt of candidates) {
           const opts: VideoFrameCopyToOptions = {
@@ -561,7 +608,7 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
             width,
             height,
             stride: width * RGBA_BYTES_PER_PIXEL,
-            layout: fmt === 'BGRX' ? 3 : 2,
+            layout: fmt === 'RGBX' ? 2 : 3,
             quality: request.quality,
             outputLimit: request.outputLimit,
             externalLiveBytes: request.externalLiveBytes,
@@ -880,6 +927,16 @@ async function handleTaggedRequest(request: Record<string, unknown>): Promise<bo
             frame,
             width,
             height,
+            request.ditherStrength,
+            true
+          )) ?? null;
+      } else if (canReadGifSourceFrame(frame)) {
+        prepared =
+          (await gifQuantizer.prepareNativeTransform?.(
+            frame,
+            width,
+            height,
+            rotation,
             request.ditherStrength,
             true
           )) ?? null;

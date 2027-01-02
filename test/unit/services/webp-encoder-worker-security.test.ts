@@ -491,8 +491,8 @@ describe('WebP encoder worker message security', () => {
       () => 16 * 16 * 4,
       async (dest, opts) => {
         bgrxFormats.push(String(opts.format));
-        if (opts.format === 'RGBX') {
-          throw new DOMException('RGBX unsupported', 'NotSupportedError');
+        if (opts.format === 'BGRA') {
+          throw new DOMException('BGRA unsupported', 'NotSupportedError');
         }
         (dest as Uint8Array).fill(128);
         return [{ offset: 0, stride: 16 * 4 }];
@@ -513,7 +513,7 @@ describe('WebP encoder worker message security', () => {
       },
       source: null,
     } as unknown as MessageEvent);
-    expect(bgrxFormats).toEqual(['RGBX', 'BGRX']);
+    expect(bgrxFormats).toEqual(['BGRA', 'BGRX']);
     expect(frame1.closed).toBe(true);
     const msg1 = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
     expect(msg1.type).toBe('vp8-encoded');
@@ -596,6 +596,103 @@ describe('WebP encoder worker message security', () => {
 
     await workerScope.onmessage?.({
       data: { type: 'vp8-retire' },
+      source: null,
+    } as unknown as MessageEvent);
+  });
+
+  it('uses prepareNativeTransform in gif-encode-frame for 0.5x scale and 90deg rotation without Canvas', async () => {
+    const gifBytes = readFileSync(
+      new URL('../../../src/services/gif-scalar-quantizer.wasm', import.meta.url)
+    );
+    const gifModule = new WebAssembly.Module(gifBytes);
+
+    class StubVideoFrame {
+      format = 'I420';
+      displayWidth = 16;
+      displayHeight = 12;
+      codedWidth = 16;
+      codedHeight = 12;
+      visibleRect = { x: 0, y: 0, width: 16, height: 12 };
+      rotation = 0;
+      flip = false;
+      colorSpace = { primaries: null, matrix: null, transfer: null, fullRange: false };
+      closed = false;
+      allocationSize(): number {
+        return 16 * 12 * 4;
+      }
+      async copyTo(dest: AllowSharedBufferSource): Promise<PlaneLayout[]> {
+        (dest as Uint8Array).fill(110);
+        return [{ offset: 0, stride: 16 * 4 }];
+      }
+      close(): void {
+        this.closed = true;
+      }
+    }
+
+    const canvasSpy = vi.fn();
+    vi.stubGlobal('VideoFrame', StubVideoFrame);
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        constructor() {
+          canvasSpy();
+        }
+      }
+    );
+    const workerScope: WorkerScopeStub = { onmessage: null, postMessage: vi.fn() };
+    vi.stubGlobal('self', workerScope);
+    await import('@services/webp-encoder-worker');
+
+    await workerScope.onmessage?.({
+      data: { type: 'gif-init', id: 1, module: gifModule },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(workerScope.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'gif-init-ok', id: 1 })
+    );
+
+    const frameScale = new StubVideoFrame();
+    await workerScope.onmessage?.({
+      data: {
+        type: 'gif-encode-frame',
+        id: 2,
+        frame: frameScale,
+        width: 8,
+        height: 6,
+        maxColors: 32,
+        ditherStrength: 0,
+        rotation: 0,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(frameScale.closed).toBe(true);
+    expect(canvasSpy).not.toHaveBeenCalled();
+    const scaleMsg = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(scaleMsg.type).toBe('gif-encoded');
+    expect((scaleMsg.indexed as Uint8Array).byteLength).toBe(8 * 6);
+
+    const frameRot = new StubVideoFrame();
+    await workerScope.onmessage?.({
+      data: {
+        type: 'gif-encode-frame',
+        id: 3,
+        frame: frameRot,
+        width: 12,
+        height: 16,
+        maxColors: 32,
+        ditherStrength: 0,
+        rotation: 90,
+      },
+      source: null,
+    } as unknown as MessageEvent);
+    expect(frameRot.closed).toBe(true);
+    expect(canvasSpy).not.toHaveBeenCalled();
+    const rotMsg = workerScope.postMessage.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(rotMsg.type).toBe('gif-encoded');
+    expect((rotMsg.indexed as Uint8Array).byteLength).toBe(12 * 16);
+
+    await workerScope.onmessage?.({
+      data: { type: 'gif-retire' },
       source: null,
     } as unknown as MessageEvent);
   });
